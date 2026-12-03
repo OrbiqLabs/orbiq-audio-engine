@@ -576,9 +576,22 @@ pub fn build(b: *std.Build) void {
     const run_test_api = b.addRunArtifact(exe_test_api);
     test_api_step.dependOn(&run_test_api.step);
 
+    // Task 10 tests: `zig build test-e2e` (Gate G4-E2E-DRAMA3 dual-bundle regression)
+    const test_e2e_step = b.step("test-e2e", "Build and run G4-E2E-DRAMA3 dual-bundle (q2-fast & q2-pro) C11 ABI E2E tests");
+    const e2e_test_mod = makeCppModule(b, target, optimize);
+    e2e_test_mod.addCSourceFile(.{ .file = b.path("tests/test_e2e_drama3.cpp"), .flags = &cpp_shared_use_flags });
+    e2e_test_mod.linkLibrary(lib_engine);
+    e2e_test_mod.linkLibrary(lib_core);
+    const exe_test_e2e = b.addExecutable(.{
+        .name = "test_e2e_drama3",
+        .root_module = e2e_test_mod,
+    });
+    const run_test_e2e = b.addRunArtifact(exe_test_e2e);
+    test_e2e_step.dependOn(&run_test_e2e.step);
+
     // Unified sequential full-suite runner: `zig build test-all`
     // Chains GPU test runs strictly one-at-a-time so 6 GB Tier H GPUs never OOM from concurrent tests.
-    const test_all_step = b.step("test-all", "Build and sequentially run all C/C++/CUDA/Drama-3/API test suites");
+    const test_all_step = b.step("test-all", "Build and sequentially run all C/C++/CUDA/Drama-3/API/E2E test suites");
     const seq_tests = [_]*std.Build.Step.Compile{
         exe_test_core,
         exe_test_c11,
@@ -590,6 +603,7 @@ pub fn build(b: *std.Build) void {
         exe_test_rt,
         exe_test_drama3,
         exe_test_api,
+        exe_test_e2e,
     };
     var prev_step: ?*std.Build.Step = null;
     for (seq_tests) |exe| {
