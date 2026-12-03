@@ -40,6 +40,25 @@ const tokenizer_srcs = [_][]const u8{
     "src/tokenizer/drama3_prompt.cpp",
 };
 
+const cuda_base_srcs = [_][]const u8{
+    "src/backend/cuda/cuda_driver.cpp",
+    "src/backend/cuda/ptx_registry.cpp",
+};
+
+const aot_arches_default = "compute_75,compute_80,compute_86,compute_89,compute_90";
+const default_win_nvrtc_dir = "C:\\Work\\Tools\\VieNeu-TTS\\.venv\\Lib\\site-packages\\torch\\lib";
+
+const PtxModuleSpec = struct {
+    name: []const u8,
+    path: []const u8,
+};
+
+// Committed header-free `.cu` modules compiled AOT by `ptxgen` (`fast_math = false`).
+const committed_ptx_modules = [_]PtxModuleSpec{
+    .{ .name = "rht", .path = "cuda/rht.cu" },
+    .{ .name = "repack", .path = "cuda/repack.cu" },
+};
+
 fn addIncludeDirs(b: *std.Build, mod: *std.Build.Module) void {
     for (include_dirs) |dir| {
         mod.addIncludePath(b.path(dir));
@@ -82,6 +101,16 @@ pub fn build(b: *std.Build) void {
         "optimize",
         "Optimization mode (default: fast)",
     ) orelse .fast;
+    const nvrtc_dir_opt = b.option(
+        []const u8,
+        "nvrtc-dir",
+        "Directory containing build-time NVRTC shared library (overrides ORBIQ_NVRTC_DIR)",
+    );
+    const ptx_arches = b.option(
+        []const u8,
+        "ptx-arches",
+        "Comma-separated CUDA virtual architectures for AOT PTX generation",
+    ) orelse aot_arches_default;
 
     // Layer 1A: Core zero-dependency utilities (SHA-256, CRC32, JSON, WAV, mmap)
     const core_mod = makeCppModule(b, target, optimize);
@@ -114,6 +143,56 @@ pub fn build(b: *std.Build) void {
         .root_module = tok_mod,
     });
     b.installArtifact(lib_tokenizer);
+
+    // Build-time host tool: `ptxgen` (header-free AOT PTX generator, fast_math=false)
+    const ptxgen_mod = makeCppModule(b, b.graph.host, .fast);
+    ptxgen_mod.addCSourceFile(.{ .file = b.path("src/apps/ptxgen.cpp"), .flags = &cpp_flags });
+    if (b.graph.host.result.os.tag == .linux) {
+        ptxgen_mod.linkSystemLibrary("dl", .{});
+    }
+    const exe_ptxgen = b.addExecutable(.{
+        .name = "ptxgen",
+        .root_module = ptxgen_mod,
+    });
+
+    const run_ptxgen = b.addRunArtifact(exe_ptxgen);
+    run_ptxgen.addArg("--out");
+    const aot_ptx_inc = run_ptxgen.addOutputFileArg("orbiq_aot_ptx.inc");
+    run_ptxgen.addArgs(&.{ "--arches", ptx_arches });
+    run_ptxgen.addArg("--include-dir");
+    run_ptxgen.addDirectoryArg(b.path("cuda"));
+    run_ptxgen.addFileInput(b.path("cuda/common.cuh"));
+
+    if (nvrtc_dir_opt) |dir| {
+        run_ptxgen.addArgs(&.{ "--nvrtc-dir", dir });
+    } else if (b.graph.host.result.os.tag == .windows) {
+        if (!b.graph.environ_map.contains("ORBIQ_NVRTC_DIR")) {
+            run_ptxgen.addArgs(&.{ "--nvrtc-dir", default_win_nvrtc_dir });
+        }
+    }
+
+    for (committed_ptx_modules) |spec| {
+        run_ptxgen.addArg("--kernel");
+        run_ptxgen.addPrefixedFileArg(
+            b.fmt("{s}=", .{spec.name}),
+            b.path(spec.path),
+        );
+    }
+
+    // Layer 2A: Dynamic CUDA Driver wrapper + embedded AOT PTX registry (`loc = 0 B` audit)
+    const cuda_base_mod = makeCppModule(b, target, optimize);
+    cuda_base_mod.addCSourceFiles(.{ .files = &cuda_base_srcs, .flags = &cpp_flags });
+    cuda_base_mod.addIncludePath(aot_ptx_inc.dirname());
+    cuda_base_mod.linkLibrary(lib_core);
+    if (target.result.os.tag == .linux) {
+        cuda_base_mod.linkSystemLibrary("dl", .{});
+    }
+    const lib_cuda_base = b.addLibrary(.{
+        .name = "orbiq_cuda_base",
+        .linkage = .static,
+        .root_module = cuda_base_mod,
+    });
+    b.installArtifact(lib_cuda_base);
 
     // Install public C11 headers
     b.installDirectory(.{
@@ -157,4 +236,17 @@ pub fn build(b: *std.Build) void {
     });
     const run_test_fmt = b.addRunArtifact(exe_test_fmt);
     test_format_step.dependOn(&run_test_fmt.step);
+
+    // Task 3 tests: `zig build test-cuda-rht` (Gate G2-RHT)
+    const test_cuda_rht_step = b.step("test-cuda-rht", "Build and run live GPU RHT, Repack, and zero-spill AOT PTX tests");
+    const rht_test_mod = makeCppModule(b, target, optimize);
+    rht_test_mod.addCSourceFile(.{ .file = b.path("tests/test_cuda_rht.cpp"), .flags = &cpp_flags });
+    rht_test_mod.linkLibrary(lib_cuda_base);
+    rht_test_mod.linkLibrary(lib_core);
+    const exe_test_rht = b.addExecutable(.{
+        .name = "test_cuda_rht",
+        .root_module = rht_test_mod,
+    });
+    const run_test_rht = b.addRunArtifact(exe_test_rht);
+    test_cuda_rht_step.dependOn(&run_test_rht.step);
 }
