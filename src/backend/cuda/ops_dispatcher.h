@@ -1,0 +1,331 @@
+#ifndef ORBIQ_BACKEND_CUDA_OPS_DISPATCHER_H
+#define ORBIQ_BACKEND_CUDA_OPS_DISPATCHER_H
+
+#include "backend/cuda/cuda_driver.h"
+#include "backend/cuda/ptx_registry.h"
+#include "orbiq/engine.h"
+
+#include <cstdint>
+#include <string>
+
+namespace orbiq::cuda {
+
+// Parameters for GPU-side semantic & codebook sampling (zero host sync).
+struct RasSampleParams {
+    float    temperature        = 0.7f;
+    int32_t  top_k              = 30;
+    float    top_p              = 0.8f;
+    float    eps_cut            = 1e-3f;
+    float    repetition_penalty = 1.1f;
+    uint32_t rep_window         = 32u;
+    uint32_t ras_window         = 16u;
+    uint32_t ras_max_repeats    = 1u;
+    float    ras_temperature    = 0.9f;
+    int32_t  ras_top_k          = 30;
+    float    ras_top_p          = 0.9f;
+    int32_t  eos_index          = 0;     // < 0 disables EOS exemption from rep-penalty & RAS
+    bool     update_ring        = false; // true: append sampled token into d_history_ring on GPU
+};
+
+// Gated DeltaNet layer hyperparameters (defaults match Fish Drama-3-35B).
+struct DeltaNetConfig {
+    uint32_t n_k           = 16u;
+    uint32_t n_v           = 32u;
+    uint32_t head_dim      = 128u;
+    float    eps           = 1e-6f;
+    bool     conv_w_is_f32 = true;
+    bool     aux_is_f32    = true; // A_log and dt_bias
+    bool     norm_w_is_f32 = true; // RMSNormGated weight (non-zero-centered)
+    bool     apply_silu    = true;
+};
+
+// Output gate layout for full attention.
+enum class AttnGateMode : int32_t {
+    None               = 0, // q_and_gate is [T, n_q, head_dim]
+    InterleavedPerHead = 1, // Drama-3 backbone: [T, n_q, 2, head_dim] ([Q_h, Gate_h])
+    Planar             = 2  // Drama-3 MTP wqkv: [T, (Q, Gate, ...)] with q_row_stride
+};
+
+// Full-attention hyperparameters (defaults match Fish Drama-3-35B).
+// Paged KV cache layout (`kv_pages` FP16):
+//   [num_pages, 2 (K=0, V=1), n_kv, page_size, head_dim]
+struct AttentionConfig {
+    uint32_t     head_dim             = 256u;
+    uint32_t     n_q                  = 16u;
+    uint32_t     n_kv                 = 2u;
+    uint32_t     page_size            = 16u;
+    float        partial_rope         = 0.25f;
+    float        rope_theta           = 1e7f;
+    float        eps                  = 1e-6f;
+    AttnGateMode gate_mode            = AttnGateMode::InterleavedPerHead;
+    bool         rotary_interleaved   = false; // false: Drama-3 backbone, true: Drama-3 MTP
+    bool         zero_centered_qknorm = true;
+    bool         qknorm_w_is_f32      = true;
+    uint32_t     q_row_stride         = 0u; // 0 => auto from gate_mode/n_q/head_dim
+    uint32_t     kv_row_stride        = 0u; // 0 => auto n_kv * head_dim
+};
+
+// Layer-2 Backbone Operator Dispatcher (Norm, RoPE, Router, GPU RAS Sampler,
+// Gated DeltaNet Step + Chunk-64 WY Prefill, Paged GQA Decode + Causal FlashAttention).
+// Pre-allocates a bounded ~7 MiB scratch arena so decode & CUDA Graph capture allocate 0 bytes.
+class CudaOpsDispatcher {
+public:
+    CudaOpsDispatcher() = default;
+    ~CudaOpsDispatcher() { reset(); }
+
+    CudaOpsDispatcher(const CudaOpsDispatcher&) = delete;
+    CudaOpsDispatcher& operator=(const CudaOpsDispatcher&) = delete;
+    CudaOpsDispatcher(CudaOpsDispatcher&& other) noexcept;
+    CudaOpsDispatcher& operator=(CudaOpsDispatcher&& other) noexcept;
+
+    orbiq_status_t init(
+        const CudaDriver&        driver,
+        const PtxKernelRegistry& registry,
+        std::string*             err_out = nullptr
+    );
+    void reset() noexcept;
+
+    bool   is_ready() const noexcept { return ready_; }
+    size_t workspace_bytes() const noexcept { return workspace_.size(); }
+
+    orbiq_status_t reserve_workspace(uint32_t max_tokens, std::string* err_out = nullptr);
+
+    // 1. Norms & elementwise ops
+    orbiq_status_t zero_centered_rmsnorm(
+        DevicePtr    x,
+        DevicePtr    w,
+        DevicePtr    out,
+        uint32_t     rows,
+        uint32_t     dim,
+        float        eps,
+        StreamHandle stream,
+        bool         zero_centered = true,
+        bool         w_is_f32      = true
+    ) const;
+
+    orbiq_status_t axpy(
+        DevicePtr    dst,
+        DevicePtr    src,
+        float        alpha,
+        uint32_t     n,
+        StreamHandle stream
+    ) const;
+
+    orbiq_status_t axpy_rmsnorm(
+        DevicePtr    dst_io,
+        DevicePtr    src_or_null,
+        float        alpha,
+        DevicePtr    norm_w,
+        DevicePtr    norm_out,
+        uint32_t     rows,
+        uint32_t     dim,
+        float        eps,
+        StreamHandle stream,
+        bool         zero_centered = true,
+        bool         w_is_f32      = true
+    ) const;
+
+    orbiq_status_t silu_mul(
+        DevicePtr    g,
+        DevicePtr    u,
+        DevicePtr    out,
+        uint32_t     n,
+        StreamHandle stream
+    ) const;
+
+    orbiq_status_t shared_gate_add(
+        DevicePtr    dst_io,
+        DevicePtr    src_f32,
+        DevicePtr    gate_w,
+        DevicePtr    x_norm_f32,
+        uint32_t     rows,
+        uint32_t     dim,
+        StreamHandle stream,
+        bool         w_is_f32 = false
+    ) const;
+
+    orbiq_status_t mtp_unfolded_eh_cat(
+        DevicePtr    h_f32,
+        DevicePtr    code_ptr_or_null,
+        int32_t      direct_code,
+        bool         is_sem,
+        DevicePtr    emb_table_f16,
+        int32_t      vocab_size,
+        DevicePtr    unseen_f32_or_null,
+        DevicePtr    enorm_w,
+        DevicePtr    hnorm_w,
+        DevicePtr    out_2d_f32,
+        uint32_t     rows,
+        uint32_t     dim,
+        float        eps,
+        StreamHandle stream,
+        bool         zero_centered = true,
+        bool         w_is_f32      = false
+    ) const;
+
+    orbiq_status_t partial_rope(
+        DevicePtr    x_f32,
+        DevicePtr    pos_dev_or_null,
+        int32_t      pos_scalar,
+        uint32_t     n_tokens,
+        uint32_t     n_heads,
+        uint32_t     head_dim,
+        uint32_t     rot_dim,
+        float        theta,
+        bool         interleaved,
+        StreamHandle stream
+    ) const;
+
+    // 2. MoE Router Softmax + Top-K
+    orbiq_status_t router_softmax_topk(
+        DevicePtr    logits,
+        DevicePtr    d_topk_ids,
+        DevicePtr    d_topk_w,
+        uint32_t     batch,
+        uint32_t     num_experts,
+        uint32_t     top_k,
+        bool         norm_topk_prob,
+        StreamHandle stream
+    ) const;
+
+    // 3. GPU-Side Semantic / Codebook Sampler with Rep-Penalty + RAS Ring Buffer
+    orbiq_status_t sample_semantic_ras_gpu(
+        DevicePtr              logits,
+        DevicePtr              d_history_ring,
+        DevicePtr              d_hist_len_io,
+        int32_t                hist_len_scalar,
+        uint32_t               ring_cap,
+        const RasSampleParams& params,
+        DevicePtr              d_rng_state,
+        DevicePtr              d_out_token,
+        uint32_t               batch,
+        uint32_t               vocab_slice,
+        StreamHandle           stream
+    ) const;
+
+    // 4. Gated DeltaNet (Recurrent Decode Step + Chunk-64 WY Prefill)
+    orbiq_status_t deltanet_step(
+        DevicePtr             qkv,
+        DevicePtr             z,
+        DevicePtr             a,
+        DevicePtr             b,
+        DevicePtr             conv_w,
+        DevicePtr             conv_state,
+        DevicePtr             a_log,
+        DevicePtr             dt_bias,
+        DevicePtr             norm_w,
+        DevicePtr             ssm_state,
+        DevicePtr             out,
+        uint32_t              batch,
+        StreamHandle          stream,
+        const DeltaNetConfig& cfg              = {},
+        DevicePtr             slot_ids_or_null = 0ULL
+    );
+
+    orbiq_status_t deltanet_prefill_chunked(
+        DevicePtr             qkv,
+        DevicePtr             z,
+        DevicePtr             a,
+        DevicePtr             b,
+        DevicePtr             conv_w,
+        DevicePtr             conv_state,
+        DevicePtr             a_log,
+        DevicePtr             dt_bias,
+        DevicePtr             norm_w,
+        DevicePtr             ssm_state,
+        DevicePtr             out,
+        uint32_t              seq_len,
+        StreamHandle          stream,
+        const DeltaNetConfig& cfg = {}
+    );
+
+    // 5. Paged GQA Decode & Causal FlashAttention Prefill
+    // Note: `seq_lens` (device int32[batch]) holds TOTAL length including the new token (>= 1),
+    // so the new token is written to `pos = seq_lens[b] - 1` and attends over `[0, seq_lens[b])`.
+    orbiq_status_t paged_gqa_decode(
+        DevicePtr              q_and_gate,
+        DevicePtr              k,
+        DevicePtr              v,
+        DevicePtr              q_norm_w,
+        DevicePtr              k_norm_w,
+        DevicePtr              kv_pages,
+        DevicePtr              block_table,
+        uint32_t               max_pages_per_seq,
+        DevicePtr              seq_lens,
+        DevicePtr              out,
+        uint32_t               batch,
+        StreamHandle           stream,
+        const AttentionConfig& cfg = {}
+    );
+
+    // Single-sequence chunked prefill: writes K/V into `[start_pos, start_pos + seq_len)`
+    // via `block_table` (device int32[max_pages]) and computes causal attention over `[0, start_pos + t]`.
+    orbiq_status_t causal_flash_attn_prefill(
+        DevicePtr              q_and_gate,
+        DevicePtr              k,
+        DevicePtr              v,
+        DevicePtr              q_norm_w,
+        DevicePtr              k_norm_w,
+        DevicePtr              kv_pages,
+        DevicePtr              block_table,
+        uint32_t               start_pos,
+        uint32_t               seq_len,
+        DevicePtr              out,
+        StreamHandle           stream,
+        const AttentionConfig& cfg = {}
+    );
+
+private:
+    static constexpr uint32_t kChunkCap = 64u;
+
+    orbiq_status_t ensure_scratch(uint32_t tokens, uint32_t conv_dim, uint32_t v_dim,
+                                  uint32_t n_v, uint32_t q_dim);
+
+    const CudaDriver* driver_ = nullptr;
+    bool              ready_  = false;
+
+    // Norm / RoPE / Router / Sampler kernels
+    FunctionHandle fn_rmsnorm_          = nullptr;
+    FunctionHandle fn_axpy_             = nullptr;
+    FunctionHandle fn_axpy_rmsnorm_     = nullptr;
+    FunctionHandle fn_silu_mul_         = nullptr;
+    FunctionHandle fn_shared_gate_add_  = nullptr;
+    FunctionHandle fn_mtp_eh_cat_       = nullptr;
+    FunctionHandle fn_partial_rope_     = nullptr;
+    FunctionHandle fn_router_topk_      = nullptr;
+    FunctionHandle fn_sample_ras_       = nullptr;
+
+    // DeltaNet kernels
+    FunctionHandle fn_gdn_conv_step_    = nullptr;
+    FunctionHandle fn_gdn_conv_prefill_ = nullptr;
+    FunctionHandle fn_gdn_step_fused_   = nullptr;
+    FunctionHandle fn_gdn_prep_prefill_ = nullptr;
+    FunctionHandle fn_gdn_chunk64_wy_   = nullptr;
+    FunctionHandle fn_gdn_gnorm_batch_  = nullptr;
+
+    // Attention kernels
+    FunctionHandle fn_attn_prep_append_ = nullptr;
+    FunctionHandle fn_attn_paged_dec_   = nullptr;
+    FunctionHandle fn_attn_flash_pf_    = nullptr;
+
+    // Reusable bounded scratch slab (zero allocations during steady-state decode/prefill)
+    DeviceBuffer workspace_;
+    uint32_t     ws_tokens_   = 0u;
+    uint32_t     ws_conv_dim_ = 0u;
+    uint32_t     ws_v_dim_    = 0u;
+    uint32_t     ws_n_v_      = 0u;
+    uint32_t     ws_q_dim_    = 0u;
+
+    DevicePtr d_qkv_conv_ = 0ULL;
+    DevicePtr d_q_hat_    = 0ULL;
+    DevicePtr d_k_hat_    = 0ULL;
+    DevicePtr d_v_hat_    = 0ULL;
+    DevicePtr d_y_tmp_    = 0ULL;
+    DevicePtr d_g_log_    = 0ULL;
+    DevicePtr d_beta_     = 0ULL;
+    DevicePtr d_q_rot_    = 0ULL;
+};
+
+} // namespace orbiq::cuda
+
+#endif // ORBIQ_BACKEND_CUDA_OPS_DISPATCHER_H

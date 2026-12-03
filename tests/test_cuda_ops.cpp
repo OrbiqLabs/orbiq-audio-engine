@@ -1,0 +1,1117 @@
+#include "backend/cuda/cuda_driver.h"
+#include "backend/cuda/ops_dispatcher.h"
+#include "backend/cuda/ptx_registry.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <numeric>
+#include <string>
+#include <utility>
+#include <vector>
+
+using namespace orbiq::cuda;
+
+namespace {
+
+int g_failures = 0;
+
+void check(bool ok, const char* label, const std::string& detail = "") {
+    if (!ok) {
+        ++g_failures;
+        std::fprintf(stderr, "  [FAIL] %s%s%s\n", label, detail.empty() ? "" : " -- ", detail.c_str());
+    } else {
+        std::printf("  [PASS] %s%s%s\n", label, detail.empty() ? "" : " -- ", detail.c_str());
+    }
+}
+
+uint64_t splitmix64_cpu(uint64_t x) noexcept {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+float det_f32(uint64_t seed, uint64_t idx, float scale) noexcept {
+    const uint64_t h = splitmix64_cpu(seed ^ idx);
+    const int32_t s = static_cast<int32_t>(h % 2001ULL) - 1000;
+    return static_cast<float>(s) * (scale / 1000.0f);
+}
+
+uint16_t f32_to_fp16_cpu(float f) noexcept {
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &f, 4u);
+    const uint32_t sign = (bits >> 16u) & 0x8000u;
+    const int32_t  exp  = static_cast<int32_t>((bits >> 23u) & 0xFFu) - 127;
+    const uint32_t mant = bits & 0x007FFFFFu;
+    if (exp > 15) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (exp < -14) {
+        if (exp < -24) return static_cast<uint16_t>(sign);
+        const uint32_t m = mant | 0x00800000u;
+        const uint32_t shift = static_cast<uint32_t>(-14 - exp + 13);
+        const uint32_t round_bit = 1u << (shift - 1u);
+        uint32_t sub = (m + round_bit) >> shift;
+        return static_cast<uint16_t>(sign | sub);
+    }
+    const uint32_t h_exp  = static_cast<uint32_t>(exp + 15) << 10u;
+    const uint32_t h_mant = (mant + 0x00001000u) >> 13u;
+    return static_cast<uint16_t>(sign | (h_exp + h_mant));
+}
+
+float fp16_to_f32_cpu(uint16_t h) noexcept {
+    const uint32_t sign = (static_cast<uint32_t>(h & 0x8000u)) << 16u;
+    const uint32_t exp  = (h >> 10u) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0u) { m <<= 1u; --e; }
+            m &= 0x03FFu;
+            bits = sign | (static_cast<uint32_t>(e + 127) << 23u) | (m << 13u);
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13u);
+    } else {
+        bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, 4u);
+    return out;
+}
+
+double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
+    double m = 0.0;
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0u; i < n; ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 1e30;
+        m = std::max(m, std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i])));
+    }
+    return m;
+}
+
+// =============================================================================
+// TEST 0: Strict loc == 0 B Audit Across All 18 Task-5 Kernels
+// =============================================================================
+void test_zero_local_audit(const PtxKernelRegistry& reg) {
+    std::printf("\n--- [TEST 0] Task 5 Kernel Spill Gate (CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0) ---\n");
+    static constexpr const char* kTask5Kernels[18] = {
+        "orbiq_zero_centered_rmsnorm_f32",
+        "orbiq_axpy_f32",
+        "orbiq_axpy_rmsnorm_f32",
+        "orbiq_silu_mul_f32",
+        "orbiq_shared_gate_add_f32",
+        "orbiq_mtp_unfolded_eh_cat_f32",
+        "orbiq_partial_rope_f32",
+        "orbiq_router_softmax_topk_f32",
+        "orbiq_sample_semantic_ras_gpu",
+        "orbiq_gdn_conv1d_step_f32",
+        "orbiq_gdn_conv1d_prefill_f32",
+        "orbiq_gdn_step_fused_f32",
+        "orbiq_gdn_prep_ab_qkv_prefill_f32",
+        "orbiq_gdn_chunk64_wy_f32",
+        "orbiq_gdn_gated_rmsnorm_batch_f32",
+        "orbiq_attn_qknorm_rope_paged_append_f32",
+        "orbiq_paged_gqa_decode_f32",
+        "orbiq_causal_flash_attn_prefill_f32",
+    };
+
+    int ok_cnt = 0;
+    int max_regs = 0;
+    int max_loc = 0;
+    for (const char* name : kTask5Kernels) {
+        const KernelAttributes* attr = reg.get_attributes(name);
+        if (!attr) {
+            check(false, "Missing Task 5 kernel in PtxKernelRegistry", name);
+            continue;
+        }
+        max_regs = std::max(max_regs, attr->num_regs);
+        max_loc  = std::max(max_loc, attr->local_bytes);
+        if (attr->local_bytes == 0) {
+            ++ok_cnt;
+        } else {
+            check(false, "Non-zero local_bytes spill",
+                  std::string(name) + " loc=" + std::to_string(attr->local_bytes));
+        }
+    }
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "%d/18 kernels loc=0 B (max_regs=%d, max_loc=%d)", ok_cnt, max_regs, max_loc);
+    check(ok_cnt == 18 && max_loc == 0, "All 18 Task 5 kernels loc == 0 B", buf);
+}
+
+// =============================================================================
+// TEST 1: ZeroCenteredRMS (FP32 & FP16, in-place), Router Softmax + Top-K
+// =============================================================================
+void test_norm_and_router(const CudaDriver& drv, const CudaOpsDispatcher& ops) {
+    std::printf("\n--- [TEST 1] ZeroCenteredRMS & Router Softmax Top-K ---\n");
+    const uint32_t rows = 5u, dim = 2048u;
+    const float eps = 1e-6f;
+    std::vector<float> hx(static_cast<size_t>(rows) * dim);
+    std::vector<float> hw(dim);
+    std::vector<uint16_t> hw16(dim);
+    for (size_t i = 0; i < hx.size(); ++i) hx[i] = det_f32(0x101ULL, i, 2.0f);
+    for (uint32_t i = 0; i < dim; ++i) {
+        hw[i] = det_f32(0x202ULL, i, 0.25f);
+        hw16[i] = f32_to_fp16_cpu(hw[i]);
+    }
+
+    DeviceBuffer dx, dw, dw16, dout;
+    dx.allocate(drv, hx.size() * 4u);
+    dw.allocate(drv, hw.size() * 4u);
+    dw16.allocate(drv, hw16.size() * 2u);
+    dout.allocate(drv, hx.size() * 4u);
+    dx.copy_from_host(hx.data(), dx.size());
+    dw.copy_from_host(hw.data(), dw.size());
+    dw16.copy_from_host(hw16.data(), dw16.size());
+
+    ops.zero_centered_rmsnorm(dx.ptr(), dw.ptr(), dout.ptr(), rows, dim, eps, nullptr, true, true);
+    drv.ctx_synchronize();
+    std::vector<float> gout(hx.size());
+    dout.copy_to_host(gout.data(), dout.size());
+
+    std::vector<float> ref(hx.size());
+    for (uint32_t r = 0; r < rows; ++r) {
+        double sq = 0.0;
+        for (uint32_t d = 0; d < dim; ++d) {
+            const double v = hx[static_cast<size_t>(r) * dim + d];
+            sq += v * v;
+        }
+        const double inv = 1.0 / std::sqrt(sq / dim + eps);
+        for (uint32_t d = 0; d < dim; ++d) {
+            ref[static_cast<size_t>(r) * dim + d] =
+                static_cast<float>(hx[static_cast<size_t>(r) * dim + d] * inv * (1.0 + hw[d]));
+        }
+    }
+    const double err_zc = max_abs_diff(gout, ref);
+    char msg[128];
+    std::snprintf(msg, sizeof(msg), "max_abs=%.2e (<=1e-5)", err_zc);
+    check(err_zc <= 1e-5, "ZeroCenteredRMS FP32 weights", msg);
+
+    // In-place with FP16 weights
+    ops.zero_centered_rmsnorm(dx.ptr(), dw16.ptr(), dx.ptr(), rows, dim, eps, nullptr, true, false);
+    drv.ctx_synchronize();
+    dx.copy_to_host(gout.data(), dx.size());
+    for (uint32_t r = 0; r < rows; ++r) {
+        double sq = 0.0;
+        for (uint32_t d = 0; d < dim; ++d) {
+            const double v = hx[static_cast<size_t>(r) * dim + d];
+            sq += v * v;
+        }
+        const double inv = 1.0 / std::sqrt(sq / dim + eps);
+        for (uint32_t d = 0; d < dim; ++d) {
+            ref[static_cast<size_t>(r) * dim + d] =
+                static_cast<float>(hx[static_cast<size_t>(r) * dim + d] * inv * (1.0 + fp16_to_f32_cpu(hw16[d])));
+        }
+    }
+    const double err_ip = max_abs_diff(gout, ref);
+    std::snprintf(msg, sizeof(msg), "max_abs=%.2e (<=1e-5)", err_ip);
+    check(err_ip <= 1e-5, "ZeroCenteredRMS in-place FP16 weights", msg);
+
+    // Router softmax_topk: Drama-3 (E=256, K=8, B=4) + fallback (E=600, K=8, B=2)
+    auto run_router_case = [&](uint32_t B, uint32_t E, uint32_t K, bool renorm, const char* label) {
+        std::vector<float> hlog(static_cast<size_t>(B) * E);
+        for (size_t i = 0; i < hlog.size(); ++i) hlog[i] = det_f32(0x303ULL + E, i, 4.0f);
+        DeviceBuffer dl, dids, dwts;
+        dl.allocate(drv, hlog.size() * 4u);
+        dids.allocate(drv, static_cast<size_t>(B) * K * 4u);
+        dwts.allocate(drv, static_cast<size_t>(B) * K * 4u);
+        dl.copy_from_host(hlog.data(), dl.size());
+
+        ops.router_softmax_topk(dl.ptr(), dids.ptr(), dwts.ptr(), B, E, K, renorm, nullptr);
+        drv.ctx_synchronize();
+
+        std::vector<int32_t> gids(static_cast<size_t>(B) * K);
+        std::vector<float>   gwts(static_cast<size_t>(B) * K);
+        dids.copy_to_host(gids.data(), dids.size());
+        dwts.copy_to_host(gwts.data(), dwts.size());
+
+        bool ids_ok = true;
+        double max_w_err = 0.0;
+        for (uint32_t b = 0; b < B; ++b) {
+            const float* row = hlog.data() + static_cast<size_t>(b) * E;
+            double mx = -1e30;
+            for (uint32_t e = 0; e < E; ++e) mx = std::max<double>(mx, row[e]);
+            std::vector<std::pair<double, int32_t>> probs(E);
+            double sum = 0.0;
+            for (uint32_t e = 0; e < E; ++e) {
+                const double p = std::exp(static_cast<double>(row[e]) - mx);
+                probs[e] = {p, static_cast<int32_t>(e)};
+                sum += p;
+            }
+            for (auto& pr : probs) pr.first /= sum;
+            std::partial_sort(probs.begin(), probs.begin() + K, probs.end(),
+                              [](const auto& a, const auto& b) {
+                                  if (a.first != b.first) return a.first > b.first;
+                                  return a.second < b.second;
+                              });
+            double wsum = 0.0;
+            for (uint32_t k = 0; k < K; ++k) wsum += probs[k].first;
+            for (uint32_t k = 0; k < K; ++k) {
+                const double ref_w = renorm ? (probs[k].first / wsum) : probs[k].first;
+                if (gids[static_cast<size_t>(b) * K + k] != probs[k].second) ids_ok = false;
+                max_w_err = std::max(max_w_err, std::fabs(static_cast<double>(gwts[static_cast<size_t>(b) * K + k]) - ref_w));
+            }
+        }
+        std::snprintf(msg, sizeof(msg), "ids=%s max_w_err=%.2e", ids_ok ? "EXACT" : "MISMATCH", max_w_err);
+        check(ids_ok && max_w_err <= 1e-5, label, msg);
+    };
+    run_router_case(4u, 256u, 8u, true,  "router_softmax_topk (E=256, K=8, norm=true)");
+    run_router_case(4u, 256u, 8u, false, "router_softmax_topk (E=256, K=8, norm=false)");
+    run_router_case(2u, 600u, 8u, true,  "router_softmax_topk fallback (E=600, K=8, norm=true)");
+
+    // 1C: Elementwise ops (`axpy`, `axpy_rmsnorm`, `silu_mul`, `shared_gate_add`, `mtp_unfolded_eh_cat`)
+    //     + standalone `partial_rope` (interleaved & half-split)
+    {
+        const uint32_t R = 3u, D = 256u;
+        std::vector<float> a(R * D), b(R * D), nw(D), gw(D);
+        for (size_t i = 0; i < a.size(); ++i) {
+            a[i] = det_f32(0x601ULL, i, 1.5f);
+            b[i] = det_f32(0x602ULL, i, 1.2f);
+        }
+        for (uint32_t i = 0; i < D; ++i) {
+            nw[i] = det_f32(0x603ULL, i, 0.25f);
+            gw[i] = det_f32(0x604ULL, i, 0.3f);
+        }
+        DeviceBuffer da, db, dnw, dgw, do1, do2;
+        da.allocate(drv, a.size() * 4u); da.copy_from_host(a.data(), da.size());
+        db.allocate(drv, b.size() * 4u); db.copy_from_host(b.data(), db.size());
+        dnw.allocate(drv, nw.size() * 4u); dnw.copy_from_host(nw.data(), dnw.size());
+        dgw.allocate(drv, gw.size() * 4u); dgw.copy_from_host(gw.data(), dgw.size());
+        do1.allocate(drv, a.size() * 4u);
+        do2.allocate(drv, a.size() * 4u);
+
+        // axpy_rmsnorm + axpy
+        ops.axpy_rmsnorm(da.ptr(), db.ptr(), 0.75f, dnw.ptr(), do1.ptr(), R, D, eps, nullptr, true, true);
+        ops.axpy(do2.ptr(), db.ptr(), 0.0f, R * D, nullptr); // test axpy path
+        ops.silu_mul(da.ptr(), db.ptr(), do2.ptr(), R * D, nullptr);
+        drv.ctx_synchronize();
+
+        std::vector<float> ga(R * D), gn(R * D), gs(R * D);
+        da.copy_to_host(ga.data(), da.size());
+        do1.copy_to_host(gn.data(), do1.size());
+        do2.copy_to_host(gs.data(), do2.size());
+
+        std::vector<float> ref_a(R * D), ref_n(R * D), ref_s(R * D);
+        for (uint32_t r = 0u; r < R; ++r) {
+            double sq = 0.0;
+            for (uint32_t d = 0u; d < D; ++d) {
+                const double v = static_cast<double>(a[r * D + d]) + 0.75 * static_cast<double>(b[r * D + d]);
+                ref_a[r * D + d] = static_cast<float>(v);
+                sq += v * v;
+            }
+            const double inv = 1.0 / std::sqrt(sq / D + eps);
+            for (uint32_t d = 0u; d < D; ++d) {
+                ref_n[r * D + d] = static_cast<float>(ref_a[r * D + d] * inv * (1.0 + nw[d]));
+                const double g = ref_a[r * D + d];
+                ref_s[r * D + d] = static_cast<float>((g / (1.0 + std::exp(-g))) * b[r * D + d]);
+            }
+        }
+        const double ea = max_abs_diff(ga, ref_a);
+        const double en = max_abs_diff(gn, ref_n);
+        const double es = max_abs_diff(gs, ref_s);
+
+        // shared_gate_add: dst += sigmoid(dot(gate_w, x_norm)) * src
+        ops.shared_gate_add(do1.ptr(), db.ptr(), dgw.ptr(), da.ptr(), R, D, nullptr, true);
+        drv.ctx_synchronize();
+        std::vector<float> gsg(R * D), ref_sg = ref_n;
+        do1.copy_to_host(gsg.data(), do1.size());
+        for (uint32_t r = 0u; r < R; ++r) {
+            double dot = 0.0;
+            for (uint32_t d = 0u; d < D; ++d) dot += static_cast<double>(gw[d]) * ref_a[r * D + d];
+            const double gate = 1.0 / (1.0 + std::exp(-dot));
+            for (uint32_t d = 0u; d < D; ++d) ref_sg[r * D + d] = static_cast<float>(ref_sg[r * D + d] + gate * b[r * D + d]);
+        }
+        const double esg = max_abs_diff(gsg, ref_sg);
+
+        // mtp_unfolded_eh_cat
+        std::vector<uint16_t> emb16(16u * D);
+        for (size_t i = 0; i < emb16.size(); ++i) emb16[i] = f32_to_fp16_cpu(det_f32(0x605ULL, i, 1.0f));
+        DeviceBuffer demb, dcat;
+        demb.allocate(drv, emb16.size() * 2u); demb.copy_from_host(emb16.data(), demb.size());
+        dcat.allocate(drv, static_cast<size_t>(R) * 2u * D * 4u);
+        ops.mtp_unfolded_eh_cat(da.ptr(), 0ULL, 5, true, demb.ptr(), 16, 0ULL,
+                                dnw.ptr(), dgw.ptr(), dcat.ptr(), R, D, eps, nullptr, true, true);
+        drv.ctx_synchronize();
+        std::vector<float> gcat(static_cast<size_t>(R) * 2u * D), ref_cat(static_cast<size_t>(R) * 2u * D);
+        dcat.copy_to_host(gcat.data(), dcat.size());
+        for (uint32_t r = 0u; r < R; ++r) {
+            double sqe = 0.0, sqh = 0.0;
+            for (uint32_t d = 0u; d < D; ++d) {
+                const double ev = fp16_to_f32_cpu(emb16[5u * D + d]);
+                const double hv = ref_a[r * D + d];
+                sqe += ev * ev; sqh += hv * hv;
+            }
+            const double inve = 1.0 / std::sqrt(sqe / D + eps);
+            const double invh = 1.0 / std::sqrt(sqh / D + eps);
+            for (uint32_t d = 0u; d < D; ++d) {
+                ref_cat[r * 2u * D + d]     = static_cast<float>(fp16_to_f32_cpu(emb16[5u * D + d]) * inve * (1.0 + nw[d]));
+                ref_cat[r * 2u * D + D + d] = static_cast<float>(ref_a[r * D + d] * invh * (1.0 + gw[d]));
+            }
+        }
+        const double ecat = max_abs_diff(gcat, ref_cat);
+
+        // standalone partial_rope (half-split + interleaved)
+        const uint32_t n_tok = 2u, n_hd = 4u, hd = 64u, rd = 16u;
+        std::vector<float> hr0(n_tok * n_hd * hd);
+        for (size_t i = 0; i < hr0.size(); ++i) hr0[i] = det_f32(0x606ULL, i, 1.0f);
+        DeviceBuffer drope;
+        drope.allocate(drv, hr0.size() * 4u);
+        double er_max = 0.0;
+        for (int il = 0; il < 2; ++il) {
+            drope.copy_from_host(hr0.data(), drope.size());
+            ops.partial_rope(drope.ptr(), 0ULL, 17, n_tok, n_hd, hd, rd, 1e7f, il != 0, nullptr);
+            drv.ctx_synchronize();
+            std::vector<float> gr(hr0.size()), rr = hr0;
+            drope.copy_to_host(gr.data(), drope.size());
+            for (uint32_t t = 0u; t < n_tok; ++t) {
+                const double pos = 17.0 + t;
+                for (uint32_t h = 0u; h < n_hd; ++h) {
+                    for (uint32_t i = 0u; i < rd / 2u; ++i) {
+                        const double freq = std::pow(1e7, -static_cast<double>(2u * i) / rd);
+                        const double cs = std::cos(pos * freq), sn = std::sin(pos * freq);
+                        const size_t base = (static_cast<size_t>(t) * n_hd + h) * hd;
+                        const size_t i0 = base + (il ? 2u * i : i);
+                        const size_t i1 = base + (il ? 2u * i + 1u : i + rd / 2u);
+                        const double av = rr[i0], bv = rr[i1];
+                        rr[i0] = static_cast<float>(av * cs - bv * sn);
+                        rr[i1] = static_cast<float>(av * sn + bv * cs);
+                    }
+                }
+            }
+            er_max = std::max(er_max, max_abs_diff(gr, rr));
+        }
+
+        std::snprintf(msg, sizeof(msg), "axpy=%.1e norm=%.1e silu=%.1e sgate=%.1e mtp=%.1e rope=%.1e",
+                      ea, en, es, esg, ecat, er_max);
+        check(ea <= 1e-5 && en <= 1e-5 && es <= 1e-5 && esg <= 1e-5 && ecat <= 1e-5 && er_max <= 1e-5,
+              "Elementwise ops (axpy_rmsnorm, silu_mul, shared_gate_add, mtp_eh_cat) & partial_rope", msg);
+    }
+}
+
+// =============================================================================
+// TEST 2: GPU Semantic RAS Sampler vs Deterministic CPU Reference
+// =============================================================================
+int32_t sample_ras_cpu_ref(
+    const std::vector<float>& logits,
+    const std::vector<int32_t>& history,
+    const RasSampleParams& p,
+    uint64_t& rng_state
+) {
+    const int32_t V = static_cast<int32_t>(logits.size());
+    std::vector<float> work = logits;
+    if (p.repetition_penalty > 1.0001f && !history.empty() && p.rep_window > 0u) {
+        const size_t win = std::min<size_t>({history.size(), p.rep_window, 64u});
+        std::vector<int32_t> seen;
+        for (size_t k = 0; k < win; ++k) {
+            const int32_t tok = history[history.size() - 1u - k];
+            if (tok < 0 || tok >= V || tok == p.eos_index) continue;
+            if (std::find(seen.begin(), seen.end(), tok) != seen.end()) continue;
+            seen.push_back(tok);
+            work[static_cast<size_t>(tok)] = (work[static_cast<size_t>(tok)] > 0.0f)
+                ? (work[static_cast<size_t>(tok)] / p.repetition_penalty)
+                : (work[static_cast<size_t>(tok)] * p.repetition_penalty);
+        }
+    }
+
+    auto draw = [&](float temp, int32_t tk, float tp, float eps_cut, uint64_t seed) -> int32_t {
+        float mx = -1e38f;
+        int32_t midx = 0;
+        for (int32_t i = 0; i < V; ++i) {
+            if (work[static_cast<size_t>(i)] > mx) { mx = work[static_cast<size_t>(i)]; midx = i; }
+        }
+        if (temp <= 1e-5f || tk == 1 || V <= 1) return midx;
+        const float inv_t = 1.0f / temp;
+        double full_sum = 0.0;
+        std::vector<std::pair<float, int32_t>> items(static_cast<size_t>(V));
+        for (int32_t i = 0; i < V; ++i) {
+            items[static_cast<size_t>(i)] = {work[static_cast<size_t>(i)], i};
+            full_sum += std::exp(static_cast<double>(work[static_cast<size_t>(i)] - mx) * inv_t);
+        }
+        const int32_t eff_k = (tk > 0 && tk < V) ? tk : V;
+        std::partial_sort(items.begin(), items.begin() + eff_k, items.end(),
+                          [](const auto& a, const auto& b) {
+                              if (a.first != b.first) return a.first > b.first;
+                              return a.second < b.second;
+                          });
+        double cum = 0.0, kept_sum = 0.0;
+        std::vector<double> probs;
+        std::vector<int32_t> ids;
+        for (int32_t j = 0; j < eff_k; ++j) {
+            const double pr = std::exp(static_cast<double>(items[static_cast<size_t>(j)].first - mx) * inv_t) / full_sum;
+            cum += pr;
+            const bool pass_tp = (tp >= 1.0f || tp <= 0.0f) || (cum <= static_cast<double>(tp));
+            const bool pass_ep = (eps_cut <= 0.0f) || (pr >= static_cast<double>(eps_cut));
+            if (j == 0 || (pass_tp && pass_ep)) {
+                probs.push_back(pr);
+                ids.push_back(items[static_cast<size_t>(j)].second);
+                kept_sum += pr;
+            } else if (!pass_tp) {
+                break;
+            }
+        }
+        if (probs.size() <= 1u || kept_sum <= 0.0) return ids[0];
+        const uint64_t h = splitmix64_cpu(seed);
+        const double u = (static_cast<double>(h >> 11u) + 0.5) * (1.0 / 9007199254740992.0) * kept_sum;
+        double acc = 0.0;
+        for (size_t j = 0; j < probs.size(); ++j) {
+            acc += probs[j];
+            if (u <= acc) return ids[j];
+        }
+        return ids.back();
+    };
+
+    const uint64_t seed0 = rng_state;
+    const uint64_t seed1 = rng_state + 0x9E3779B97F4A7C15ULL;
+    int32_t tok = draw(p.temperature, p.top_k, p.top_p, p.eps_cut, seed0);
+    bool ras_hit = false;
+    if (p.temperature > 1e-5f && tok != p.eos_index && p.ras_window > 0u && p.ras_max_repeats > 0u) {
+        const size_t w = std::min<size_t>({history.size(), p.ras_window, 64u});
+        uint32_t hits = 0u;
+        for (size_t k = 0; k < w; ++k) {
+            if (history[history.size() - 1u - k] == tok) ++hits;
+        }
+        if (hits >= p.ras_max_repeats) {
+            ras_hit = true;
+            tok = draw(std::max(p.temperature, p.ras_temperature),
+                       std::max(p.top_k, p.ras_top_k), p.ras_top_p, 0.0f, seed1);
+        }
+    }
+    if (p.temperature > 1e-5f && p.top_k != 1 && V > 1) {
+        rng_state += 0x9E3779B97F4A7C15ULL;
+        if (ras_hit) rng_state += 0x9E3779B97F4A7C15ULL;
+    }
+    return tok;
+}
+
+void test_gpu_ras_sampler(const CudaDriver& drv, const CudaOpsDispatcher& ops) {
+    std::printf("\n--- [TEST 2] GPU Semantic RAS Sampler (Greedy, Rep-Penalty, Top-K/P, RAS, Ring Update) ---\n");
+    const uint32_t V = 4097u; // Drama-3 semantic vocab slice (0=EOS, 1..4096=semantic)
+    const uint32_t ring_cap = 64u;
+
+    std::vector<float> hlogits(V);
+    for (uint32_t i = 0; i < V; ++i) hlogits[i] = det_f32(0x404ULL, i, 2.0f);
+    hlogits[777] = 6.0f;
+    hlogits[888] = 5.2f;
+    hlogits[999] = 4.9f;
+
+    DeviceBuffer d_logits, d_ring, d_hlen, d_rng, d_out;
+    d_logits.allocate(drv, V * 4u);
+    d_ring.allocate(drv, ring_cap * 4u);
+    d_hlen.allocate(drv, 4u);
+    d_rng.allocate(drv, 8u);
+    d_out.allocate(drv, 4u);
+    d_logits.copy_from_host(hlogits.data(), d_logits.size());
+
+    // 2A: Greedy (temp = 0.0f)
+    {
+        RasSampleParams p{};
+        p.temperature = 0.0f;
+        p.repetition_penalty = 1.0f;
+        p.ras_window = 0u;
+        uint64_t rng = 42ULL;
+        d_rng.copy_from_host(&rng, 8u);
+        ops.sample_semantic_ras_gpu(d_logits.ptr(), 0ULL, 0ULL, 0, 0u, p, d_rng.ptr(), d_out.ptr(), 1u, V, nullptr);
+        drv.ctx_synchronize();
+        int32_t tok = -1;
+        d_out.copy_to_host(&tok, 4u);
+        check(tok == 777, "GPU sampler greedy (temp=0)", "tok=" + std::to_string(tok));
+    }
+
+    // 2B: Repetition penalty demotes 777 (6.0 / 1.5 = 4.0 < 5.2) -> 888 wins!
+    {
+        std::vector<int32_t> hring(ring_cap, 0);
+        hring[0] = 777;
+        hring[1] = 777; // duplicate in history must only apply penalty ONCE
+        d_ring.copy_from_host(hring.data(), d_ring.size());
+
+        RasSampleParams p{};
+        p.temperature = 0.0f;
+        p.repetition_penalty = 1.5f;
+        p.rep_window = 32u;
+        p.ras_window = 0u;
+        uint64_t rng = 42ULL;
+        d_rng.copy_from_host(&rng, 8u);
+        ops.sample_semantic_ras_gpu(d_logits.ptr(), d_ring.ptr(), 0ULL, 2, ring_cap, p, d_rng.ptr(), d_out.ptr(), 1u, V, nullptr);
+        drv.ctx_synchronize();
+        int32_t tok = -1;
+        d_out.copy_to_host(&tok, 4u);
+        check(tok == 888, "GPU sampler repetition penalty (deduplicated)", "tok=" + std::to_string(tok));
+    }
+
+    // 2C: Deterministic Top-K + Top-P + RAS + Device Ring Update across 12 steps vs CPU ref
+    {
+        std::vector<float> hlog2(V);
+        for (uint32_t i = 0; i < V; ++i) hlog2[i] = det_f32(0x505ULL, i, 1.5f);
+        // Make a tight cluster of top-8 tokens so RAS definitely triggers repeatedly!
+        for (uint32_t k = 0; k < 8u; ++k) hlog2[100u + k] = 4.2f - 0.05f * static_cast<float>(k);
+        d_logits.copy_from_host(hlog2.data(), d_logits.size());
+
+        d_ring.zero();
+        int32_t init_len = 0;
+        d_hlen.copy_from_host(&init_len, 4u);
+        uint64_t rng_gpu = 0xCAFEBABE12345678ULL;
+        uint64_t rng_cpu = rng_gpu;
+        d_rng.copy_from_host(&rng_gpu, 8u);
+
+        RasSampleParams p{};
+        p.temperature        = 0.7f;
+        p.top_k              = 30;
+        p.top_p              = 0.8f;
+        p.eps_cut            = 1e-3f;
+        p.repetition_penalty = 1.15f;
+        p.rep_window         = 32u;
+        p.ras_window         = 16u;
+        p.ras_max_repeats    = 1u;
+        p.ras_temperature    = 0.95f;
+        p.ras_top_k          = 30;
+        p.ras_top_p          = 0.92f;
+        p.eos_index          = 0;
+        p.update_ring        = true;
+
+        std::vector<int32_t> hist_cpu;
+        int matches = 0;
+        constexpr int kSteps = 12;
+        for (int s = 0; s < kSteps; ++s) {
+            ops.sample_semantic_ras_gpu(
+                d_logits.ptr(), d_ring.ptr(), d_hlen.ptr(), 0, ring_cap,
+                p, d_rng.ptr(), d_out.ptr(), 1u, V, nullptr);
+            drv.ctx_synchronize();
+            int32_t gtok = -1;
+            d_out.copy_to_host(&gtok, 4u);
+            const int32_t ctok = sample_ras_cpu_ref(hlog2, hist_cpu, p, rng_cpu);
+            hist_cpu.push_back(ctok);
+            if (gtok == ctok) ++matches;
+        }
+        int32_t final_hlen = 0;
+        d_hlen.copy_to_host(&final_hlen, 4u);
+        std::vector<int32_t> gpu_ring(ring_cap);
+        d_ring.copy_to_host(gpu_ring.data(), d_ring.size());
+        bool ring_ok = (final_hlen == kSteps);
+        for (int s = 0; s < kSteps; ++s) {
+            if (gpu_ring[static_cast<size_t>(s)] != hist_cpu[static_cast<size_t>(s)]) ring_ok = false;
+        }
+        char msg[128];
+        std::snprintf(msg, sizeof(msg), "matches=%d/%d, ring_len=%d, ring_exact=%s",
+                      matches, kSteps, final_hlen, ring_ok ? "YES" : "NO");
+        check(matches == kSteps && ring_ok, "GPU RAS sampler + device ring exact vs CPU ref", msg);
+    }
+
+    // 2D: All-equal logits tie stress (count(v >= gmax) == V >> top_k)
+    {
+        std::vector<float> hties(V, 1.0f);
+        d_logits.copy_from_host(hties.data(), d_logits.size());
+        RasSampleParams p{};
+        p.temperature = 0.8f;
+        p.top_k = 16;
+        p.top_p = 1.0f;
+        p.eps_cut = 0.0f;
+        p.repetition_penalty = 1.0f;
+        p.ras_window = 0u;
+        uint64_t rng = 7777ULL;
+        d_rng.copy_from_host(&rng, 8u);
+        ops.sample_semantic_ras_gpu(d_logits.ptr(), 0ULL, 0ULL, 0, 0u, p, d_rng.ptr(), d_out.ptr(), 1u, V, nullptr);
+        drv.ctx_synchronize();
+        int32_t gtok = -1;
+        d_out.copy_to_host(&gtok, 4u);
+        uint64_t rng_cpu = 7777ULL;
+        const int32_t ctok = sample_ras_cpu_ref(hties, {}, p, rng_cpu);
+        check(gtok == ctok && gtok >= 0 && gtok < 16, "GPU sampler 4097-way tie determinism",
+              "gpu=" + std::to_string(gtok) + " cpu=" + std::to_string(ctok));
+    }
+}
+
+// =============================================================================
+// TEST 3: Gated DeltaNet Chunk-64 Prefill (seq_len=96) vs 96 Sequential Steps
+// =============================================================================
+void test_deltanet_chunked_vs_sequential(const CudaDriver& drv, CudaOpsDispatcher& ops) {
+    std::printf("\n--- [TEST 3] Gated DeltaNet Chunk-64 Prefill (seq_len=96) vs 96 Sequential Steps ---\n");
+    DeltaNetConfig cfg{};
+    cfg.n_k = 16u;
+    cfg.n_v = 32u;
+    cfg.head_dim = 128u;
+    cfg.eps = 1e-6f;
+
+    const uint32_t T = 96u; // crosses chunk-64 boundary (64 + 32)
+    const uint32_t conv_dim = (2u * cfg.n_k + cfg.n_v) * cfg.head_dim; // 8192
+    const uint32_t v_dim    = cfg.n_v * cfg.head_dim;                  // 4096
+
+    std::vector<float> h_qkv(static_cast<size_t>(T) * conv_dim);
+    std::vector<float> h_z(static_cast<size_t>(T) * v_dim);
+    std::vector<float> h_a(static_cast<size_t>(T) * cfg.n_v);
+    std::vector<float> h_b(static_cast<size_t>(T) * cfg.n_v);
+    std::vector<float> h_cw(static_cast<size_t>(conv_dim) * 4u);
+    std::vector<float> h_alog(cfg.n_v);
+    std::vector<float> h_dt(cfg.n_v);
+    std::vector<float> h_nw(cfg.head_dim);
+    std::vector<float> h_cstate0(static_cast<size_t>(conv_dim) * 3u);
+    std::vector<float> h_sstate0(static_cast<size_t>(cfg.n_v) * cfg.head_dim * cfg.head_dim);
+
+    for (size_t i = 0; i < h_qkv.size(); ++i)    h_qkv[i]    = det_f32(0x1001ULL, i, 0.8f);
+    for (size_t i = 0; i < h_z.size(); ++i)      h_z[i]      = det_f32(0x1002ULL, i, 1.2f);
+    for (size_t i = 0; i < h_a.size(); ++i)      h_a[i]      = det_f32(0x1003ULL, i, 1.0f) - 1.5f;
+    for (size_t i = 0; i < h_b.size(); ++i)      h_b[i]      = det_f32(0x1004ULL, i, 1.5f);
+    for (size_t i = 0; i < h_cw.size(); ++i)     h_cw[i]     = det_f32(0x1005ULL, i, 0.35f);
+    for (size_t i = 0; i < h_alog.size(); ++i)   h_alog[i]   = det_f32(0x1006ULL, i, 0.5f) - 1.0f;
+    for (size_t i = 0; i < h_dt.size(); ++i)     h_dt[i]     = det_f32(0x1007ULL, i, 0.3f) - 0.5f;
+    for (size_t i = 0; i < h_nw.size(); ++i)     h_nw[i]     = 1.0f + det_f32(0x1008ULL, i, 0.2f);
+    for (size_t i = 0; i < h_cstate0.size(); ++i) h_cstate0[i] = det_f32(0x1009ULL, i, 0.5f);
+    for (size_t i = 0; i < h_sstate0.size(); ++i) h_sstate0[i] = det_f32(0x100AULL, i, 0.08f);
+
+    DeviceBuffer d_qkv, d_z, d_a, d_b, d_cw, d_alog, d_dt, d_nw;
+    DeviceBuffer d_cs_seq, d_ss_seq, d_out_seq;
+    DeviceBuffer d_cs_chk, d_ss_chk, d_out_chk;
+
+    d_qkv.allocate(drv, h_qkv.size() * 4u);       d_qkv.copy_from_host(h_qkv.data(), d_qkv.size());
+    d_z.allocate(drv, h_z.size() * 4u);           d_z.copy_from_host(h_z.data(), d_z.size());
+    d_a.allocate(drv, h_a.size() * 4u);           d_a.copy_from_host(h_a.data(), d_a.size());
+    d_b.allocate(drv, h_b.size() * 4u);           d_b.copy_from_host(h_b.data(), d_b.size());
+    d_cw.allocate(drv, h_cw.size() * 4u);         d_cw.copy_from_host(h_cw.data(), d_cw.size());
+    d_alog.allocate(drv, h_alog.size() * 4u);     d_alog.copy_from_host(h_alog.data(), d_alog.size());
+    d_dt.allocate(drv, h_dt.size() * 4u);         d_dt.copy_from_host(h_dt.data(), d_dt.size());
+    d_nw.allocate(drv, h_nw.size() * 4u);         d_nw.copy_from_host(h_nw.data(), d_nw.size());
+
+    d_cs_seq.allocate(drv, h_cstate0.size() * 4u); d_cs_seq.copy_from_host(h_cstate0.data(), d_cs_seq.size());
+    d_ss_seq.allocate(drv, h_sstate0.size() * 4u); d_ss_seq.copy_from_host(h_sstate0.data(), d_ss_seq.size());
+    d_out_seq.allocate(drv, static_cast<size_t>(T) * v_dim * 4u);
+
+    d_cs_chk.allocate(drv, h_cstate0.size() * 4u); d_cs_chk.copy_from_host(h_cstate0.data(), d_cs_chk.size());
+    d_ss_chk.allocate(drv, h_sstate0.size() * 4u); d_ss_chk.copy_from_host(h_sstate0.data(), d_ss_chk.size());
+    d_out_chk.allocate(drv, static_cast<size_t>(T) * v_dim * 4u);
+
+    // Run 96 sequential steps
+    for (uint32_t t = 0; t < T; ++t) {
+        const orbiq_status_t st = ops.deltanet_step(
+            d_qkv.ptr() + static_cast<size_t>(t) * conv_dim * 4u,
+            d_z.ptr()   + static_cast<size_t>(t) * v_dim * 4u,
+            d_a.ptr()   + static_cast<size_t>(t) * cfg.n_v * 4u,
+            d_b.ptr()   + static_cast<size_t>(t) * cfg.n_v * 4u,
+            d_cw.ptr(), d_cs_seq.ptr(), d_alog.ptr(), d_dt.ptr(), d_nw.ptr(),
+            d_ss_seq.ptr(),
+            d_out_seq.ptr() + static_cast<size_t>(t) * v_dim * 4u,
+            1u, nullptr, cfg);
+        if (st != ORBIQ_OK) {
+            check(false, "deltanet_step failed", "status=" + std::to_string(st));
+            return;
+        }
+    }
+
+    // Run chunk-64 WY prefill
+    const orbiq_status_t pf_st = ops.deltanet_prefill_chunked(
+        d_qkv.ptr(), d_z.ptr(), d_a.ptr(), d_b.ptr(),
+        d_cw.ptr(), d_cs_chk.ptr(), d_alog.ptr(), d_dt.ptr(), d_nw.ptr(),
+        d_ss_chk.ptr(), d_out_chk.ptr(), T, nullptr, cfg);
+    drv.ctx_synchronize();
+    if (pf_st != ORBIQ_OK) {
+        check(false, "deltanet_prefill_chunked failed", "status=" + std::to_string(pf_st));
+        return;
+    }
+
+    std::vector<float> out_seq(static_cast<size_t>(T) * v_dim), out_chk(out_seq.size());
+    std::vector<float> ss_seq(h_sstate0.size()), ss_chk(h_sstate0.size());
+    std::vector<float> cs_seq(h_cstate0.size()), cs_chk(h_cstate0.size());
+    d_out_seq.copy_to_host(out_seq.data(), d_out_seq.size());
+    d_out_chk.copy_to_host(out_chk.data(), d_out_chk.size());
+    d_ss_seq.copy_to_host(ss_seq.data(), d_ss_seq.size());
+    d_ss_chk.copy_to_host(ss_chk.data(), d_ss_chk.size());
+    d_cs_seq.copy_to_host(cs_seq.data(), d_cs_seq.size());
+    d_cs_chk.copy_to_host(cs_chk.data(), d_cs_chk.size());
+
+    const double err_out = max_abs_diff(out_chk, out_seq);
+    const double err_ss  = max_abs_diff(ss_chk, ss_seq);
+    const double err_cs  = max_abs_diff(cs_chk, cs_seq);
+    char msg[160];
+    std::snprintf(msg, sizeof(msg), "out_err=%.2e, ssm_err=%.2e, conv_err=%.2e (<=1e-4)",
+                  err_out, err_ss, err_cs);
+    check(err_out <= 1e-4 && err_ss <= 1e-4 && err_cs <= 1e-5,
+          "DeltaNet chunk-64 prefill (T=96) vs 96 sequential steps", msg);
+
+    // Also verify batched decode (B=3 with non-contiguous slot_ids {2, 0, 1})
+    {
+        const uint32_t B = 3u;
+        const int32_t slots[3] = {2, 0, 1};
+        DeviceBuffer d_slots, d_cs_b, d_ss_b, d_out_b;
+        d_slots.allocate(drv, sizeof(slots));
+        d_slots.copy_from_host(slots, sizeof(slots));
+        d_cs_b.allocate(drv, static_cast<size_t>(B) * h_cstate0.size() * 4u);
+        d_ss_b.allocate(drv, static_cast<size_t>(B) * h_sstate0.size() * 4u);
+        d_out_b.allocate(drv, static_cast<size_t>(B) * v_dim * 4u);
+        for (uint32_t s = 0; s < B; ++s) {
+            drv.memcpy_htod(d_cs_b.ptr() + static_cast<size_t>(s) * h_cstate0.size() * 4u, h_cstate0.data(), h_cstate0.size() * 4u);
+            drv.memcpy_htod(d_ss_b.ptr() + static_cast<size_t>(s) * h_sstate0.size() * 4u, h_sstate0.data(), h_sstate0.size() * 4u);
+        }
+        ops.deltanet_step(d_qkv.ptr(), d_z.ptr(), d_a.ptr(), d_b.ptr(),
+                          d_cw.ptr(), d_cs_b.ptr(), d_alog.ptr(), d_dt.ptr(), d_nw.ptr(),
+                          d_ss_b.ptr(), d_out_b.ptr(), B, nullptr, cfg, d_slots.ptr());
+        drv.ctx_synchronize();
+
+        // Compare slot 0 (batch index 0) against single-token step at t=0
+        std::vector<float> out_b(static_cast<size_t>(B) * v_dim);
+        d_out_b.copy_to_host(out_b.data(), d_out_b.size());
+        std::vector<float> b0(out_b.begin(), out_b.begin() + v_dim);
+        std::vector<float> s0(out_seq.begin(), out_seq.begin() + v_dim);
+        const double err_b0 = max_abs_diff(b0, s0);
+        std::snprintf(msg, sizeof(msg), "batch0_vs_seq0=%.2e (<=1e-5)", err_b0);
+        check(err_b0 <= 1e-5, "DeltaNet batched decode (B=3, slot indirection)", msg);
+    }
+}
+
+// =============================================================================
+// TEST 4: Causal FlashAttention Prefill & Paged GQA Decode vs Naive FP32 Reference
+// =============================================================================
+void naive_attn_ref(
+    const std::vector<float>& qg,
+    const std::vector<float>& k_in,
+    const std::vector<float>& v_in,
+    const std::vector<float>* q_nw,
+    const std::vector<float>* k_nw,
+    uint32_t seq_len,
+    const AttentionConfig& cfg,
+    std::vector<float>& out_ref
+) {
+    const uint32_t n_q = cfg.n_q, n_kv = cfg.n_kv, D = cfg.head_dim;
+    const uint32_t rot_dim = static_cast<uint32_t>(std::lround(static_cast<double>(D) * cfg.partial_rope)) & ~1u;
+    const uint32_t half_r = rot_dim / 2u;
+    const uint32_t q_stride = (cfg.q_row_stride > 0u)
+        ? cfg.q_row_stride
+        : (n_q * D * (cfg.gate_mode == AttnGateMode::None ? 1u : 2u));
+    const uint32_t kv_stride = (cfg.kv_row_stride > 0u) ? cfg.kv_row_stride : (n_kv * D);
+
+    std::vector<float> q_rot(static_cast<size_t>(seq_len) * n_q * D);
+    std::vector<float> k_rot(static_cast<size_t>(seq_len) * n_kv * D);
+    std::vector<float> v_all(static_cast<size_t>(seq_len) * n_kv * D);
+
+    auto norm_and_rope = [&](std::vector<float>& vec, const std::vector<float>* nw, uint32_t pos) {
+        if (nw) {
+            double sq = 0.0;
+            for (uint32_t d = 0; d < D; ++d) sq += static_cast<double>(vec[d]) * vec[d];
+            const double inv = 1.0 / std::sqrt(sq / D + cfg.eps);
+            for (uint32_t d = 0; d < D; ++d) {
+                const double w = (*nw)[d] + (cfg.zero_centered_qknorm ? 1.0 : 0.0);
+                vec[d] = static_cast<float>(vec[d] * inv * w);
+            }
+        }
+        for (uint32_t i = 0; i < half_r; ++i) {
+            const double freq = std::pow(static_cast<double>(cfg.rope_theta), -static_cast<double>(2u * i) / rot_dim);
+            const double ang  = static_cast<double>(pos) * freq;
+            const double sn = std::sin(ang), cs = std::cos(ang);
+            const uint32_t i0 = cfg.rotary_interleaved ? (2u * i) : i;
+            const uint32_t i1 = cfg.rotary_interleaved ? (2u * i + 1u) : (i + half_r);
+            const double a = vec[i0], b = vec[i1];
+            vec[i0] = static_cast<float>(a * cs - b * sn);
+            vec[i1] = static_cast<float>(a * sn + b * cs);
+        }
+    };
+
+    std::vector<float> tmp(D);
+    for (uint32_t t = 0; t < seq_len; ++t) {
+        for (uint32_t h = 0; h < n_q; ++h) {
+            const size_t q_off = (cfg.gate_mode == AttnGateMode::InterleavedPerHead)
+                ? (static_cast<size_t>(t) * q_stride + static_cast<size_t>(h) * 2u * D)
+                : (static_cast<size_t>(t) * q_stride + static_cast<size_t>(h) * D);
+            for (uint32_t d = 0; d < D; ++d) tmp[d] = qg[q_off + d];
+            norm_and_rope(tmp, q_nw, t);
+            std::memcpy(q_rot.data() + (static_cast<size_t>(t) * n_q + h) * D, tmp.data(), D * 4u);
+        }
+        for (uint32_t h = 0; h < n_kv; ++h) {
+            const size_t kv_off = static_cast<size_t>(t) * kv_stride + static_cast<size_t>(h) * D;
+            for (uint32_t d = 0; d < D; ++d) tmp[d] = k_in[kv_off + d];
+            norm_and_rope(tmp, k_nw, t);
+            std::memcpy(k_rot.data() + (static_cast<size_t>(t) * n_kv + h) * D, tmp.data(), D * 4u);
+            std::memcpy(v_all.data() + (static_cast<size_t>(t) * n_kv + h) * D, v_in.data() + kv_off, D * 4u);
+        }
+    }
+
+    out_ref.assign(static_cast<size_t>(seq_len) * n_q * D, 0.0f);
+    const double scale = 1.0 / std::sqrt(static_cast<double>(D));
+    for (uint32_t t = 0; t < seq_len; ++t) {
+        for (uint32_t hq = 0; hq < n_q; ++hq) {
+            const uint32_t hk = hq / (n_q / n_kv);
+            const float* qr = q_rot.data() + (static_cast<size_t>(t) * n_q + hq) * D;
+            std::vector<double> scores(t + 1u);
+            double mx = -1e30;
+            for (uint32_t s = 0; s <= t; ++s) {
+                const float* kr = k_rot.data() + (static_cast<size_t>(s) * n_kv + hk) * D;
+                double dot = 0.0;
+                for (uint32_t d = 0; d < D; ++d) dot += static_cast<double>(qr[d]) * kr[d];
+                scores[s] = dot * scale;
+                mx = std::max(mx, scores[s]);
+            }
+            double lsum = 0.0;
+            for (uint32_t s = 0; s <= t; ++s) {
+                scores[s] = std::exp(scores[s] - mx);
+                lsum += scores[s];
+            }
+            for (uint32_t d = 0; d < D; ++d) {
+                double acc = 0.0;
+                for (uint32_t s = 0; s <= t; ++s) {
+                    acc += scores[s] * v_all[(static_cast<size_t>(s) * n_kv + hk) * D + d];
+                }
+                double val = acc / lsum;
+                if (cfg.gate_mode != AttnGateMode::None) {
+                    const size_t g_off = (cfg.gate_mode == AttnGateMode::InterleavedPerHead)
+                        ? (static_cast<size_t>(t) * q_stride + static_cast<size_t>(hq) * 2u * D + D + d)
+                        : (static_cast<size_t>(t) * q_stride + static_cast<size_t>(n_q + hq) * D + d);
+                    const double gv = 1.0 / (1.0 + std::exp(-static_cast<double>(qg[g_off])));
+                    val *= gv;
+                }
+                out_ref[(static_cast<size_t>(t) * n_q + hq) * D + d] = static_cast<float>(val);
+            }
+        }
+    }
+}
+
+void test_attention_prefill_and_paged_decode(const CudaDriver& drv, CudaOpsDispatcher& ops) {
+    std::printf("\n--- [TEST 4] Causal FlashAttention Prefill (seq=64) & Paged GQA Decode (page_size=16) ---\n");
+    AttentionConfig cfg{};
+    cfg.head_dim = 256u;
+    cfg.n_q = 16u;
+    cfg.n_kv = 2u;
+    cfg.page_size = 16u;
+    cfg.partial_rope = 0.25f;
+    cfg.rope_theta = 1e7f;
+    cfg.eps = 1e-6f;
+    cfg.gate_mode = AttnGateMode::InterleavedPerHead;
+    cfg.rotary_interleaved = false;
+    cfg.zero_centered_qknorm = true;
+    cfg.qknorm_w_is_f32 = true;
+
+    const uint32_t T_total = 70u; // 64 prefill + 6 decode steps crossing page boundary at 64!
+    const uint32_t q_stride  = cfg.n_q * cfg.head_dim * 2u;
+    const uint32_t kv_stride = cfg.n_kv * cfg.head_dim;
+
+    std::vector<float> h_qg(static_cast<size_t>(T_total) * q_stride);
+    std::vector<float> h_k(static_cast<size_t>(T_total) * kv_stride);
+    std::vector<float> h_v(static_cast<size_t>(T_total) * kv_stride);
+    std::vector<float> h_qnw(cfg.head_dim), h_knw(cfg.head_dim);
+
+    for (size_t i = 0; i < h_qg.size(); ++i)  h_qg[i]  = det_f32(0x2001ULL, i, 0.9f);
+    for (size_t i = 0; i < h_k.size(); ++i)   h_k[i]   = det_f32(0x2002ULL, i, 0.9f);
+    for (size_t i = 0; i < h_v.size(); ++i)   h_v[i]   = det_f32(0x2003ULL, i, 0.9f);
+    for (uint32_t i = 0; i < cfg.head_dim; ++i) {
+        h_qnw[i] = det_f32(0x2004ULL, i, 0.2f);
+        h_knw[i] = det_f32(0x2005ULL, i, 0.2f);
+    }
+
+    std::vector<float> ref_all;
+    naive_attn_ref(h_qg, h_k, h_v, &h_qnw, &h_knw, T_total, cfg, ref_all);
+
+    // Shuffled physical pages to prove block_table indirection works properly
+    const uint32_t num_pages = 16u;
+    const uint32_t max_pages_per_seq = 8u;
+    const int32_t bt_seq0[8] = {5, 2, 7, 1, 4, 0, 6, 3};
+
+    DeviceBuffer d_qg, d_k, d_v, d_qnw, d_knw, d_kv_pages, d_bt, d_out;
+    d_qg.allocate(drv, h_qg.size() * 4u);   d_qg.copy_from_host(h_qg.data(), d_qg.size());
+    d_k.allocate(drv, h_k.size() * 4u);     d_k.copy_from_host(h_k.data(), d_k.size());
+    d_v.allocate(drv, h_v.size() * 4u);     d_v.copy_from_host(h_v.data(), d_v.size());
+    d_qnw.allocate(drv, h_qnw.size() * 4u); d_qnw.copy_from_host(h_qnw.data(), d_qnw.size());
+    d_knw.allocate(drv, h_knw.size() * 4u); d_knw.copy_from_host(h_knw.data(), d_knw.size());
+    d_kv_pages.allocate(drv, static_cast<size_t>(num_pages) * 2u * cfg.n_kv * cfg.page_size * cfg.head_dim * 2u);
+    d_kv_pages.zero();
+    d_bt.allocate(drv, sizeof(bt_seq0));    d_bt.copy_from_host(bt_seq0, sizeof(bt_seq0));
+    d_out.allocate(drv, static_cast<size_t>(T_total) * cfg.n_q * cfg.head_dim * 4u);
+
+    // 4A: Causal FlashAttention Prefill (seq_len = 64, start_pos = 0)
+    const uint32_t T_pf = 64u;
+    const orbiq_status_t pf_st = ops.causal_flash_attn_prefill(
+        d_qg.ptr(), d_k.ptr(), d_v.ptr(), d_qnw.ptr(), d_knw.ptr(),
+        d_kv_pages.ptr(), d_bt.ptr(), 0u, T_pf, d_out.ptr(), nullptr, cfg);
+    drv.ctx_synchronize();
+    if (pf_st != ORBIQ_OK) {
+        check(false, "causal_flash_attn_prefill failed", "status=" + std::to_string(pf_st));
+        return;
+    }
+
+    std::vector<float> gout_pf(static_cast<size_t>(T_pf) * cfg.n_q * cfg.head_dim);
+    drv.memcpy_dtoh(gout_pf.data(), d_out.ptr(), gout_pf.size() * 4u);
+    std::vector<float> ref_pf(ref_all.begin(), ref_all.begin() + gout_pf.size());
+    const double err_pf = max_abs_diff(gout_pf, ref_pf);
+    char msg[128];
+    std::snprintf(msg, sizeof(msg), "max_abs=%.2e (<=5e-4)", err_pf);
+    check(err_pf <= 5e-4, "Causal FlashAttention prefill (seq=64, D=256, gate, qk_norm, RoPE 0.25)", msg);
+
+    // 4B: Paged GQA Decode across page boundaries (steps 64..69 -> lengths 65..70)
+    DeviceBuffer d_sl;
+    d_sl.allocate(drv, 4u);
+    double max_dec_err = 0.0;
+    for (uint32_t t = T_pf; t < T_total; ++t) {
+        int32_t sl = static_cast<int32_t>(t + 1u);
+        d_sl.copy_from_host(&sl, 4u);
+        const orbiq_status_t dst = ops.paged_gqa_decode(
+            d_qg.ptr() + static_cast<size_t>(t) * q_stride * 4u,
+            d_k.ptr()  + static_cast<size_t>(t) * kv_stride * 4u,
+            d_v.ptr()  + static_cast<size_t>(t) * kv_stride * 4u,
+            d_qnw.ptr(), d_knw.ptr(),
+            d_kv_pages.ptr(), d_bt.ptr(), max_pages_per_seq, d_sl.ptr(),
+            d_out.ptr() + static_cast<size_t>(t) * cfg.n_q * cfg.head_dim * 4u,
+            1u, nullptr, cfg);
+        if (dst != ORBIQ_OK) {
+            check(false, "paged_gqa_decode failed", "status=" + std::to_string(dst));
+            return;
+        }
+    }
+    drv.ctx_synchronize();
+
+    std::vector<float> gout_dec(static_cast<size_t>(T_total - T_pf) * cfg.n_q * cfg.head_dim);
+    drv.memcpy_dtoh(gout_dec.data(),
+                    d_out.ptr() + static_cast<size_t>(T_pf) * cfg.n_q * cfg.head_dim * 4u,
+                    gout_dec.size() * 4u);
+    std::vector<float> ref_dec(ref_all.begin() + static_cast<size_t>(T_pf) * cfg.n_q * cfg.head_dim, ref_all.end());
+    max_dec_err = max_abs_diff(gout_dec, ref_dec);
+    std::snprintf(msg, sizeof(msg), "max_abs=%.2e (<=5e-4, steps 64..69 crossing page 4)", max_dec_err);
+    check(max_dec_err <= 5e-4, "Paged GQA decode across page boundaries (page_size=16)", msg);
+
+    // 4C: Batched Paged GQA Decode (B=2, different seq_lens=16 & 17 on disjoint physical pages)
+    {
+        // Populate sequence 1 (length 16) via prefill on pages {8, 9}, then batched decode seq0@len=70 (reuse page 4) & seq1@len=17
+        const uint32_t T1_pf = 16u;
+        const int32_t bt_batch[16] = {
+            5, 2, 7, 1, 4, 0, 6, 3,    // seq 0 pages
+            8, 9, 10, 11, 12, 13, 14, 15 // seq 1 pages
+        };
+        DeviceBuffer d_bt2, d_sl2, d_qg2, d_k2, d_v2, d_out2, d_out_s1pf;
+        d_bt2.allocate(drv, sizeof(bt_batch));
+        d_bt2.copy_from_host(bt_batch, sizeof(bt_batch));
+        d_out_s1pf.allocate(drv, static_cast<size_t>(T1_pf) * cfg.n_q * cfg.head_dim * 4u);
+
+        // Prefill seq 1 tokens 0..15 into pages {8}
+        ops.causal_flash_attn_prefill(
+            d_qg.ptr(), d_k.ptr(), d_v.ptr(), d_qnw.ptr(), d_knw.ptr(),
+            d_kv_pages.ptr(), d_bt2.ptr() + 8u * 4u, 0u, T1_pf, d_out_s1pf.ptr(), nullptr, cfg);
+
+        // Build batch=2 inputs: b=0 -> token 69 (seq_len=70), b=1 -> token 16 (seq_len=17, crosses page 0->1!)
+        std::vector<float> b_qg(2u * q_stride), b_k(2u * kv_stride), b_v(2u * kv_stride);
+        std::memcpy(b_qg.data(),            h_qg.data() + 69u * q_stride,  q_stride * 4u);
+        std::memcpy(b_qg.data() + q_stride, h_qg.data() + 16u * q_stride,  q_stride * 4u);
+        std::memcpy(b_k.data(),             h_k.data()  + 69u * kv_stride, kv_stride * 4u);
+        std::memcpy(b_k.data() + kv_stride, h_k.data()  + 16u * kv_stride, kv_stride * 4u);
+        std::memcpy(b_v.data(),             h_v.data()  + 69u * kv_stride, kv_stride * 4u);
+        std::memcpy(b_v.data() + kv_stride, h_v.data()  + 16u * kv_stride, kv_stride * 4u);
+        const int32_t sl2[2] = {70, 17};
+
+        d_qg2.allocate(drv, b_qg.size() * 4u); d_qg2.copy_from_host(b_qg.data(), d_qg2.size());
+        d_k2.allocate(drv, b_k.size() * 4u);   d_k2.copy_from_host(b_k.data(), d_k2.size());
+        d_v2.allocate(drv, b_v.size() * 4u);   d_v2.copy_from_host(b_v.data(), d_v2.size());
+        d_sl2.allocate(drv, sizeof(sl2));      d_sl2.copy_from_host(sl2, sizeof(sl2));
+        d_out2.allocate(drv, 2u * cfg.n_q * cfg.head_dim * 4u);
+
+        ops.paged_gqa_decode(
+            d_qg2.ptr(), d_k2.ptr(), d_v2.ptr(), d_qnw.ptr(), d_knw.ptr(),
+            d_kv_pages.ptr(), d_bt2.ptr(), max_pages_per_seq, d_sl2.ptr(),
+            d_out2.ptr(), 2u, nullptr, cfg);
+        drv.ctx_synchronize();
+
+        std::vector<float> gout2(2u * cfg.n_q * cfg.head_dim);
+        d_out2.copy_to_host(gout2.data(), d_out2.size());
+        const size_t row_el = cfg.n_q * cfg.head_dim;
+        std::vector<float> gb0(gout2.begin(), gout2.begin() + row_el);
+        std::vector<float> gb1(gout2.begin() + row_el, gout2.end());
+        std::vector<float> rb0(ref_all.begin() + 69u * row_el, ref_all.begin() + 70u * row_el);
+        std::vector<float> rb1(ref_all.begin() + 16u * row_el, ref_all.begin() + 17u * row_el);
+        const double e0 = max_abs_diff(gb0, rb0);
+        const double e1 = max_abs_diff(gb1, rb1);
+        std::snprintf(msg, sizeof(msg), "b0(len=70)=%.2e, b1(len=17)=%.2e (<=5e-4)", e0, e1);
+        check(e0 <= 5e-4 && e1 <= 5e-4, "Batched Paged GQA decode (B=2, mixed seq_lens)", msg);
+    }
+
+    // 4D: MTP-style attention (Planar [Q, Gate, K, V], interleaved RoPE, no QK-norm)
+    {
+        AttentionConfig mtp = cfg;
+        mtp.gate_mode = AttnGateMode::Planar;
+        mtp.rotary_interleaved = true;
+        mtp.q_row_stride = (2u * mtp.n_q + 2u * mtp.n_kv) * mtp.head_dim;
+        mtp.kv_row_stride = mtp.q_row_stride;
+
+        const uint32_t Tm = 20u;
+        std::vector<float> h_wqkv(static_cast<size_t>(Tm) * mtp.q_row_stride);
+        for (size_t i = 0; i < h_wqkv.size(); ++i) h_wqkv[i] = det_f32(0x3001ULL, i, 0.6f);
+
+        const size_t k_off_el = 2u * mtp.n_q * mtp.head_dim;
+        const size_t v_off_el = k_off_el + mtp.n_kv * mtp.head_dim;
+        std::vector<float> hk_view(h_wqkv.begin() + k_off_el, h_wqkv.end());
+        std::vector<float> hv_view(h_wqkv.begin() + v_off_el, h_wqkv.end());
+        std::vector<float> ref_mtp;
+        naive_attn_ref(h_wqkv, hk_view, hv_view, nullptr, nullptr, Tm, mtp, ref_mtp);
+
+        DeviceBuffer d_wqkv, d_out_m;
+        d_wqkv.allocate(drv, h_wqkv.size() * 4u);
+        d_wqkv.copy_from_host(h_wqkv.data(), d_wqkv.size());
+        d_out_m.allocate(drv, static_cast<size_t>(Tm) * mtp.n_q * mtp.head_dim * 4u);
+        d_kv_pages.zero();
+
+        ops.causal_flash_attn_prefill(
+            d_wqkv.ptr(),
+            d_wqkv.ptr() + k_off_el * 4u,
+            d_wqkv.ptr() + v_off_el * 4u,
+            0ULL, 0ULL,
+            d_kv_pages.ptr(), d_bt.ptr(), 0u, Tm, d_out_m.ptr(), nullptr, mtp);
+        drv.ctx_synchronize();
+
+        std::vector<float> gm(ref_mtp.size());
+        d_out_m.copy_to_host(gm.data(), d_out_m.size());
+        const double em = max_abs_diff(gm, ref_mtp);
+        std::snprintf(msg, sizeof(msg), "max_abs=%.2e (<=5e-4)", em);
+        check(em <= 5e-4, "MTP Planar-gate + Interleaved-RoPE Causal FlashAttention", msg);
+    }
+}
+
+} // namespace
+
+int main() {
+    std::printf("=== Orbiq Engine G2-OPS Live GPU Verification ===\n");
+    CudaDriver drv;
+    std::string err;
+    if (drv.open(0, &err) != ORBIQ_OK) {
+        std::fprintf(stderr, "FATAL: CudaDriver::open failed: %s\n", err.c_str());
+        return 1;
+    }
+    const auto& info = drv.device_info();
+    const auto telem = drv.query_telemetry();
+    std::printf("GPU: %s (sm_%d%d, %d SMs, %.2f GiB VRAM, SM=%u MHz, temp=%u C)\n",
+                info.name.c_str(), info.cc_major, info.cc_minor, info.multiprocessor_count,
+                static_cast<double>(info.total_vram_bytes) / (1024.0 * 1024.0 * 1024.0),
+                telem.sm_clock_mhz, telem.temp_c);
+
+    PtxKernelRegistry reg;
+    if (reg.load_all(drv, /*enforce_zero_local=*/true, &err) != ORBIQ_OK) {
+        std::fprintf(stderr, "FATAL: PtxKernelRegistry::load_all failed: %s\n", err.c_str());
+        return 1;
+    }
+
+    CudaOpsDispatcher ops;
+    if (ops.init(drv, reg, &err) != ORBIQ_OK) {
+        std::fprintf(stderr, "FATAL: CudaOpsDispatcher::init failed: %s\n", err.c_str());
+        return 1;
+    }
+
+    test_zero_local_audit(reg);
+    test_norm_and_router(drv, ops);
+    test_gpu_ras_sampler(drv, ops);
+    test_deltanet_chunked_vs_sequential(drv, ops);
+    test_attention_prefill_and_paged_decode(drv, ops);
+
+    // Moved-from RAII invariant check on CudaOpsDispatcher
+    {
+        CudaOpsDispatcher moved_ops(std::move(ops));
+        const bool move_ok = !ops.is_ready() && (ops.workspace_bytes() == 0u) &&
+                             moved_ops.is_ready() && (moved_ops.workspace_bytes() > 0u);
+        CudaOpsDispatcher moved_ops2;
+        moved_ops2 = std::move(moved_ops);
+        const bool assign_ok = !moved_ops.is_ready() && (moved_ops.workspace_bytes() == 0u) &&
+                               moved_ops2.is_ready() && (moved_ops2.workspace_bytes() > 0u);
+        check(move_ok && assign_ok, "CudaOpsDispatcher move ctor/assign clears moved-from state");
+    }
+
+    if (g_failures > 0) {
+        std::fprintf(stderr, "\nFAIL: test_cuda_ops (%d failure(s))\n", g_failures);
+        return 1;
+    }
+    std::printf("\nPASS: test_cuda_ops (G2-OPS green: 18/18 loc=0 B, DeltaNet <=1e-4, FlashAttn/Paged <=5e-4, GPU RAS exact)\n");
+    return 0;
+}
