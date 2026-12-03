@@ -1,0 +1,453 @@
+#include "runtime/pinned_dma.h"
+
+#include <algorithm>
+#include <cstring>
+
+namespace orbiq::runtime {
+namespace {
+
+uint64_t align_up_256(uint64_t v) noexcept {
+    return (v + 255ULL) & ~255ULL;
+}
+
+} // namespace
+
+// =============================================================================
+// PinnedExpertStore
+// =============================================================================
+
+orbiq_status_t PinnedExpertStore::init(
+    uint32_t     num_layers,
+    uint32_t     experts_per_layer,
+    std::string* err_out
+) {
+    clear();
+    if (num_layers == 0u || experts_per_layer == 0u) {
+        if (err_out) *err_out = "PinnedExpertStore::init requires num_layers > 0 and experts_per_layer > 0";
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+    num_layers_        = num_layers;
+    experts_per_layer_ = experts_per_layer;
+    experts_.resize(static_cast<size_t>(num_layers) * experts_per_layer);
+    for (uint32_t L = 0u; L < num_layers; ++L) {
+        for (uint32_t E = 0u; E < experts_per_layer; ++E) {
+            auto& d = experts_[static_cast<size_t>(L) * experts_per_layer + E];
+            d.layer_idx  = L;
+            d.expert_idx = E;
+        }
+    }
+    return ORBIQ_OK;
+}
+
+orbiq_status_t PinnedExpertStore::init_from_omoe(
+    const format::OmoeReader& reader,
+    uint32_t                  num_layers,
+    uint32_t                  experts_per_layer,
+    std::string*              err_out
+) {
+    if (!reader.is_open()) {
+        if (err_out) *err_out = "PinnedExpertStore::init_from_omoe: OmoeReader not open";
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+    const orbiq_status_t st = init(num_layers, experts_per_layer, err_out);
+    if (st != ORBIQ_OK) return st;
+
+    for (uint32_t L = 0u; L < num_layers; ++L) {
+        for (uint32_t E = 0u; E < experts_per_layer; ++E) {
+            const std::string pfx =
+                "layers." + std::to_string(L) + ".mlp.experts." + std::to_string(E) + ".";
+            const auto* tg = reader.find_tensor(pfx + "gate_proj");
+            const auto* tu = reader.find_tensor(pfx + "up_proj");
+            const auto* td = reader.find_tensor(pfx + "down_proj");
+            if (!tg || !tu || !td) {
+                if (err_out) *err_out = "PinnedExpertStore: missing routed expert tensors for " + pfx;
+                clear();
+                return ORBIQ_ERR_NOT_FOUND;
+            }
+            ExpertHostDesc d{};
+            d.layer_idx  = L;
+            d.expert_idx = E;
+            d.codec_id   = tg->codec_id;
+            if (tg->orig_shape.size() >= 2u) {
+                d.m_inter  = static_cast<uint32_t>(tg->orig_shape[0]);
+                d.k_hidden = static_cast<uint32_t>(tg->orig_shape[1]);
+            } else if (tg->shape.size() >= 2u) {
+                d.m_inter  = static_cast<uint32_t>(tg->shape[0]);
+                d.k_hidden = static_cast<uint32_t>(tg->shape[1]);
+            }
+            d.n_active = tg->metadata.zero_skip
+                ? tg->metadata.n_active
+                : ((tg->shape.size() >= 1u) ? static_cast<uint32_t>(tg->shape[0]) : d.m_inter);
+            d.down_padded_k = tg->metadata.zero_skip
+                ? tg->metadata.down_padded_k
+                : ((td->shape.size() >= 2u) ? static_cast<uint32_t>(td->shape[1]) : d.m_inter);
+
+            d.gw_ptr = tg->payload.data; d.gw_bytes = tg->payload.size;
+            d.gs_ptr = tg->scales.data;  d.gs_bytes = tg->scales.size;
+            d.uw_ptr = tu->payload.data; d.uw_bytes = tu->payload.size;
+            d.us_ptr = tu->scales.data;  d.us_bytes = tu->scales.size;
+            d.dw_ptr = td->payload.data; d.dw_bytes = td->payload.size;
+            d.ds_ptr = td->scales.data;  d.ds_bytes = td->scales.size;
+            experts_[static_cast<size_t>(L) * experts_per_layer + E] = d;
+        }
+    }
+    return ORBIQ_OK;
+}
+
+orbiq_status_t PinnedExpertStore::set_expert(const ExpertHostDesc& desc) {
+    if (desc.layer_idx >= num_layers_ || desc.expert_idx >= experts_per_layer_) {
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+    experts_[static_cast<size_t>(desc.layer_idx) * experts_per_layer_ + desc.expert_idx] = desc;
+    return ORBIQ_OK;
+}
+
+orbiq_status_t PinnedExpertStore::materialize_pinned_uva(
+    const cuda::CudaDriver& driver,
+    std::string*            err_out
+) {
+    if (!driver.is_open() || experts_.empty()) {
+        if (err_out) *err_out = "PinnedExpertStore::materialize_pinned_uva invalid state";
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+    size_t total_bytes = 0u;
+    for (const auto& e : experts_) {
+        total_bytes += static_cast<size_t>(align_up_256(e.gw_bytes) + align_up_256(e.gs_bytes) +
+                                           align_up_256(e.uw_bytes) + align_up_256(e.us_bytes) +
+                                           align_up_256(e.dw_bytes) + align_up_256(e.ds_bytes));
+    }
+    if (total_bytes == 0u) return ORBIQ_OK;
+
+    pinned_backing_.free();
+    const orbiq_status_t st = pinned_backing_.allocate(
+        driver, total_bytes,
+        cuda::kCuMemHostAllocPortable | cuda::kCuMemHostAllocDevicemap);
+    if (st != ORBIQ_OK) {
+        if (err_out) *err_out = "PinnedExpertStore: cuMemHostAlloc failed: " + driver.last_error();
+        return st;
+    }
+
+    uint8_t* h_base = static_cast<uint8_t*>(pinned_backing_.host_ptr());
+    const cuda::DevicePtr d_base = pinned_backing_.device_ptr();
+    size_t off = 0u;
+
+    auto copy_field = [&](const uint8_t*& src, size_t nbytes, uint64_t& dev_out) {
+        if (src && nbytes > 0u) {
+            std::memcpy(h_base + off, src, nbytes);
+            src     = h_base + off;
+            dev_out = d_base + off;
+            off    += static_cast<size_t>(align_up_256(nbytes));
+        } else {
+            dev_out = 0ULL;
+        }
+    };
+
+    for (auto& e : experts_) {
+        cuda::DeviceExpertSlot us{};
+        copy_field(e.gw_ptr, e.gw_bytes, us.gw);
+        copy_field(e.gs_ptr, e.gs_bytes, us.gs);
+        copy_field(e.uw_ptr, e.uw_bytes, us.uw);
+        copy_field(e.us_ptr, e.us_bytes, us.us);
+        copy_field(e.dw_ptr, e.dw_bytes, us.dw);
+        copy_field(e.ds_ptr, e.ds_bytes, us.ds);
+        us.n_active      = e.n_active;
+        us.down_padded_k = e.down_padded_k;
+        e.uva_slot       = us;
+    }
+    return ORBIQ_OK;
+}
+
+void PinnedExpertStore::clear() noexcept {
+    pinned_backing_.free();
+    experts_.clear();
+    num_layers_        = 0u;
+    experts_per_layer_ = 0u;
+}
+
+const ExpertHostDesc* PinnedExpertStore::find(
+    uint32_t layer_idx,
+    uint32_t expert_idx
+) const noexcept {
+    if (layer_idx >= num_layers_ || expert_idx >= experts_per_layer_) return nullptr;
+    return &experts_[static_cast<size_t>(layer_idx) * experts_per_layer_ + expert_idx];
+}
+
+// =============================================================================
+// AsyncExpertDma
+// =============================================================================
+
+orbiq_status_t AsyncExpertDma::init(
+    const cuda::CudaDriver& driver,
+    const ExpertSlotLayout& layout,
+    uint32_t                max_inflight_misses,
+    bool                    enable_uva_zero_copy,
+    cuda::ICodecBackend*    codec_backend,
+    std::string*            err_out
+) {
+    shutdown();
+    if (!driver.is_open() || layout.slot_bytes == 0ULL || max_inflight_misses == 0u) {
+        if (err_out) *err_out = "AsyncExpertDma::init invalid arguments";
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+
+    driver_               = &driver;
+    codec_backend_        = codec_backend;
+    layout_               = layout;
+    max_inflight_         = max_inflight_misses;
+    enable_uva_zero_copy_ = enable_uva_zero_copy;
+
+    orbiq_status_t st = copy_stream_.create(driver, cuda::kCuStreamNonBlocking);
+    if (st != ORBIQ_OK) {
+        if (err_out) *err_out = "AsyncExpertDma: failed creating copy_stream";
+        shutdown();
+        return st;
+    }
+    st = copy_done_ev_.create(driver, cuda::kCuEventDisableTiming);
+    if (st != ORBIQ_OK) {
+        if (err_out) *err_out = "AsyncExpertDma: failed creating copy_done_event";
+        shutdown();
+        return st;
+    }
+    st = compute_ready_ev_.create(driver, cuda::kCuEventDisableTiming);
+    if (st != ORBIQ_OK) {
+        if (err_out) *err_out = "AsyncExpertDma: failed creating compute_ready_event";
+        shutdown();
+        return st;
+    }
+
+    const size_t staging_bytes =
+        static_cast<size_t>(max_inflight_misses) * static_cast<size_t>(layout.slot_bytes);
+    st = staging_pinned_.allocate(driver, staging_bytes, cuda::kCuMemHostAllocPortable);
+    if (st != ORBIQ_OK) {
+        if (err_out) *err_out = "AsyncExpertDma: failed allocating pinned staging buffer";
+        shutdown();
+        return st;
+    }
+
+    if (codec_backend_ != nullptr) {
+        st = repack_scratch_.allocate(driver, static_cast<size_t>(layout.slot_bytes));
+        if (st != ORBIQ_OK) {
+            if (err_out) *err_out = "AsyncExpertDma: failed allocating GPU repack scratch buffer";
+            shutdown();
+            return st;
+        }
+    }
+
+    total_dma_experts_ = 0ULL;
+    total_dma_bytes_   = 0ULL;
+    total_uva_misses_  = 0ULL;
+    initialized_       = true;
+    return ORBIQ_OK;
+}
+
+void AsyncExpertDma::shutdown() noexcept {
+    if (driver_ && copy_stream_.valid()) {
+        (void)copy_stream_.synchronize();
+    }
+    repack_scratch_.free();
+    staging_pinned_.free();
+    compute_ready_ev_.destroy();
+    copy_done_ev_.destroy();
+    copy_stream_.destroy();
+    driver_               = nullptr;
+    codec_backend_        = nullptr;
+    initialized_          = false;
+    enable_uva_zero_copy_ = false;
+    max_inflight_         = 0u;
+}
+
+orbiq_status_t AsyncExpertDma::transfer_expert_to_slot_async(
+    const ExpertHostDesc&         desc,
+    const cuda::DeviceExpertSlot& dst_slot,
+    uint32_t                      stage_idx,
+    cuda::StreamHandle            stream,
+    std::string*                  err_out
+) {
+    if (desc.is_empty_expert() || desc.total_bytes() == 0u) return ORBIQ_OK;
+
+    const size_t stage_off =
+        static_cast<size_t>(stage_idx % max_inflight_) * static_cast<size_t>(layout_.slot_bytes);
+    uint8_t* stage_base = static_cast<uint8_t*>(staging_pinned_.host_ptr()) + stage_off;
+
+    const bool need_repack = (codec_backend_ != nullptr && desc.codec_id != OMOE_CODEC_RAW);
+
+    auto copy_blob = [&](const uint8_t* src, size_t nbytes, uint64_t slot_off,
+                         cuda::DevicePtr dst_dev, bool repack_w, bool repack_q4_sc,
+                         uint32_t M, uint32_t K) -> orbiq_status_t {
+        if (!src || nbytes == 0u) return ORBIQ_OK;
+        if (slot_off > layout_.slot_bytes || nbytes > layout_.slot_bytes - slot_off) {
+            return ORBIQ_ERR_INVALID_ARG;
+        }
+        std::memcpy(stage_base + slot_off, src, nbytes);
+        if (need_repack && repack_w) {
+            orbiq_status_t s = driver_->memcpy_htod_async(
+                repack_scratch_.ptr(), stage_base + slot_off, nbytes, stream);
+            if (s != ORBIQ_OK) return s;
+            return codec_backend_->repack_tiles(
+                desc.codec_id, repack_scratch_.ptr(), dst_dev, M, K, stream);
+        }
+        if (need_repack && repack_q4_sc && desc.codec_id == OMOE_CODEC_Q4_KWT_L16) {
+            orbiq_status_t s = driver_->memcpy_htod_async(
+                repack_scratch_.ptr(), stage_base + slot_off, nbytes, stream);
+            if (s != ORBIQ_OK) return s;
+            return codec_backend_->repack_q4_scales(repack_scratch_.ptr(), dst_dev, M, K, stream);
+        }
+        return driver_->memcpy_htod_async(dst_dev, stage_base + slot_off, nbytes, stream);
+    };
+
+    const uint32_t m_gu = desc.n_active;
+    const uint32_t k_gu = desc.k_hidden;
+    const uint32_t m_dn = desc.k_hidden;
+    const uint32_t k_dn = desc.down_padded_k;
+
+    orbiq_status_t st = copy_blob(
+        desc.gw_ptr, desc.gw_bytes, layout_.gw_offset, dst_slot.gw, true, false, m_gu, k_gu);
+    if (st == ORBIQ_OK) {
+        st = copy_blob(desc.gs_ptr, desc.gs_bytes, layout_.gs_offset, dst_slot.gs, false, true, m_gu, k_gu);
+    }
+    if (st == ORBIQ_OK) {
+        st = copy_blob(desc.uw_ptr, desc.uw_bytes, layout_.uw_offset, dst_slot.uw, true, false, m_gu, k_gu);
+    }
+    if (st == ORBIQ_OK) {
+        st = copy_blob(desc.us_ptr, desc.us_bytes, layout_.us_offset, dst_slot.us, false, true, m_gu, k_gu);
+    }
+    if (st == ORBIQ_OK) {
+        st = copy_blob(desc.dw_ptr, desc.dw_bytes, layout_.dw_offset, dst_slot.dw, true, false, m_dn, k_dn);
+    }
+    if (st == ORBIQ_OK) {
+        st = copy_blob(desc.ds_ptr, desc.ds_bytes, layout_.ds_offset, dst_slot.ds, false, true, m_dn, k_dn);
+    }
+    if (st != ORBIQ_OK) {
+        if (err_out) *err_out = "AsyncExpertDma: H2D/repack failed: " + driver_->last_error();
+        return st;
+    }
+
+    ++total_dma_experts_;
+    total_dma_bytes_ += desc.total_bytes();
+    return ORBIQ_OK;
+}
+
+orbiq_status_t AsyncExpertDma::upload_expert_sync(
+    const ExpertHostDesc& desc,
+    ExpertLruCache&       cache,
+    cuda::StreamHandle    stream,
+    std::string*          err_out
+) {
+    if (!initialized_) {
+        if (err_out) *err_out = "AsyncExpertDma not initialized";
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+    cuda::DeviceExpertSlot dst_slot{};
+    orbiq_status_t st = cache.acquire_slot_for_expert(
+        desc.layer_idx, desc.expert_idx, desc.n_active, desc.down_padded_k,
+        stream, &dst_slot, nullptr, err_out);
+    if (st != ORBIQ_OK) return st;
+
+    st = transfer_expert_to_slot_async(desc, dst_slot, 0u, stream, err_out);
+    if (st != ORBIQ_OK) return st;
+    return stream ? driver_->stream_synchronize(stream) : driver_->ctx_synchronize();
+}
+
+orbiq_status_t AsyncExpertDma::prepare_layer_misses_async(
+    uint32_t                  layer_idx,
+    std::span<const uint32_t> requested_experts,
+    const PinnedExpertStore&  store,
+    ExpertLruCache&           cache,
+    cuda::StreamHandle        compute_stream,
+    LayerMissPlan&            out_plan,
+    std::string*              err_out
+) {
+    out_plan.hit_experts.clear();
+    out_plan.miss_experts.clear();
+    out_plan.dma_launched = false;
+    out_plan.used_uva     = false;
+
+    if (!initialized_) {
+        if (err_out) *err_out = "AsyncExpertDma not initialized";
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+
+    // Deduplicate requested experts while splitting hits vs misses and pinning hits in current epoch.
+    std::vector<uint32_t> unique_req;
+    unique_req.reserve(requested_experts.size());
+    for (uint32_t e : requested_experts) {
+        if (std::find(unique_req.begin(), unique_req.end(), e) == unique_req.end()) {
+            unique_req.push_back(e);
+        }
+    }
+
+    for (uint32_t e : unique_req) {
+        if (cache.lookup_and_touch(layer_idx, e)) {
+            out_plan.hit_experts.push_back(e);
+        } else {
+            out_plan.miss_experts.push_back(e);
+        }
+    }
+
+    if (out_plan.miss_experts.empty()) return ORBIQ_OK;
+
+    // Optional UVA zero-copy miss path: bind device-mapped pinned host pointers directly.
+    if (enable_uva_zero_copy_ && store.has_pinned_uva()) {
+        for (uint32_t e : out_plan.miss_experts) {
+            const ExpertHostDesc* desc = store.find(layer_idx, e);
+            if (!desc) {
+                if (err_out) *err_out = "AsyncExpertDma: missing expert descriptor in store";
+                return ORBIQ_ERR_NOT_FOUND;
+            }
+            const orbiq_status_t st = cache.write_device_slot(
+                layer_idx, e, desc->uva_slot, compute_stream);
+            if (st != ORBIQ_OK) return st;
+            ++total_uva_misses_;
+        }
+        out_plan.used_uva = true;
+        return ORBIQ_OK;
+    }
+
+    // Drain only prior copy_stream staging transfers (never blocks on current compute_stream)
+    // before reusing host staging memory, then fence copy_stream on compute_stream GPU-side.
+    orbiq_status_t st = copy_stream_.synchronize();
+    if (st != ORBIQ_OK) return st;
+
+    if (compute_stream) {
+        st = compute_ready_ev_.record(compute_stream);
+        if (st != ORBIQ_OK) return st;
+        st = copy_stream_.wait_event(compute_ready_ev_.handle());
+        if (st != ORBIQ_OK) return st;
+    }
+
+    uint32_t stage_idx = 0u;
+    for (uint32_t e : out_plan.miss_experts) {
+        const ExpertHostDesc* desc = store.find(layer_idx, e);
+        if (!desc) {
+            if (err_out) *err_out = "AsyncExpertDma: missing expert descriptor in store";
+            return ORBIQ_ERR_NOT_FOUND;
+        }
+        cuda::DeviceExpertSlot dst_slot{};
+        st = cache.acquire_slot_for_expert(
+            layer_idx, e, desc->n_active, desc->down_padded_k,
+            copy_stream_.handle(), &dst_slot, nullptr, err_out);
+        if (st != ORBIQ_OK) return st;
+
+        // If batch misses exceed staging ring depth, flush copy_stream before wrapping stage_idx.
+        if (stage_idx > 0u && (stage_idx % max_inflight_) == 0u) {
+            st = copy_stream_.synchronize();
+            if (st != ORBIQ_OK) return st;
+        }
+        st = transfer_expert_to_slot_async(*desc, dst_slot, stage_idx++, copy_stream_.handle(), err_out);
+        if (st != ORBIQ_OK) return st;
+    }
+
+    st = copy_done_ev_.record(copy_stream_.handle());
+    if (st != ORBIQ_OK) return st;
+    out_plan.dma_launched = true;
+    return ORBIQ_OK;
+}
+
+orbiq_status_t AsyncExpertDma::wait_misses_on_compute_stream(
+    cuda::StreamHandle compute_stream
+) const {
+    if (!initialized_) return ORBIQ_ERR_INVALID_ARG;
+    return driver_->stream_wait_event(compute_stream, copy_done_ev_.handle());
+}
+
+} // namespace orbiq::runtime

@@ -58,6 +58,15 @@ const audio_dac_srcs = [_][]const u8{
     "src/audio/dac_encoder.cpp",
 };
 
+const runtime_srcs = [_][]const u8{
+    "src/runtime/memory_planner.cpp",
+    "src/runtime/expert_lru_cache.cpp",
+    "src/runtime/pinned_dma.cpp",
+    "src/runtime/kv_gdn_pool.cpp",
+    "src/runtime/cuda_graph_cache.cpp",
+    "src/runtime/scheduler.cpp",
+};
+
 const aot_arches_default = "compute_75,compute_80,compute_86,compute_89,compute_90";
 const default_win_nvrtc_dir = "C:\\Work\\Tools\\VieNeu-TTS\\.venv\\Lib\\site-packages\\torch\\lib";
 
@@ -251,6 +260,22 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib_audio_dac);
 
+    // Layer 3: MemoryPlanner, ExpertLruCache, AsyncExpertDma, KvGdnPool, CudaGraphCache, Scheduler
+    const runtime_mod = makeCppModule(b, target, optimize);
+    runtime_mod.addCSourceFiles(.{ .files = &runtime_srcs, .flags = &cpp_flags });
+    runtime_mod.linkLibrary(lib_cuda_base);
+    runtime_mod.linkLibrary(lib_format);
+    runtime_mod.linkLibrary(lib_core);
+    if (target.result.os.tag == .windows) {
+        runtime_mod.linkSystemLibrary("psapi", .{});
+    }
+    const lib_runtime = b.addLibrary(.{
+        .name = "orbiq_runtime",
+        .linkage = .static,
+        .root_module = runtime_mod,
+    });
+    b.installArtifact(lib_runtime);
+
     // Install public C11 headers
     b.installDirectory(.{
         .source_dir = b.path("include/orbiq"),
@@ -350,4 +375,24 @@ pub fn build(b: *std.Build) void {
     });
     const run_test_dac = b.addRunArtifact(exe_test_dac);
     test_dac_step.dependOn(&run_test_dac.step);
+
+    // Task 7 tests: `zig build test-runtime` (Gate G3-GRAPH-AND-TIERH)
+    const test_runtime_step = b.step("test-runtime", "Build and run G3-GRAPH-AND-TIERH MemoryPlanner, CUDA Graph, Tier H LRU/DMA/Borrow, and Scheduler tests");
+    const rt_test_mod = makeCppModule(b, target, optimize);
+    rt_test_mod.addCSourceFile(.{ .file = b.path("tests/test_tierh_and_graph.cpp"), .flags = &cpp_flags });
+    rt_test_mod.linkLibrary(lib_runtime);
+    rt_test_mod.linkLibrary(lib_cuda_ops);
+    rt_test_mod.linkLibrary(lib_cuda_codecs);
+    rt_test_mod.linkLibrary(lib_cuda_base);
+    rt_test_mod.linkLibrary(lib_format);
+    rt_test_mod.linkLibrary(lib_core);
+    if (target.result.os.tag == .windows) {
+        rt_test_mod.linkSystemLibrary("psapi", .{});
+    }
+    const exe_test_rt = b.addExecutable(.{
+        .name = "test_tierh_and_graph",
+        .root_module = rt_test_mod,
+    });
+    const run_test_rt = b.addRunArtifact(exe_test_rt);
+    test_runtime_step.dependOn(&run_test_rt.step);
 }

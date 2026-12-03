@@ -128,6 +128,20 @@ add_library(orbiq_audio_dac STATIC
 target_link_libraries(orbiq_audio_dac PUBLIC orbiq_cuda_base orbiq_format orbiq_core)
 target_compile_options(orbiq_audio_dac PRIVATE ${ORBIQ_CXX_FLAGS})
 
+add_library(orbiq_runtime STATIC
+    src/runtime/memory_planner.cpp
+    src/runtime/expert_lru_cache.cpp
+    src/runtime/pinned_dma.cpp
+    src/runtime/kv_gdn_pool.cpp
+    src/runtime/cuda_graph_cache.cpp
+    src/runtime/scheduler.cpp
+)
+target_link_libraries(orbiq_runtime PUBLIC orbiq_cuda_base orbiq_format orbiq_core)
+if(WIN32)
+    target_link_libraries(orbiq_runtime PRIVATE psapi)
+endif()
+target_compile_options(orbiq_runtime PRIVATE ${ORBIQ_CXX_FLAGS})
+
 if(ORBIQ_BUILD_TESTS)
     enable_testing()
 
@@ -165,4 +179,12 @@ if(ORBIQ_BUILD_TESTS)
     target_link_libraries(test_dac_gpu PRIVATE orbiq_audio_dac orbiq_cuda_base orbiq_format orbiq_core)
     target_compile_options(test_dac_gpu PRIVATE ${ORBIQ_CXX_FLAGS})
     add_test(NAME test_dac_gpu COMMAND test_dac_gpu)
+
+    add_executable(test_tierh_and_graph tests/test_tierh_and_graph.cpp)
+    target_link_libraries(test_tierh_and_graph PRIVATE orbiq_runtime orbiq_cuda_ops orbiq_cuda_codecs orbiq_cuda_base orbiq_format orbiq_core)
+    if(WIN32)
+        target_link_libraries(test_tierh_and_graph PRIVATE psapi)
+    endif()
+    target_compile_options(test_tierh_and_graph PRIVATE ${ORBIQ_CXX_FLAGS})
+    add_test(NAME test_tierh_and_graph COMMAND test_tierh_and_graph)
 endif()

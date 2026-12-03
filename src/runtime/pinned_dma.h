@@ -1,0 +1,191 @@
+#ifndef ORBIQ_RUNTIME_PINNED_DMA_H
+#define ORBIQ_RUNTIME_PINNED_DMA_H
+
+#include "backend/cuda/codec_backend.h"
+#include "backend/cuda/cuda_driver.h"
+#include "format/omoe_reader.h"
+#include "orbiq/engine.h"
+#include "orbiq/omoe_format.h"
+#include "runtime/expert_lru_cache.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace orbiq::runtime {
+
+// Host-side descriptor of one routed MoE expert (gate, up, down payloads & scales).
+struct ExpertHostDesc {
+    uint32_t        layer_idx     = 0u;
+    uint32_t        expert_idx    = 0u;
+    omoe_codec_id_t codec_id      = OMOE_CODEC_Q2_KWT_V4_W3;
+    uint32_t        m_inter       = 0u;
+    uint32_t        k_hidden      = 0u;
+    uint32_t        n_active      = 0u;
+    uint32_t        down_padded_k = 0u;
+
+    const uint8_t*  gw_ptr        = nullptr;
+    size_t          gw_bytes      = 0u;
+    const uint8_t*  gs_ptr        = nullptr;
+    size_t          gs_bytes      = 0u;
+
+    const uint8_t*  uw_ptr        = nullptr;
+    size_t          uw_bytes      = 0u;
+    const uint8_t*  us_ptr        = nullptr;
+    size_t          us_bytes      = 0u;
+
+    const uint8_t*  dw_ptr        = nullptr;
+    size_t          dw_bytes      = 0u;
+    const uint8_t*  ds_ptr        = nullptr;
+    size_t          ds_bytes      = 0u;
+
+    // Optional pre-tiled UVA device pointers (populated when UVA zero-copy is enabled).
+    cuda::DeviceExpertSlot uva_slot{};
+
+    bool is_empty_expert() const noexcept { return n_active == 0u; }
+    size_t total_bytes() const noexcept {
+        return gw_bytes + gs_bytes + uw_bytes + us_bytes + dw_bytes + ds_bytes;
+    }
+};
+
+// Host-side repository of routed expert byte views, optionally backed by pinned/UVA
+// host memory (`cuMemHostAlloc` / `cuMemHostRegister`) or mmap-backed staging.
+class PinnedExpertStore {
+public:
+    PinnedExpertStore() = default;
+    ~PinnedExpertStore() noexcept { clear(); }
+
+    PinnedExpertStore(const PinnedExpertStore&) = delete;
+    PinnedExpertStore& operator=(const PinnedExpertStore&) = delete;
+
+    orbiq_status_t init(
+        uint32_t num_layers,
+        uint32_t experts_per_layer,
+        std::string* err_out = nullptr
+    );
+
+    // Populate from a real `.omoe` v1 container (indexes `layers.<L>.mlp.experts.<E>.{gate,up,down}_proj`).
+    orbiq_status_t init_from_omoe(
+        const format::OmoeReader& reader,
+        uint32_t                  num_layers,
+        uint32_t                  experts_per_layer,
+        std::string*              err_out = nullptr
+    );
+
+    // Register or update an individual expert descriptor (used by tests & custom loaders).
+    orbiq_status_t set_expert(const ExpertHostDesc& desc);
+
+    // Optionally copies experts into pinned host memory (`cuMemHostAlloc` with `Devicemap`)
+    // for maximum PCIe DMA bandwidth and optional UVA zero-copy reads.
+    orbiq_status_t materialize_pinned_uva(
+        const cuda::CudaDriver& driver,
+        std::string*            err_out = nullptr
+    );
+
+    void clear() noexcept;
+
+    const ExpertHostDesc* find(uint32_t layer_idx, uint32_t expert_idx) const noexcept;
+    uint32_t              num_layers() const noexcept { return num_layers_; }
+    uint32_t              experts_per_layer() const noexcept { return experts_per_layer_; }
+    bool                  has_pinned_uva() const noexcept { return !pinned_backing_.empty(); }
+
+private:
+    uint32_t                    num_layers_        = 0u;
+    uint32_t                    experts_per_layer_ = 0u;
+    std::vector<ExpertHostDesc> experts_;
+    cuda::PinnedBuffer          pinned_backing_;
+};
+
+// Classification result for one layer's active top-k expert set on `Tier H`.
+struct LayerMissPlan {
+    std::vector<uint32_t> hit_experts;
+    std::vector<uint32_t> miss_experts;
+    bool                  dma_launched = false;
+    bool                  used_uva     = false;
+};
+
+// Dedicated async copy engine (`copy_stream`) overlapping cache-miss expert H2D DMA +
+// GPU warp-tile repack with `shared_expert` and cache-hit compute on `compute_stream`.
+class AsyncExpertDma {
+public:
+    AsyncExpertDma() = default;
+    ~AsyncExpertDma() noexcept { shutdown(); }
+
+    AsyncExpertDma(const AsyncExpertDma&) = delete;
+    AsyncExpertDma& operator=(const AsyncExpertDma&) = delete;
+
+    orbiq_status_t init(
+        const cuda::CudaDriver& driver,
+        const ExpertSlotLayout& layout,
+        uint32_t                max_inflight_misses = 16u,
+        bool                    enable_uva_zero_copy = false,
+        cuda::ICodecBackend*    codec_backend        = nullptr,
+        std::string*            err_out              = nullptr
+    );
+
+    void shutdown() noexcept;
+    bool is_initialized() const noexcept { return initialized_; }
+
+    cuda::StreamHandle copy_stream() const noexcept { return copy_stream_.handle(); }
+    cuda::EventHandle  copy_done_event() const noexcept { return copy_done_ev_.handle(); }
+
+    // Synchronously upload one expert into a cache slot (used for Tier S/M full preload or warmup).
+    orbiq_status_t upload_expert_sync(
+        const ExpertHostDesc& desc,
+        ExpertLruCache&       cache,
+        cuda::StreamHandle    stream,
+        std::string*          err_out = nullptr
+    );
+
+    // Split `requested_experts` into hits vs misses, immediately launch async H2D + optional
+    // GPU warp-tile repack for misses on `copy_stream` (or bind UVA device pointers when
+    // `--uva-zero-copy` is enabled), and record `copy_done_event` without blocking the CPU.
+    orbiq_status_t prepare_layer_misses_async(
+        uint32_t                  layer_idx,
+        std::span<const uint32_t> requested_experts,
+        const PinnedExpertStore&  store,
+        ExpertLruCache&           cache,
+        cuda::StreamHandle        compute_stream,
+        LayerMissPlan&            out_plan,
+        std::string*              err_out = nullptr
+    );
+
+    // Enqueues GPU-side `cuStreamWaitEvent(compute_stream, copy_done_event)` (zero host sync).
+    orbiq_status_t wait_misses_on_compute_stream(cuda::StreamHandle compute_stream) const;
+
+    uint64_t total_dma_experts() const noexcept { return total_dma_experts_; }
+    uint64_t total_dma_bytes() const noexcept { return total_dma_bytes_; }
+    uint64_t total_uva_misses() const noexcept { return total_uva_misses_; }
+
+private:
+    orbiq_status_t transfer_expert_to_slot_async(
+        const ExpertHostDesc&         desc,
+        const cuda::DeviceExpertSlot& dst_slot,
+        uint32_t                      stage_idx,
+        cuda::StreamHandle            stream,
+        std::string*                  err_out
+    );
+
+    const cuda::CudaDriver* driver_               = nullptr;
+    cuda::ICodecBackend*    codec_backend_        = nullptr;
+    bool                    initialized_          = false;
+    bool                    enable_uva_zero_copy_ = false;
+    ExpertSlotLayout        layout_{};
+    uint32_t                max_inflight_         = 0u;
+
+    cuda::CudaStream        copy_stream_;
+    cuda::CudaEvent         copy_done_ev_;
+    cuda::CudaEvent         compute_ready_ev_;
+    cuda::PinnedBuffer      staging_pinned_; // max_inflight_ * layout_.slot_bytes
+    cuda::DeviceBuffer      repack_scratch_; // 1 raw payload scratch buffer for GPU tile repack
+
+    uint64_t                total_dma_experts_    = 0ULL;
+    uint64_t                total_dma_bytes_      = 0ULL;
+    uint64_t                total_uva_misses_     = 0ULL;
+};
+
+} // namespace orbiq::runtime
+
+#endif // ORBIQ_RUNTIME_PINNED_DMA_H
