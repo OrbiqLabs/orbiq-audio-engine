@@ -663,6 +663,30 @@ int main() {
     test_repack_bit_exact(drv, reg, stream.handle());
     test_moe_down_prep_mixed_compacted(drv, reg, stream.handle());
 
+    // RAII move-semantics audit (moved-from objects must report closed/empty)
+    {
+        CudaStream s2 = std::move(stream);
+        if (stream.valid() || !s2.valid()) {
+            std::cerr << "[FAIL] CudaStream moved-from state invalid\n";
+            ++g_failures;
+        }
+        DeviceBuffer b1;
+        if (b1.allocate(drv, 256u) != ORBIQ_OK) {
+            std::cerr << "[FAIL] DeviceBuffer allocate failed\n";
+            ++g_failures;
+        }
+        DeviceBuffer b2 = std::move(b1);
+        if (!b1.empty() || b1.ptr() != 0ULL || b2.empty()) {
+            std::cerr << "[FAIL] DeviceBuffer moved-from state invalid\n";
+            ++g_failures;
+        }
+        PtxKernelRegistry reg2 = std::move(reg);
+        if (reg.kernel_count() != 0u || reg.module_count() != 0u || reg2.kernel_count() < 18u) {
+            std::cerr << "[FAIL] PtxKernelRegistry moved-from state invalid\n";
+            ++g_failures;
+        }
+    }
+
     if (g_failures > 0) {
         std::cerr << "[SUMMARY] test_cuda_rht FAILED (" << g_failures << " failure(s))\n";
         return 1;

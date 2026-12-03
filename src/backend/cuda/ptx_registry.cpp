@@ -11,16 +11,20 @@ PtxKernelRegistry::~PtxKernelRegistry() {
     unload_all();
 }
 
-PtxKernelRegistry::PtxKernelRegistry(PtxKernelRegistry&& other) noexcept
+PtxKernelRegistry::PtxKernelRegistry(PtxKernelRegistry&& other)
     : driver_(other.driver_),
       modules_(std::move(other.modules_)),
       funcs_(std::move(other.funcs_)),
       attr_index_(std::move(other.attr_index_)),
       attrs_(std::move(other.attrs_)) {
     other.driver_ = nullptr;
+    other.modules_.clear();
+    other.funcs_.clear();
+    other.attr_index_.clear();
+    other.attrs_.clear();
 }
 
-PtxKernelRegistry& PtxKernelRegistry::operator=(PtxKernelRegistry&& other) noexcept {
+PtxKernelRegistry& PtxKernelRegistry::operator=(PtxKernelRegistry&& other) {
     if (this != &other) {
         unload_all();
         driver_       = other.driver_;
@@ -29,6 +33,10 @@ PtxKernelRegistry& PtxKernelRegistry::operator=(PtxKernelRegistry&& other) noexc
         attr_index_   = std::move(other.attr_index_);
         attrs_        = std::move(other.attrs_);
         other.driver_ = nullptr;
+        other.modules_.clear();
+        other.funcs_.clear();
+        other.attr_index_.clear();
+        other.attrs_.clear();
     }
     return *this;
 }

@@ -32,8 +32,8 @@ public:
 
     PtxKernelRegistry(const PtxKernelRegistry&) = delete;
     PtxKernelRegistry& operator=(const PtxKernelRegistry&) = delete;
-    PtxKernelRegistry(PtxKernelRegistry&& other) noexcept;
-    PtxKernelRegistry& operator=(PtxKernelRegistry&& other) noexcept;
+    PtxKernelRegistry(PtxKernelRegistry&& other);
+    PtxKernelRegistry& operator=(PtxKernelRegistry&& other);
 
     // Loads every embedded AOT PTX module matching the live device CC (highest arch <= device CC).
     // When `enforce_zero_local == true`, any kernel with `local_bytes > 0` fails immediately.
