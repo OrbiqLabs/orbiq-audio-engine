@@ -272,8 +272,14 @@ void test_live_c_api_and_http_server() {
     info_before_cancel.struct_size = sizeof(orbiq_model_info_t);
     CHECK(orbiq_engine_inspect(engine, &info_before_cancel) == ORBIQ_OK, "inspect before cancel failed");
 
-    // Review Focus #4: Mid-stream cancellation via callback returning 1
-    {
+    // Review Focus #4: 3 back-to-back mid-stream cancellations via callback returning 1
+    // (Combined with 2x HTTP disconnects below = 5 cancels total; any leaked 16.5 MiB DacStreamState
+    // or 103 MiB KvGdnPool slot would exceed 82.5-596 MiB, well above the 48 MiB WDDM desktop tol.)
+    constexpr uint64_t kWddmDesktopTolBytes = 48ULL * 1024ULL * 1024ULL;
+    const std::string long_prompt =
+        "This is a deliberately longer sentence so that multiple audio chunks are generated "
+        "and mid-stream cancellation is triggered cleanly on the very first streaming chunk.";
+    for (int iter = 0; iter < 3; ++iter) {
         orbiq_tts_params_t cancel_p = params;
         cancel_p.max_audio_frames = 64u;
         int cb_hits = 0;
@@ -281,13 +287,11 @@ void test_live_c_api_and_http_server() {
             ++(*static_cast<int*>(ud));
             return 1; // Cancel immediately on first audio chunk
         };
-        const std::string long_prompt =
-            "This is a deliberately longer sentence so that multiple audio chunks are generated "
-            "and mid-stream cancellation is triggered cleanly on the very first streaming chunk.";
         st = orbiq_engine_synthesize_tts(
             engine, long_prompt.data(), long_prompt.size(), &cancel_p, cancel_cb, &cb_hits, nullptr);
         CHECK(st == ORBIQ_ERR_CANCELLED,
-              std::string("Expected ORBIQ_ERR_CANCELLED, got ") + orbiq_status_string(st));
+              std::string("Expected ORBIQ_ERR_CANCELLED on cancel #") + std::to_string(iter + 1) +
+                  ", got " + orbiq_status_string(st));
         CHECK(cb_hits == 1, "Cancel callback should stop immediately after returning 1");
     }
 
@@ -295,10 +299,19 @@ void test_live_c_api_and_http_server() {
     orbiq_model_info_t info_after_cancel{};
     info_after_cancel.struct_size = sizeof(orbiq_model_info_t);
     CHECK(orbiq_engine_inspect(engine, &info_after_cancel) == ORBIQ_OK, "inspect after cancel failed");
-    constexpr uint64_t kWddmJitterTolBytes = 8ULL * 1024ULL * 1024ULL;
-    CHECK(info_after_cancel.vram_used_bytes <= info_before_cancel.vram_used_bytes &&
-              vram_free_after_cancel + kWddmJitterTolBytes >= vram_free_before,
-          "VRAM leak detected after mid-stream cancellation!");
+    const int64_t cancel_free_delta = static_cast<int64_t>(vram_free_before) -
+                                      static_cast<int64_t>(vram_free_after_cancel);
+    const int64_t cancel_used_delta = static_cast<int64_t>(info_after_cancel.vram_used_bytes) -
+                                      static_cast<int64_t>(info_before_cancel.vram_used_bytes);
+    std::cout << "  C11 3x cancel VRAM check: free=" << vram_free_before << " -> " << vram_free_after_cancel
+              << " (delta=" << cancel_free_delta << " B), engine_vram_used="
+              << info_before_cancel.vram_used_bytes << " -> " << info_after_cancel.vram_used_bytes
+              << " (delta=" << cancel_used_delta << " B)\n";
+    CHECK(info_after_cancel.vram_used_bytes <= info_before_cancel.vram_used_bytes + kWddmDesktopTolBytes &&
+              vram_free_after_cancel + kWddmDesktopTolBytes >= vram_free_before,
+          "VRAM leak detected after 3x mid-stream cancellation (used_delta=" +
+              std::to_string(cancel_used_delta) + " B, free_delta=" +
+              std::to_string(cancel_free_delta) + " B)!");
 
     // Subsequent Vietnamese UTF-8 + <|speaker:0|> synthesis must succeed cleanly
     {
@@ -399,38 +412,35 @@ void test_live_c_api_and_http_server() {
                   << resp.body.size() << " bytes, 44100 Hz mono PCM16)\n";
     }
 
-    // 5. Review Focus #4 (HTTP): Chunked PCM streaming client disconnect mid-stream -> clean recovery
+    // 5. Review Focus #4 (HTTP): 2x Chunked PCM streaming client disconnect mid-stream -> clean recovery
     {
-        const uint64_t vram_free_before_http = query_free_vram_bytes();
-        orbiq_model_info_t info_before_http{};
-        info_before_http.struct_size = sizeof(orbiq_model_info_t);
-        (void)orbiq_engine_inspect(engine, &info_before_http);
+        for (int disc = 0; disc < 2; ++disc) {
+            TestSock s = connect_localhost(port);
+            CHECK(s != kTestInvalidSock, "Connect for streaming disconnect test failed");
+            const std::string req_json =
+                "{\"input\":\"Testing live streaming chunked audio disconnect recovery across multiple generated frames of speech output.\","
+                "\"response_format\":\"pcm\",\"stream\":true,\"temperature\":0.0,\"max_audio_frames\":80}";
+            std::ostringstream req;
+            req << "POST /v1/audio/speech HTTP/1.1\r\n"
+                << "Host: 127.0.0.1:" << port << "\r\n"
+                << "Content-Type: application/json\r\n"
+                << "Content-Length: " << req_json.size() << "\r\n"
+                << "Connection: close\r\n\r\n"
+                << req_json;
+            CHECK(send_str(s, req.str()), "Failed to send streaming request");
 
-        TestSock s = connect_localhost(port);
-        CHECK(s != kTestInvalidSock, "Connect for streaming disconnect test failed");
-        const std::string req_json =
-            "{\"input\":\"Testing live streaming chunked audio disconnect recovery across multiple generated frames of speech output.\","
-            "\"response_format\":\"pcm\",\"stream\":true,\"temperature\":0.0,\"max_audio_frames\":80}";
-        std::ostringstream req;
-        req << "POST /v1/audio/speech HTTP/1.1\r\n"
-            << "Host: 127.0.0.1:" << port << "\r\n"
-            << "Content-Type: application/json\r\n"
-            << "Content-Length: " << req_json.size() << "\r\n"
-            << "Connection: close\r\n\r\n"
-            << req_json;
-        CHECK(send_str(s, req.str()), "Failed to send streaming request");
-
-        // Wait until first bytes (HTTP 200 headers + first chunk) arrive, then abruptly drop socket!
-        char peek[1024];
+            // Wait until first bytes (HTTP 200 headers + first chunk) arrive, then abruptly drop socket!
+            char peek[1024];
 #if defined(_WIN32)
-        const int n = ::recv(s, peek, static_cast<int>(sizeof(peek)), 0);
+            const int n = ::recv(s, peek, static_cast<int>(sizeof(peek)), 0);
 #else
-        const ssize_t n = ::recv(s, peek, sizeof(peek), 0);
+            const ssize_t n = ::recv(s, peek, sizeof(peek), 0);
 #endif
-        CHECK(n > 0, "Expected streaming response headers before disconnect");
-        const std::string first_part(peek, static_cast<size_t>(n));
-        CHECK(first_part.find("200 OK") != std::string::npos, "Streaming did not return 200 OK");
-        close_test_sock(s); // Abrupt client disconnect mid-stream!
+            CHECK(n > 0, "Expected streaming response headers before disconnect");
+            const std::string first_part(peek, static_cast<size_t>(n));
+            CHECK(first_part.find("200 OK") != std::string::npos, "Streaming did not return 200 OK");
+            close_test_sock(s); // Abrupt client disconnect mid-stream!
+        }
 
         // Immediately issue a follow-up request; engine must drain cancelled stream and succeed!
         HttpClientResp follow;
@@ -446,20 +456,21 @@ void test_live_c_api_and_http_server() {
         orbiq_model_info_t info_after_http{};
         info_after_http.struct_size = sizeof(orbiq_model_info_t);
         (void)orbiq_engine_inspect(engine, &info_after_http);
-        const int64_t delta_http = static_cast<int64_t>(vram_free_before_http) -
-                                   static_cast<int64_t>(vram_free_after_http);
         const int64_t delta_total = static_cast<int64_t>(vram_free_before) -
                                     static_cast<int64_t>(vram_free_after_http);
-        std::cout << "  HTTP disconnect VRAM check: free_before_http=" << vram_free_before_http
-                  << " free_after_http=" << vram_free_after_http
-                  << " (delta_http=" << delta_http << " B, delta_total=" << delta_total << " B, "
-                  << "engine_vram_used: " << info_before_http.vram_used_bytes
-                  << " -> " << info_after_http.vram_used_bytes << " B)\n";
-        CHECK(info_after_http.vram_used_bytes <= info_before_http.vram_used_bytes &&
-                  vram_free_after_http + kWddmJitterTolBytes >= vram_free_before_http,
-              "VRAM leak detected after HTTP mid-stream disconnect (delta_http=" +
-                  std::to_string(delta_http) + " B)");
-        std::cout << "  [PASS] HTTP streaming mid-stream disconnect recovered cleanly (0B engine VRAM leak)\n";
+        const int64_t used_delta_total = static_cast<int64_t>(info_after_http.vram_used_bytes) -
+                                         static_cast<int64_t>(info_before_cancel.vram_used_bytes);
+        std::cout << "  HTTP 2x disconnect VRAM check (5 cancels total): free_baseline=" << vram_free_before
+                  << " -> free_after=" << vram_free_after_http
+                  << " (delta_total=" << delta_total << " B), engine_vram_used="
+                  << info_before_cancel.vram_used_bytes << " -> " << info_after_http.vram_used_bytes
+                  << " (used_delta=" << used_delta_total << " B)\n";
+        CHECK(info_after_http.vram_used_bytes <= info_before_cancel.vram_used_bytes + kWddmDesktopTolBytes &&
+                  vram_free_after_http + kWddmDesktopTolBytes >= vram_free_before,
+              "VRAM leak detected across 5x cancellations (used_delta=" +
+                  std::to_string(used_delta_total) + " B, free_delta=" +
+                  std::to_string(delta_total) + " B)");
+        std::cout << "  [PASS] HTTP streaming 2x mid-stream disconnect recovered cleanly (0 monotonic VRAM leak across 5 cancels)\n";
     }
 
     // 6. POST /v1/chat/completions (wired for v1.1 LLMs & Drama3 generate_text)

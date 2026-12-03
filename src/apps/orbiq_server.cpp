@@ -6,8 +6,10 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <exception>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -77,6 +79,43 @@ std::vector<std::string> get_utf8_args(int argc, char** argv) {
     return args;
 }
 
+bool parse_u32_flag(const std::string& val, const std::string& flag, uint32_t& out) {
+    if (val.empty() || val[0] == '-') {
+        std::cerr << "Error: invalid unsigned integer '" << val << "' for " << flag << "\n";
+        return false;
+    }
+    try {
+        size_t pos = 0u;
+        const unsigned long long v = std::stoull(val, &pos, 10);
+        if (pos != val.size() || v > static_cast<unsigned long long>(std::numeric_limits<uint32_t>::max())) {
+            std::cerr << "Error: invalid uint32 value '" << val << "' for " << flag << "\n";
+            return false;
+        }
+        out = static_cast<uint32_t>(v);
+        return true;
+    } catch (const std::exception&) {
+        std::cerr << "Error: invalid uint32 value '" << val << "' for " << flag << "\n";
+        return false;
+    }
+}
+
+bool parse_i32_flag(const std::string& val, const std::string& flag, int32_t& out) {
+    try {
+        size_t pos = 0u;
+        const long long v = std::stoll(val, &pos, 10);
+        if (pos != val.size() || v < std::numeric_limits<int32_t>::min() ||
+            v > std::numeric_limits<int32_t>::max()) {
+            std::cerr << "Error: invalid int32 value '" << val << "' for " << flag << "\n";
+            return false;
+        }
+        out = static_cast<int32_t>(v);
+        return true;
+    } catch (const std::exception&) {
+        std::cerr << "Error: invalid int32 value '" << val << "' for " << flag << "\n";
+        return false;
+    }
+}
+
 bool parse_tier(std::string_view s, uint32_t& out) {
     std::string low;
     for (unsigned char c : s) low.push_back(static_cast<char>(std::tolower(c)));
@@ -135,9 +174,9 @@ int main(int argc, char** argv) {
         } else if (a == "--host") {
             srv_cfg.host = require_val(i, a);
         } else if (a == "--port") {
-            const unsigned long p = std::stoul(require_val(i, a));
-            if (p > 65535UL) {
-                std::cerr << "Error: invalid port " << p << "\n";
+            uint32_t p = 0u;
+            if (!parse_u32_flag(require_val(i, a), a, p) || p > 65535u) {
+                if (p > 65535u) std::cerr << "Error: port out of range (0..65535): " << p << "\n";
                 return 2;
             }
             srv_cfg.port = static_cast<uint16_t>(p);
@@ -150,9 +189,9 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (a == "--vram-budget-mb") {
-            open_opts.vram_budget_mb = static_cast<uint32_t>(std::stoul(require_val(i, a)));
+            if (!parse_u32_flag(require_val(i, a), a, open_opts.vram_budget_mb)) return 2;
         } else if (a == "--cuda-device") {
-            open_opts.cuda_device_id = std::stoi(require_val(i, a));
+            if (!parse_i32_flag(require_val(i, a), a, open_opts.cuda_device_id)) return 2;
         } else if (a == "--uva-zero-copy") {
             open_opts.enable_uva_zero_copy = 1u;
         } else if (a == "--no-prefix-cache") {
@@ -160,7 +199,7 @@ int main(int argc, char** argv) {
         } else if (a == "--no-cuda-graph") {
             open_opts.disable_cuda_graph = 1u;
         } else if (a == "--dac-chunk") {
-            open_opts.dac_chunk_frames = static_cast<uint32_t>(std::stoul(require_val(i, a)));
+            if (!parse_u32_flag(require_val(i, a), a, open_opts.dac_chunk_frames)) return 2;
         } else if (a == "--verify-sha256") {
             open_opts.verify_sha256 = 1u;
         } else {

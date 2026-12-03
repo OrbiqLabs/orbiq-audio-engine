@@ -10,9 +10,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -93,6 +95,79 @@ std::string json_escape(std::string_view s) {
         }
     }
     return out;
+}
+
+bool parse_u32_flag(const std::string& val, const std::string& flag, uint32_t& out) {
+    if (val.empty() || val[0] == '-') {
+        std::cerr << "Error: invalid unsigned integer '" << val << "' for " << flag << "\n";
+        return false;
+    }
+    try {
+        size_t pos = 0u;
+        const unsigned long long v = std::stoull(val, &pos, 10);
+        if (pos != val.size() || v > static_cast<unsigned long long>(std::numeric_limits<uint32_t>::max())) {
+            std::cerr << "Error: invalid uint32 value '" << val << "' for " << flag << "\n";
+            return false;
+        }
+        out = static_cast<uint32_t>(v);
+        return true;
+    } catch (const std::exception&) {
+        std::cerr << "Error: invalid uint32 value '" << val << "' for " << flag << "\n";
+        return false;
+    }
+}
+
+bool parse_i32_flag(const std::string& val, const std::string& flag, int32_t& out) {
+    try {
+        size_t pos = 0u;
+        const long long v = std::stoll(val, &pos, 10);
+        if (pos != val.size() || v < std::numeric_limits<int32_t>::min() ||
+            v > std::numeric_limits<int32_t>::max()) {
+            std::cerr << "Error: invalid int32 value '" << val << "' for " << flag << "\n";
+            return false;
+        }
+        out = static_cast<int32_t>(v);
+        return true;
+    } catch (const std::exception&) {
+        std::cerr << "Error: invalid int32 value '" << val << "' for " << flag << "\n";
+        return false;
+    }
+}
+
+bool parse_u64_flag(const std::string& val, const std::string& flag, uint64_t& out) {
+    if (val.empty() || val[0] == '-') {
+        std::cerr << "Error: invalid uint64 value '" << val << "' for " << flag << "\n";
+        return false;
+    }
+    try {
+        size_t pos = 0u;
+        const unsigned long long v = std::stoull(val, &pos, 10);
+        if (pos != val.size()) {
+            std::cerr << "Error: invalid uint64 value '" << val << "' for " << flag << "\n";
+            return false;
+        }
+        out = static_cast<uint64_t>(v);
+        return true;
+    } catch (const std::exception&) {
+        std::cerr << "Error: invalid uint64 value '" << val << "' for " << flag << "\n";
+        return false;
+    }
+}
+
+bool parse_f32_flag(const std::string& val, const std::string& flag, float& out) {
+    try {
+        size_t pos = 0u;
+        const float v = std::stof(val, &pos);
+        if (pos != val.size() || !std::isfinite(v)) {
+            std::cerr << "Error: invalid float value '" << val << "' for " << flag << "\n";
+            return false;
+        }
+        out = v;
+        return true;
+    } catch (const std::exception&) {
+        std::cerr << "Error: invalid float value '" << val << "' for " << flag << "\n";
+        return false;
+    }
 }
 
 bool parse_tier(std::string_view s, uint32_t& out) {
@@ -433,25 +508,29 @@ int main(int argc, char** argv) {
         } else if (a == "--ref-text") {
             ref_text = require_val(i, a);
         } else if (a == "--max-frames") {
-            tts_params.max_audio_frames = static_cast<uint32_t>(std::stoul(require_val(i, a)));
+            if (!parse_u32_flag(require_val(i, a), a, tts_params.max_audio_frames)) return 2;
         } else if (a == "--warmup") {
             custom_warmup = true;
-            custom_warmup_v = static_cast<uint32_t>(std::stoul(require_val(i, a)));
+            if (!parse_u32_flag(require_val(i, a), a, custom_warmup_v)) return 2;
         } else if (a == "--iters") {
             custom_iters = true;
-            custom_iters_v = std::max<uint32_t>(1u, static_cast<uint32_t>(std::stoul(require_val(i, a))));
+            if (!parse_u32_flag(require_val(i, a), a, custom_iters_v)) return 2;
+            custom_iters_v = std::max<uint32_t>(1u, custom_iters_v);
         } else if (a == "--micro-iters") {
             custom_micro_iters = true;
-            micro_iters = std::max<uint32_t>(1u, static_cast<uint32_t>(std::stoul(require_val(i, a))));
+            if (!parse_u32_flag(require_val(i, a), a, micro_iters)) return 2;
+            micro_iters = std::max<uint32_t>(1u, micro_iters);
         } else if (a == "--e2e-iters") {
             custom_e2e_iters = true;
-            e2e_iters = std::max<uint32_t>(1u, static_cast<uint32_t>(std::stoul(require_val(i, a))));
+            if (!parse_u32_flag(require_val(i, a), a, e2e_iters)) return 2;
+            e2e_iters = std::max<uint32_t>(1u, e2e_iters);
         } else if (a == "--pools") {
-            min_pools = std::max<uint32_t>(1u, static_cast<uint32_t>(std::stoul(require_val(i, a))));
+            if (!parse_u32_flag(require_val(i, a), a, min_pools)) return 2;
+            min_pools = std::max<uint32_t>(1u, min_pools);
         } else if (a == "--temperature") {
-            tts_params.temperature = std::stof(require_val(i, a));
+            if (!parse_f32_flag(require_val(i, a), a, tts_params.temperature)) return 2;
         } else if (a == "--seed") {
-            tts_params.seed = std::stoull(require_val(i, a));
+            if (!parse_u64_flag(require_val(i, a), a, tts_params.seed)) return 2;
         } else if (a == "--tier") {
             const std::string t = require_val(i, a);
             if (!parse_tier(t, open_opts.tier)) {
@@ -459,15 +538,15 @@ int main(int argc, char** argv) {
                 return 2;
             }
         } else if (a == "--vram-budget-mb") {
-            open_opts.vram_budget_mb = static_cast<uint32_t>(std::stoul(require_val(i, a)));
+            if (!parse_u32_flag(require_val(i, a), a, open_opts.vram_budget_mb)) return 2;
         } else if (a == "--cuda-device") {
-            open_opts.cuda_device_id = std::stoi(require_val(i, a));
+            if (!parse_i32_flag(require_val(i, a), a, open_opts.cuda_device_id)) return 2;
         } else if (a == "--uva-zero-copy") {
             open_opts.enable_uva_zero_copy = 1u;
         } else if (a == "--no-cuda-graph") {
             open_opts.disable_cuda_graph = 1u;
         } else if (a == "--dac-chunk") {
-            open_opts.dac_chunk_frames = static_cast<uint32_t>(std::stoul(require_val(i, a)));
+            if (!parse_u32_flag(require_val(i, a), a, open_opts.dac_chunk_frames)) return 2;
         } else if (a == "--json") {
             json_out = true;
         } else {

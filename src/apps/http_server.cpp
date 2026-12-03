@@ -163,6 +163,9 @@ bool send_http_chunk(NativeSocket sock, const void* data, size_t len) noexcept {
 
 // Non-blocking peer disconnect probe for buffered responses (Review Focus #4).
 bool is_peer_disconnected(NativeSocket sock) noexcept {
+#if !defined(_WIN32)
+    if (sock < 0 || sock >= FD_SETSIZE) return false;
+#endif
     fd_set rfds;
     FD_ZERO(&rfds);
     FD_SET(sock, &rfds);
@@ -486,7 +489,7 @@ ReadReqResult read_http_request(
         for (char c : cl_sv) {
             if (c < '0' || c > '9') return ReadReqResult::BadRequest;
             const size_t d = static_cast<size_t>(c - '0');
-            if (content_length > (max_body_bytes - d) / 10u) {
+            if (d > max_body_bytes || content_length > (max_body_bytes - d) / 10u) {
                 return ReadReqResult::BodyTooLarge;
             }
             content_length = content_length * 10u + d;
