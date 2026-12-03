@@ -64,6 +64,10 @@ set(ORBIQ_PTXGEN_ARGS
     --include-dir "${CMAKE_CURRENT_SOURCE_DIR}/cuda"
     --kernel "rht=${CMAKE_CURRENT_SOURCE_DIR}/cuda/rht.cu"
     --kernel "repack=${CMAKE_CURRENT_SOURCE_DIR}/cuda/repack.cu"
+    --kernel "ops_norm_rope_sample=${CMAKE_CURRENT_SOURCE_DIR}/cuda/ops_norm_rope_sample.cu"
+    --kernel "ops_deltanet=${CMAKE_CURRENT_SOURCE_DIR}/cuda/ops_deltanet.cu"
+    --kernel "ops_attention=${CMAKE_CURRENT_SOURCE_DIR}/cuda/ops_attention.cu"
+    --kernel "ops_dac=${CMAKE_CURRENT_SOURCE_DIR}/cuda/ops_dac.cu"
 )
 if(ORBIQ_NVRTC_DIR)
     list(APPEND ORBIQ_PTXGEN_ARGS --nvrtc-dir "${ORBIQ_NVRTC_DIR}")
@@ -78,6 +82,10 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/cuda/common.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/cuda/rht.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/cuda/repack.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cuda/ops_norm_rope_sample.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cuda/ops_deltanet.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cuda/ops_attention.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cuda/ops_dac.cu"
     COMMENT "Generating header-free AOT PTX (${ORBIQ_PTX_ARCHES}, fast_math=false)"
     VERBATIM
 )
@@ -94,6 +102,19 @@ if(UNIX AND NOT APPLE)
     target_link_libraries(orbiq_cuda_base PRIVATE ${CMAKE_DL_LIBS})
 endif()
 target_compile_options(orbiq_cuda_base PRIVATE ${ORBIQ_CXX_FLAGS})
+
+add_library(orbiq_cuda_ops STATIC
+    src/backend/cuda/ops_dispatcher.cpp
+)
+target_link_libraries(orbiq_cuda_ops PUBLIC orbiq_cuda_base orbiq_core)
+target_compile_options(orbiq_cuda_ops PRIVATE ${ORBIQ_CXX_FLAGS})
+
+add_library(orbiq_audio_dac STATIC
+    src/audio/dac_decoder.cpp
+    src/audio/dac_encoder.cpp
+)
+target_link_libraries(orbiq_audio_dac PUBLIC orbiq_cuda_base orbiq_format orbiq_core)
+target_compile_options(orbiq_audio_dac PRIVATE ${ORBIQ_CXX_FLAGS})
 
 if(ORBIQ_BUILD_TESTS)
     enable_testing()
@@ -117,4 +138,14 @@ if(ORBIQ_BUILD_TESTS)
     target_link_libraries(test_cuda_rht PRIVATE orbiq_cuda_base orbiq_core)
     target_compile_options(test_cuda_rht PRIVATE ${ORBIQ_CXX_FLAGS})
     add_test(NAME test_cuda_rht COMMAND test_cuda_rht)
+
+    add_executable(test_cuda_ops tests/test_cuda_ops.cpp)
+    target_link_libraries(test_cuda_ops PRIVATE orbiq_cuda_ops orbiq_cuda_base orbiq_core)
+    target_compile_options(test_cuda_ops PRIVATE ${ORBIQ_CXX_FLAGS})
+    add_test(NAME test_cuda_ops COMMAND test_cuda_ops)
+
+    add_executable(test_dac_gpu tests/test_dac_gpu.cpp)
+    target_link_libraries(test_dac_gpu PRIVATE orbiq_audio_dac orbiq_cuda_base orbiq_format orbiq_core)
+    target_compile_options(test_dac_gpu PRIVATE ${ORBIQ_CXX_FLAGS})
+    add_test(NAME test_dac_gpu COMMAND test_dac_gpu)
 endif()

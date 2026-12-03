@@ -45,6 +45,15 @@ const cuda_base_srcs = [_][]const u8{
     "src/backend/cuda/ptx_registry.cpp",
 };
 
+const cuda_ops_srcs = [_][]const u8{
+    "src/backend/cuda/ops_dispatcher.cpp",
+};
+
+const audio_dac_srcs = [_][]const u8{
+    "src/audio/dac_decoder.cpp",
+    "src/audio/dac_encoder.cpp",
+};
+
 const aot_arches_default = "compute_75,compute_80,compute_86,compute_89,compute_90";
 const default_win_nvrtc_dir = "C:\\Work\\Tools\\VieNeu-TTS\\.venv\\Lib\\site-packages\\torch\\lib";
 
@@ -53,10 +62,14 @@ const PtxModuleSpec = struct {
     path: []const u8,
 };
 
-// Committed header-free `.cu` modules compiled AOT by `ptxgen` (`fast_math = false`).
+// Committed/ready header-free `.cu` modules compiled AOT by `ptxgen` (`fast_math = false`).
 const committed_ptx_modules = [_]PtxModuleSpec{
     .{ .name = "rht", .path = "cuda/rht.cu" },
     .{ .name = "repack", .path = "cuda/repack.cu" },
+    .{ .name = "ops_norm_rope_sample", .path = "cuda/ops_norm_rope_sample.cu" },
+    .{ .name = "ops_deltanet", .path = "cuda/ops_deltanet.cu" },
+    .{ .name = "ops_attention", .path = "cuda/ops_attention.cu" },
+    .{ .name = "ops_dac", .path = "cuda/ops_dac.cu" },
 };
 
 fn addIncludeDirs(b: *std.Build, mod: *std.Build.Module) void {
@@ -194,6 +207,31 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib_cuda_base);
 
+    // Layer 2B: Backbone CUDA operators (Norm, RoPE, Router, GPU RAS, DeltaNet, Attention)
+    const cuda_ops_mod = makeCppModule(b, target, optimize);
+    cuda_ops_mod.addCSourceFiles(.{ .files = &cuda_ops_srcs, .flags = &cpp_flags });
+    cuda_ops_mod.linkLibrary(lib_cuda_base);
+    cuda_ops_mod.linkLibrary(lib_core);
+    const lib_cuda_ops = b.addLibrary(.{
+        .name = "orbiq_cuda_ops",
+        .linkage = .static,
+        .root_module = cuda_ops_mod,
+    });
+    b.installArtifact(lib_cuda_ops);
+
+    // Layer 4A: Causal 44.1 kHz Modded-DAC decoder & transient voice-clone encoder
+    const audio_dac_mod = makeCppModule(b, target, optimize);
+    audio_dac_mod.addCSourceFiles(.{ .files = &audio_dac_srcs, .flags = &cpp_flags });
+    audio_dac_mod.linkLibrary(lib_cuda_base);
+    audio_dac_mod.linkLibrary(lib_format);
+    audio_dac_mod.linkLibrary(lib_core);
+    const lib_audio_dac = b.addLibrary(.{
+        .name = "orbiq_audio_dac",
+        .linkage = .static,
+        .root_module = audio_dac_mod,
+    });
+    b.installArtifact(lib_audio_dac);
+
     // Install public C11 headers
     b.installDirectory(.{
         .source_dir = b.path("include/orbiq"),
@@ -249,4 +287,33 @@ pub fn build(b: *std.Build) void {
     });
     const run_test_rht = b.addRunArtifact(exe_test_rht);
     test_cuda_rht_step.dependOn(&run_test_rht.step);
+
+    // Task 5 tests: `zig build test-cuda-ops` (Gate G2-OPS)
+    const test_cuda_ops_step = b.step("test-cuda-ops", "Build and run live GPU DeltaNet, Attention, Norm/RoPE, and GPU RAS tests");
+    const ops_test_mod = makeCppModule(b, target, optimize);
+    ops_test_mod.addCSourceFile(.{ .file = b.path("tests/test_cuda_ops.cpp"), .flags = &cpp_flags });
+    ops_test_mod.linkLibrary(lib_cuda_ops);
+    ops_test_mod.linkLibrary(lib_cuda_base);
+    ops_test_mod.linkLibrary(lib_core);
+    const exe_test_ops = b.addExecutable(.{
+        .name = "test_cuda_ops",
+        .root_module = ops_test_mod,
+    });
+    const run_test_ops = b.addRunArtifact(exe_test_ops);
+    test_cuda_ops_step.dependOn(&run_test_ops.step);
+
+    // Task 6 tests: `zig build test-dac` (Gate G2-DAC)
+    const test_dac_step = b.step("test-dac", "Build and run live GPU causal Modded-DAC decoder and transient encoder tests");
+    const dac_test_mod = makeCppModule(b, target, optimize);
+    dac_test_mod.addCSourceFile(.{ .file = b.path("tests/test_dac_gpu.cpp"), .flags = &cpp_flags });
+    dac_test_mod.linkLibrary(lib_audio_dac);
+    dac_test_mod.linkLibrary(lib_cuda_base);
+    dac_test_mod.linkLibrary(lib_format);
+    dac_test_mod.linkLibrary(lib_core);
+    const exe_test_dac = b.addExecutable(.{
+        .name = "test_dac_gpu",
+        .root_module = dac_test_mod,
+    });
+    const run_test_dac = b.addRunArtifact(exe_test_dac);
+    test_dac_step.dependOn(&run_test_dac.step);
 }
