@@ -56,6 +56,8 @@ public:
     CudaGraphCache(const CudaGraphCache&) = delete;
     CudaGraphCache& operator=(const CudaGraphCache&) = delete;
 
+    static constexpr uint32_t kScalarRingSlots = 64u;
+
     static uint32_t bucket_for_batch(uint32_t batch_size) noexcept;
 
     orbiq_status_t init(const cuda::CudaDriver& driver, std::string* err_out = nullptr);
@@ -94,7 +96,8 @@ private:
     const cuda::CudaDriver* driver_      = nullptr;
     bool                    initialized_ = false;
     cuda::DeviceBuffer      d_scalars_;
-    cuda::PinnedBuffer      h_scalars_pinned_;
+    cuda::PinnedBuffer      h_scalars_pinned_; // kScalarRingSlots * sizeof(GraphStepScalars)
+    uint32_t                scalar_ring_cursor_ = 0u;
 
     std::unordered_map<GraphCacheKey, cuda::CudaGraphExec, GraphCacheKeyHash> graphs_;
     uint64_t captures_ = 0ULL;

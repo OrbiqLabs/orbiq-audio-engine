@@ -41,6 +41,9 @@ struct ExpertHostDesc {
     const uint8_t*  ds_ptr        = nullptr;
     size_t          ds_bytes      = 0u;
 
+    // True when payloads/Q4 scales are already 32-row warp-tiled (`cuda/repack.cu` layout).
+    bool            is_tiled      = false;
+
     // Optional pre-tiled UVA device pointers (populated when UVA zero-copy is enabled).
     cuda::DeviceExpertSlot uva_slot{};
 

@@ -20,7 +20,13 @@ struct ModelMemoryFootprint {
     uint32_t        num_layers                = 40u;
     uint32_t        num_experts_per_layer     = 256u;
     uint32_t        num_kv_layers             = 10u;
+    uint32_t        num_kv_heads              = 2u;
+    uint32_t        kv_head_dim               = 256u;
     uint32_t        num_deltanet_layers       = 30u;
+    uint32_t        deltanet_v_heads          = 32u;
+    uint32_t        deltanet_head_dim         = 128u;
+    uint32_t        deltanet_conv_dim         = 8192u;
+    uint32_t        default_max_seq_len       = 2048u;
     uint32_t        hidden_size               = 2048u;
     uint32_t        moe_intermediate_size     = 512u;
     omoe_codec_id_t default_moe_codec         = OMOE_CODEC_Q2_KWT_V4_W3;
@@ -65,8 +71,14 @@ public:
     static constexpr uint64_t kTierHHardCapBytes        = 4900ULL * kMiB;
     static constexpr uint64_t kSmallGpuThresholdBytes   = 6656ULL * kMiB; // <= 6.5 GiB physical
     static constexpr uint64_t kCudaContextReserveBytes  = 300ULL * kMiB;
-    static constexpr uint64_t kBaseActivationArenaBytes = 156ULL * kMiB;
-    static constexpr uint64_t kPerSlotStateArenaBytes   = 64ULL * kMiB;   // 1 slot KV+GDN (~64 MiB)
+    static constexpr uint64_t kBaseActivationArenaBytes = 96ULL * kMiB;   // Activations + ops/MTP scratch
+    static constexpr uint64_t kPerSlotDacStreamBytes    = 17ULL * kMiB;   // DacStreamState (~16.51 MiB)
+    static constexpr uint64_t kTierHSafetyMarginBytes   = 64ULL * kMiB;   // Fragmentation headroom below cap
+
+    static uint64_t estimate_per_slot_state_bytes(
+        const ModelMemoryFootprint& fp,
+        uint32_t                    max_seq_len = 0u
+    ) noexcept;
 
     static TierPlan plan(
         const format::OmoeReader&   reader,

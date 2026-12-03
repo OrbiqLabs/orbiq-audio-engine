@@ -10,6 +10,134 @@ uint64_t align_up_256(uint64_t v) noexcept {
     return (v + 255ULL) & ~255ULL;
 }
 
+bool is_q2_codec(omoe_codec_id_t c) noexcept {
+    return c == OMOE_CODEC_Q2_KWT_V4_W3 ||
+           c == OMOE_CODEC_Q2_KWT_ALU_F12 ||
+           c == OMOE_CODEC_Q2_KWT_ALU_IH2;
+}
+
+size_t compute_tiled_w_bytes(omoe_codec_id_t codec, uint32_t M, uint32_t K, size_t raw_bytes) noexcept {
+    if (codec == OMOE_CODEC_RAW || M == 0u || K == 0u) return raw_bytes;
+    const size_t mt_cnt = (static_cast<size_t>(M) + 31u) >> 5u;
+    const size_t n_b256 = static_cast<size_t>(K) >> 8u;
+    if (is_q2_codec(codec)) {
+        return mt_cnt * n_b256 * 128u * 16u; // [mt_cnt, n_b256, 4, 32] uint4
+    }
+    if (codec == OMOE_CODEC_Q4_KWT_L16) {
+        return mt_cnt * n_b256 * 256u * 16u; // [mt_cnt, n_b256, 8, 32] uint4
+    }
+    return raw_bytes;
+}
+
+size_t compute_tiled_s_bytes(omoe_codec_id_t codec, uint32_t M, uint32_t K, size_t raw_bytes) noexcept {
+    if (raw_bytes == 0u || codec == OMOE_CODEC_RAW || M == 0u) return raw_bytes;
+    const size_t mt_cnt = (static_cast<size_t>(M) + 31u) >> 5u;
+    if (is_q2_codec(codec)) {
+        return mt_cnt * 32u * sizeof(uint16_t); // zero-padded [mt_cnt * 32] fp16
+    }
+    if (codec == OMOE_CODEC_Q4_KWT_L16 && K > 0u) {
+        const size_t n_b256 = static_cast<size_t>(K) >> 8u;
+        return mt_cnt * n_b256 * 32u * sizeof(uint16_t); // [mt_cnt, n_b256, 32] fp16
+    }
+    return raw_bytes;
+}
+
+// Exact bit-for-bit CPU counterparts of `cuda/repack.cu` (`repack_q2_tiles_u32`,
+// `repack_q4_tiles_u32`, `repack_q4_scales_u16`) with zero-padded tail rows `row >= M`.
+// Uses `std::memcpy` for strict-aliasing and alignment safety on any source buffer.
+void cpu_repack_q2_tiles(const uint8_t* src, uint8_t* dst, uint32_t M, uint32_t K) noexcept {
+    const uint32_t mt_cnt  = (M + 31u) >> 5u;
+    const uint32_t n_b256  = K >> 8u;
+    const size_t   row_str = static_cast<size_t>(K >> 2u); // K/4 bytes per row
+    std::memset(dst, 0, static_cast<size_t>(mt_cnt) * n_b256 * 128u * 16u);
+    for (uint32_t mt = 0u; mt < mt_cnt; ++mt) {
+        for (uint32_t b = 0u; b < n_b256; ++b) {
+            const size_t tile_idx = static_cast<size_t>(mt) * n_b256 + b;
+            for (uint32_t q = 0u; q < 4u; ++q) {
+                for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                    const uint32_t row = mt * 32u + lane;
+                    if (row >= M) continue;
+                    const size_t s_off = static_cast<size_t>(row) * row_str +
+                                         (static_cast<size_t>(b) << 6u) +
+                                         (static_cast<size_t>(q) << 4u);
+                    const size_t d_off = (tile_idx * 128u + q * 32u + lane) * 16u;
+                    std::memcpy(dst + d_off, src + s_off, 16u);
+                }
+            }
+        }
+    }
+}
+
+void cpu_repack_q4_tiles(const uint8_t* src, uint8_t* dst, uint32_t M, uint32_t K) noexcept {
+    const uint32_t mt_cnt  = (M + 31u) >> 5u;
+    const uint32_t n_b256  = K >> 8u;
+    const size_t   row_str = static_cast<size_t>(K >> 1u); // K/2 bytes per row
+    std::memset(dst, 0, static_cast<size_t>(mt_cnt) * n_b256 * 256u * 16u);
+    for (uint32_t mt = 0u; mt < mt_cnt; ++mt) {
+        for (uint32_t b = 0u; b < n_b256; ++b) {
+            const size_t tile_idx = static_cast<size_t>(mt) * n_b256 + b;
+            for (uint32_t c = 0u; c < 8u; ++c) {
+                for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                    const uint32_t row = mt * 32u + lane;
+                    if (row >= M) continue;
+                    const size_t s_off = static_cast<size_t>(row) * row_str +
+                                         (static_cast<size_t>(b) << 7u) +
+                                         (static_cast<size_t>(c) << 4u);
+                    const size_t d_off = (tile_idx * 256u + c * 32u + lane) * 16u;
+                    std::memcpy(dst + d_off, src + s_off, 16u);
+                }
+            }
+        }
+    }
+}
+
+void cpu_repack_q4_scales(const uint8_t* src, uint8_t* dst, uint32_t M, uint32_t K) noexcept {
+    const uint32_t mt_cnt = (M + 31u) >> 5u;
+    const uint32_t n_b256 = K >> 8u;
+    std::memset(dst, 0, static_cast<size_t>(mt_cnt) * n_b256 * 32u * sizeof(uint16_t));
+    for (uint32_t mt = 0u; mt < mt_cnt; ++mt) {
+        for (uint32_t b = 0u; b < n_b256; ++b) {
+            const size_t ti = static_cast<size_t>(mt) * n_b256 + b;
+            for (uint32_t lane = 0u; lane < 32u; ++lane) {
+                const uint32_t row = mt * 32u + lane;
+                if (row >= M) continue;
+                const size_t s_off = (static_cast<size_t>(row) * n_b256 + b) * sizeof(uint16_t);
+                const size_t d_off = (ti * 32u + lane) * sizeof(uint16_t);
+                std::memcpy(dst + d_off, src + s_off, sizeof(uint16_t));
+            }
+        }
+    }
+}
+
+bool validate_raw_repack_bounds(
+    omoe_codec_id_t codec,
+    bool            already_tiled,
+    const uint8_t*  w_ptr,
+    size_t          w_bytes,
+    const uint8_t*  s_ptr,
+    size_t          s_bytes,
+    uint32_t        M,
+    uint32_t        K
+) noexcept {
+    if (already_tiled || codec == OMOE_CODEC_RAW) return true;
+    if (w_ptr && w_bytes > 0u) {
+        if (M == 0u || K == 0u || (K & 255u) != 0u) return false;
+        const size_t req_w = is_q2_codec(codec)
+            ? static_cast<size_t>(M) * (static_cast<size_t>(K) >> 2u)
+            : (codec == OMOE_CODEC_Q4_KWT_L16
+                   ? static_cast<size_t>(M) * (static_cast<size_t>(K) >> 1u)
+                   : 0u);
+        if (w_bytes < req_w) return false;
+    }
+    if (s_ptr && s_bytes > 0u && codec == OMOE_CODEC_Q4_KWT_L16) {
+        if (M == 0u || K == 0u || (K & 255u) != 0u) return false;
+        const size_t req_s =
+            static_cast<size_t>(M) * (static_cast<size_t>(K) >> 8u) * sizeof(uint16_t);
+        if (s_bytes < req_s) return false;
+    }
+    return true;
+}
+
 } // namespace
 
 // =============================================================================
@@ -112,14 +240,32 @@ orbiq_status_t PinnedExpertStore::materialize_pinned_uva(
     }
     size_t total_bytes = 0u;
     for (const auto& e : experts_) {
-        total_bytes += static_cast<size_t>(align_up_256(e.gw_bytes) + align_up_256(e.gs_bytes) +
-                                           align_up_256(e.uw_bytes) + align_up_256(e.us_bytes) +
-                                           align_up_256(e.dw_bytes) + align_up_256(e.ds_bytes));
+        if (e.is_empty_expert()) continue;
+        if (!validate_raw_repack_bounds(e.codec_id, e.is_tiled, e.gw_ptr, e.gw_bytes,
+                                        e.gs_ptr, e.gs_bytes, e.n_active, e.k_hidden) ||
+            !validate_raw_repack_bounds(e.codec_id, e.is_tiled, e.uw_ptr, e.uw_bytes,
+                                        e.us_ptr, e.us_bytes, e.n_active, e.k_hidden) ||
+            !validate_raw_repack_bounds(e.codec_id, e.is_tiled, e.dw_ptr, e.dw_bytes,
+                                        e.ds_ptr, e.ds_bytes, e.k_hidden, e.down_padded_k)) {
+            if (err_out) *err_out = "PinnedExpertStore: malformed or truncated expert tensor dimensions for CPU repack";
+            return ORBIQ_ERR_INVALID_ARG;
+        }
+        const size_t gw_sz = e.is_tiled ? e.gw_bytes : compute_tiled_w_bytes(e.codec_id, e.n_active, e.k_hidden, e.gw_bytes);
+        const size_t gs_sz = e.is_tiled ? e.gs_bytes : compute_tiled_s_bytes(e.codec_id, e.n_active, e.k_hidden, e.gs_bytes);
+        const size_t uw_sz = e.is_tiled ? e.uw_bytes : compute_tiled_w_bytes(e.codec_id, e.n_active, e.k_hidden, e.uw_bytes);
+        const size_t us_sz = e.is_tiled ? e.us_bytes : compute_tiled_s_bytes(e.codec_id, e.n_active, e.k_hidden, e.us_bytes);
+        const size_t dw_sz = e.is_tiled ? e.dw_bytes : compute_tiled_w_bytes(e.codec_id, e.k_hidden, e.down_padded_k, e.dw_bytes);
+        const size_t ds_sz = e.is_tiled ? e.ds_bytes : compute_tiled_s_bytes(e.codec_id, e.k_hidden, e.down_padded_k, e.ds_bytes);
+        total_bytes += static_cast<size_t>(align_up_256(gw_sz) + align_up_256(gs_sz) +
+                                           align_up_256(uw_sz) + align_up_256(us_sz) +
+                                           align_up_256(dw_sz) + align_up_256(ds_sz));
     }
     if (total_bytes == 0u) return ORBIQ_OK;
 
-    pinned_backing_.free();
-    const orbiq_status_t st = pinned_backing_.allocate(
+    // Allocate into a new backing buffer first so re-materialization never frees
+    // pointers still referenced by `experts_` before copying, and failures remain atomic.
+    cuda::PinnedBuffer new_backing;
+    const orbiq_status_t st = new_backing.allocate(
         driver, total_bytes,
         cuda::kCuMemHostAllocPortable | cuda::kCuMemHostAllocDevicemap);
     if (st != ORBIQ_OK) {
@@ -127,33 +273,76 @@ orbiq_status_t PinnedExpertStore::materialize_pinned_uva(
         return st;
     }
 
-    uint8_t* h_base = static_cast<uint8_t*>(pinned_backing_.host_ptr());
-    const cuda::DevicePtr d_base = pinned_backing_.device_ptr();
+    uint8_t* h_base = static_cast<uint8_t*>(new_backing.host_ptr());
+    const cuda::DevicePtr d_base = new_backing.device_ptr();
     size_t off = 0u;
 
-    auto copy_field = [&](const uint8_t*& src, size_t nbytes, uint64_t& dev_out) {
-        if (src && nbytes > 0u) {
-            std::memcpy(h_base + off, src, nbytes);
-            src     = h_base + off;
-            dev_out = d_base + off;
-            off    += static_cast<size_t>(align_up_256(nbytes));
-        } else {
+    auto emit_weights = [&](omoe_codec_id_t codec, bool already_tiled,
+                            const uint8_t*& src, size_t& nbytes,
+                            uint32_t M, uint32_t K, uint64_t& dev_out) {
+        if (!src || nbytes == 0u || M == 0u) {
             dev_out = 0ULL;
+            return;
         }
+        const size_t dst_sz = already_tiled ? nbytes : compute_tiled_w_bytes(codec, M, K, nbytes);
+        uint8_t* dst = h_base + off;
+        if (already_tiled || codec == OMOE_CODEC_RAW) {
+            std::memcpy(dst, src, dst_sz);
+        } else if (is_q2_codec(codec)) {
+            cpu_repack_q2_tiles(src, dst, M, K);
+        } else if (codec == OMOE_CODEC_Q4_KWT_L16) {
+            cpu_repack_q4_tiles(src, dst, M, K);
+        } else {
+            std::memcpy(dst, src, dst_sz);
+        }
+        src     = dst;
+        nbytes  = dst_sz;
+        dev_out = d_base + off;
+        off    += static_cast<size_t>(align_up_256(dst_sz));
+    };
+
+    auto emit_scales = [&](omoe_codec_id_t codec, bool already_tiled,
+                           const uint8_t*& src, size_t& nbytes,
+                           uint32_t M, uint32_t K, uint64_t& dev_out) {
+        if (!src || nbytes == 0u || M == 0u) {
+            dev_out = 0ULL;
+            return;
+        }
+        const size_t dst_sz = already_tiled ? nbytes : compute_tiled_s_bytes(codec, M, K, nbytes);
+        uint8_t* dst = h_base + off;
+        if (already_tiled || codec == OMOE_CODEC_RAW) {
+            std::memcpy(dst, src, dst_sz);
+        } else if (codec == OMOE_CODEC_Q4_KWT_L16) {
+            cpu_repack_q4_scales(src, dst, M, K);
+        } else if (is_q2_codec(codec)) {
+            std::memset(dst, 0, dst_sz);
+            std::memcpy(dst, src, std::min(nbytes, dst_sz));
+        } else {
+            std::memcpy(dst, src, dst_sz);
+        }
+        src     = dst;
+        nbytes  = dst_sz;
+        dev_out = d_base + off;
+        off    += static_cast<size_t>(align_up_256(dst_sz));
     };
 
     for (auto& e : experts_) {
         cuda::DeviceExpertSlot us{};
-        copy_field(e.gw_ptr, e.gw_bytes, us.gw);
-        copy_field(e.gs_ptr, e.gs_bytes, us.gs);
-        copy_field(e.uw_ptr, e.uw_bytes, us.uw);
-        copy_field(e.us_ptr, e.us_bytes, us.us);
-        copy_field(e.dw_ptr, e.dw_bytes, us.dw);
-        copy_field(e.ds_ptr, e.ds_bytes, us.ds);
+        if (!e.is_empty_expert()) {
+            const bool t = e.is_tiled;
+            emit_weights(e.codec_id, t, e.gw_ptr, e.gw_bytes, e.n_active, e.k_hidden, us.gw);
+            emit_scales (e.codec_id, t, e.gs_ptr, e.gs_bytes, e.n_active, e.k_hidden, us.gs);
+            emit_weights(e.codec_id, t, e.uw_ptr, e.uw_bytes, e.n_active, e.k_hidden, us.uw);
+            emit_scales (e.codec_id, t, e.us_ptr, e.us_bytes, e.n_active, e.k_hidden, us.us);
+            emit_weights(e.codec_id, t, e.dw_ptr, e.dw_bytes, e.k_hidden, e.down_padded_k, us.dw);
+            emit_scales (e.codec_id, t, e.ds_ptr, e.ds_bytes, e.k_hidden, e.down_padded_k, us.ds);
+            if (e.codec_id != OMOE_CODEC_RAW) e.is_tiled = true;
+        }
         us.n_active      = e.n_active;
         us.down_padded_k = e.down_padded_k;
         e.uva_slot       = us;
     }
+    pinned_backing_ = std::move(new_backing);
     return ORBIQ_OK;
 }
 
@@ -269,7 +458,8 @@ orbiq_status_t AsyncExpertDma::transfer_expert_to_slot_async(
         static_cast<size_t>(stage_idx % max_inflight_) * static_cast<size_t>(layout_.slot_bytes);
     uint8_t* stage_base = static_cast<uint8_t*>(staging_pinned_.host_ptr()) + stage_off;
 
-    const bool need_repack = (codec_backend_ != nullptr && desc.codec_id != OMOE_CODEC_RAW);
+    const bool need_repack =
+        (!desc.is_tiled && codec_backend_ != nullptr && desc.codec_id != OMOE_CODEC_RAW);
 
     auto copy_blob = [&](const uint8_t* src, size_t nbytes, uint64_t slot_off,
                          cuda::DevicePtr dst_dev, bool repack_w, bool repack_q4_sc,

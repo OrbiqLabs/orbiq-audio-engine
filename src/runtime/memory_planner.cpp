@@ -157,6 +157,25 @@ uint32_t MemoryPlanner::round_to_graph_bucket(uint32_t batch_size) noexcept {
     return 8u;
 }
 
+uint64_t MemoryPlanner::estimate_per_slot_state_bytes(
+    const ModelMemoryFootprint& fp,
+    uint32_t                    max_seq_len
+) noexcept {
+    const uint32_t seq_len = (max_seq_len > 0u) ? max_seq_len : fp.default_max_seq_len;
+    constexpr uint32_t kPageSize = 16u;
+    const uint32_t pages_per_seq = (seq_len + kPageSize - 1u) / kPageSize;
+    const uint64_t kv_bytes =
+        static_cast<uint64_t>(fp.num_kv_layers) * pages_per_seq *
+        2ULL * fp.num_kv_heads * kPageSize * fp.kv_head_dim * sizeof(uint16_t);
+    const uint64_t ssm_bytes =
+        static_cast<uint64_t>(fp.num_deltanet_layers) * fp.deltanet_v_heads *
+        fp.deltanet_head_dim * fp.deltanet_head_dim * sizeof(float);
+    const uint64_t conv_bytes =
+        static_cast<uint64_t>(fp.num_deltanet_layers) * fp.deltanet_conv_dim * 3ULL * sizeof(float);
+    const uint64_t dac_stream_bytes = (fp.dac_decoder_bytes > 0ULL) ? kPerSlotDacStreamBytes : 0ULL;
+    return kv_bytes + ssm_bytes + conv_bytes + dac_stream_bytes;
+}
+
 TierPlan MemoryPlanner::plan(
     const format::OmoeReader&   reader,
     uint64_t                    dac_decoder_bytes,
@@ -198,8 +217,9 @@ TierPlan MemoryPlanner::plan_from_footprint(
     const uint64_t table_bytes =
         static_cast<uint64_t>(fp.num_layers) * fp.num_experts_per_layer * 56ULL;
 
-    auto arena_for_batch = [](uint32_t B) noexcept -> uint64_t {
-        return kBaseActivationArenaBytes + static_cast<uint64_t>(B) * kPerSlotStateArenaBytes;
+    const uint64_t per_slot_bytes = estimate_per_slot_state_bytes(fp, opts.max_seq_len);
+    auto arena_for_batch = [per_slot_bytes](uint32_t B) noexcept -> uint64_t {
+        return kBaseActivationArenaBytes + static_cast<uint64_t>(B) * per_slot_bytes;
     };
 
     const uint64_t full_with_embed =
@@ -282,7 +302,8 @@ TierPlan MemoryPlanner::plan_from_footprint(
         p.pinned_core_bytes    = fp.pinned_core_weights_bytes + fp.dac_decoder_bytes;
         p.kv_gdn_arena_bytes   = arena_for_batch(p.max_batch_size);
 
-        const uint64_t fixed_bytes = p.pinned_core_bytes + p.kv_gdn_arena_bytes + table_bytes;
+        const uint64_t fixed_bytes =
+            p.pinned_core_bytes + p.kv_gdn_arena_bytes + table_bytes + kTierHSafetyMarginBytes;
         uint64_t avail_for_lru = (budget > fixed_bytes) ? (budget - fixed_bytes) : 0ULL;
         const uint64_t slot_sz = std::max<uint64_t>(fp.single_expert_slot_bytes, 1ULL);
         const uint64_t max_experts =

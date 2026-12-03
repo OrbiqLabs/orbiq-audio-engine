@@ -50,7 +50,23 @@ void test_memory_planner_profiles() {
     const auto q4_fp = ModelMemoryFootprint::drama3_q4_studio_profile();
     const auto opts  = make_default_opts();
 
-    // 1. 6 GB RTX 2060 Windows WDDM + q2-fast -> Tier H, <= 4,900 MiB, embed on host
+    auto check_arena_covers_pool = [&](const TierPlan& plan, const ModelMemoryFootprint& fp) {
+        KvGdnPoolConfig pcfg{};
+        pcfg.max_batch_size      = plan.max_batch_size;
+        pcfg.max_seq_len         = fp.default_max_seq_len;
+        pcfg.page_size           = 16u;
+        pcfg.num_kv_layers       = fp.num_kv_layers;
+        pcfg.num_kv_heads        = fp.num_kv_heads;
+        pcfg.kv_head_dim         = fp.kv_head_dim;
+        pcfg.num_deltanet_layers = fp.num_deltanet_layers;
+        pcfg.deltanet_v_heads    = fp.deltanet_v_heads;
+        pcfg.deltanet_head_dim   = fp.deltanet_head_dim;
+        pcfg.deltanet_conv_dim   = fp.deltanet_conv_dim;
+        const uint64_t real_pool = KvGdnPool::estimate_vram_bytes(pcfg);
+        CHECK(plan.kv_gdn_arena_bytes >= real_pool + 64ULL * kMiB);
+    };
+
+    // 1. 6 GB RTX 2060 Windows WDDM + q2-fast -> Tier H, <= 4,900 MiB (with >= 64 MiB safety margin)
     const TierPlan p6_q2 = MemoryPlanner::plan_from_footprint(
         q2_fp, 5600ULL * kMiB, opts, 6ULL * kGiB, true);
     CHECK(p6_q2.tier == ORBIQ_TIER_H);
@@ -58,8 +74,9 @@ void test_memory_planner_profiles() {
     CHECK(!p6_q2.embed_on_gpu);
     CHECK(!p6_q2.enable_cuda_graph);
     CHECK(p6_q2.vram_budget_bytes <= 4900ULL * kMiB);
-    CHECK(p6_q2.estimated_peak_vram_bytes <= 4900ULL * kMiB);
+    CHECK(p6_q2.estimated_peak_vram_bytes + 64ULL * kMiB <= 4900ULL * kMiB);
     CHECK(p6_q2.lru_slot_count >= 2000u);
+    check_arena_covers_pool(p6_q2, q2_fp);
     std::printf("[PLAN] 6GB q2-fast: %s\n", p6_q2.summary.c_str());
 
     // 2. 12 GB RTX 3060 Windows WDDM + q2-fast -> Tier M preserving full CUDA Graphs, max_batch 2..4
@@ -70,6 +87,7 @@ void test_memory_planner_profiles() {
     CHECK(p12_q2.enable_cuda_graph);
     CHECK(p12_q2.max_batch_size >= 2u && p12_q2.max_batch_size <= 4u);
     CHECK(p12_q2.estimated_peak_vram_bytes <= p12_q2.vram_budget_bytes);
+    check_arena_covers_pool(p12_q2, q2_fp);
     std::printf("[PLAN] 12GB q2-fast: %s\n", p12_q2.summary.c_str());
 
     // 3. 16 GB GPU + q2-fast -> Tier M (or Tier S), full CUDA Graphs preserved
@@ -78,6 +96,7 @@ void test_memory_planner_profiles() {
     CHECK(p16_q2.all_experts_resident);
     CHECK(p16_q2.enable_cuda_graph);
     CHECK(p16_q2.max_batch_size >= 4u);
+    check_arena_covers_pool(p16_q2, q2_fp);
     std::printf("[PLAN] 16GB q2-fast: %s\n", p16_q2.summary.c_str());
 
     // 4. 24 GB RTX 4090 + q2-fast -> Tier S, full-resident + embed on GPU + CUDA Graphs B>=4
@@ -88,6 +107,7 @@ void test_memory_planner_profiles() {
     CHECK(p24_q2.embed_on_gpu);
     CHECK(p24_q2.enable_cuda_graph);
     CHECK(p24_q2.max_batch_size >= 4u);
+    check_arena_covers_pool(p24_q2, q2_fp);
     std::printf("[PLAN] 24GB q2-fast: %s\n", p24_q2.summary.c_str());
 
     // 5. Q4-Studio (18.7 GiB): 12 GB & 16 GB -> auto Tier H; 24 GB -> Tier S
@@ -96,18 +116,21 @@ void test_memory_planner_profiles() {
     CHECK(p12_q4.tier == ORBIQ_TIER_H);
     CHECK(!p12_q4.all_experts_resident);
     CHECK(p12_q4.lru_slot_count > 1000u);
+    check_arena_covers_pool(p12_q4, q4_fp);
 
     const TierPlan p16_q4 = MemoryPlanner::plan_from_footprint(
         q4_fp, 15500ULL * kMiB, opts, 16ULL * kGiB, true);
     CHECK(p16_q4.tier == ORBIQ_TIER_H);
     CHECK(!p16_q4.all_experts_resident);
     CHECK(p16_q4.lru_slot_count > 3000u);
+    check_arena_covers_pool(p16_q4, q4_fp);
 
     const TierPlan p24_q4 = MemoryPlanner::plan_from_footprint(
         q4_fp, 23400ULL * kMiB, opts, 24ULL * kGiB, false);
     CHECK(p24_q4.tier == ORBIQ_TIER_S);
     CHECK(p24_q4.all_experts_resident);
     CHECK(p24_q4.enable_cuda_graph);
+    check_arena_covers_pool(p24_q4, q4_fp);
     std::printf("[PLAN] 24GB q4-studio: %s\n", p24_q4.summary.c_str());
 
     // 6. Real `q2-fast\model.omoe` footprint analysis on simulated 6 GB RTX 2060
@@ -115,11 +138,13 @@ void test_memory_planner_profiles() {
         orbiq::format::OmoeReader reader;
         std::string err;
         CHECK(reader.open(kQ2FastOmoe, &err) == ORBIQ_OK);
-        const TierPlan real_p6 = MemoryPlanner::plan(
-            reader, 480ULL * kMiB, 5600ULL * kMiB, opts, 6ULL * kGiB, true);
+        const auto real_fp = ModelMemoryFootprint::analyze(reader, 480ULL * kMiB);
+        const TierPlan real_p6 = MemoryPlanner::plan_from_footprint(
+            real_fp, 5600ULL * kMiB, opts, 6ULL * kGiB, true);
         CHECK(real_p6.tier == ORBIQ_TIER_H);
-        CHECK(real_p6.estimated_peak_vram_bytes <= 4900ULL * kMiB);
+        CHECK(real_p6.estimated_peak_vram_bytes + 64ULL * kMiB <= 4900ULL * kMiB);
         CHECK(real_p6.lru_slot_count >= 1800u);
+        check_arena_covers_pool(real_p6, real_fp);
         std::printf("[PLAN] Real q2-fast on 6GB: %s\n", real_p6.summary.c_str());
     }
 }
@@ -182,6 +207,12 @@ void test_gpu_cuda_graph_capture_and_replay(
                 d_norm_out.ptr(), d_rht_out.ptr(), B, kDim, seed, OMOE_RHT_FULL, st);
             if (s != ORBIQ_OK) return s;
 
+            // Captured kernel genuinely reads device_positions() updated via pinned ring buffer!
+            s = ops.partial_rope(
+                d_rht_out.ptr(), graph_cache.device_positions(), 0,
+                B, 8u, 64u, 32u, 10000.0f, false, st);
+            if (s != ORBIQ_OK) return s;
+
             // Router softmax + top-k over first kExperts channels of rotated vector (no host sync!)
             s = ops.router_softmax_topk(
                 d_rht_out.ptr(), d_topk_ids.ptr(), d_topk_w.ptr(),
@@ -195,6 +226,11 @@ void test_gpu_cuda_graph_capture_and_replay(
         return ORBIQ_OK;
     };
 
+    DeviceBuffer d_replay_outs[3];
+    for (int r = 0; r < 3; ++r) {
+        CHECK(d_replay_outs[r].allocate(driver, 4u * kDim * sizeof(float)) == ORBIQ_OK);
+    }
+
     for (uint32_t B : {1u, 4u}) {
         std::vector<float> h_in(static_cast<size_t>(B) * kDim);
         for (size_t i = 0u; i < h_in.size(); ++i) {
@@ -202,23 +238,28 @@ void test_gpu_cuda_graph_capture_and_replay(
         }
         CHECK(d_x_in.copy_from_host(h_in.data(), h_in.size() * sizeof(float)) == ORBIQ_OK);
 
-        // Eager reference
-        CHECK(run_4layer_step(B, stream.handle()) == ORBIQ_OK);
-        CHECK(stream.synchronize() == ORBIQ_OK);
-        std::vector<float> eager_out(h_in.size());
-        std::vector<int32_t> eager_ids(static_cast<size_t>(B) * kTopK);
-        CHECK(d_x_work.copy_to_host(eager_out.data(), eager_out.size() * sizeof(float)) == ORBIQ_OK);
-        CHECK(d_topk_ids.copy_to_host(eager_ids.data(), eager_ids.size() * sizeof(int32_t)) == ORBIQ_OK);
-
-        // First call captures graph and replays once
-        GraphStepScalars sc{};
-        sc.active_batch = B;
-        for (uint32_t b = 0u; b < B; ++b) {
-            sc.slot_ids[b] = static_cast<int32_t>(b);
-            sc.seq_lens[b] = 16 + static_cast<int32_t>(b);
+        // Compute eager references at 3 DISTINCT position vectors (proving zero scalar ring race!)
+        const int32_t step_pos_base[3] = {5, 29, 73};
+        std::vector<std::vector<float>> eager_outs(3, std::vector<float>(h_in.size()));
+        for (int rep = 0; rep < 3; ++rep) {
+            GraphStepScalars sc{};
+            sc.active_batch = B;
+            sc.step_index   = static_cast<uint32_t>(rep);
+            for (uint32_t b = 0u; b < B; ++b) {
+                sc.slot_ids[b]  = static_cast<int32_t>(b);
+                sc.positions[b] = step_pos_base[rep] + static_cast<int32_t>(b * 7u);
+                sc.seq_lens[b]  = sc.positions[b] + 1;
+            }
+            CHECK(graph_cache.update_step_scalars_async(sc, stream.handle()) == ORBIQ_OK);
+            CHECK(run_4layer_step(B, stream.handle()) == ORBIQ_OK);
+            CHECK(stream.synchronize() == ORBIQ_OK);
+            CHECK(d_x_work.copy_to_host(eager_outs[rep].data(), h_in.size() * sizeof(float)) == ORBIQ_OK);
         }
-        CHECK(graph_cache.update_step_scalars_async(sc, stream.handle()) == ORBIQ_OK);
 
+        // Capture once at pos=0
+        GraphStepScalars sc_init{};
+        sc_init.active_batch = B;
+        CHECK(graph_cache.update_step_scalars_async(sc_init, stream.handle()) == ORBIQ_OK);
         bool was_captured = false;
         const GraphCacheKey key{CudaGraphCache::bucket_for_batch(B), 0u};
         CHECK(graph_cache.capture_or_replay(
@@ -227,9 +268,16 @@ void test_gpu_cuda_graph_capture_and_replay(
                   &was_captured, &err) == ORBIQ_OK);
         CHECK(was_captured == true);
 
-        // 3 consecutive replays with ZERO intermediate host syncs, updating input async before final replay!
+        // Queue 3 back-to-back zero-sync scalar updates + graph replays at distinct positions!
         for (int rep = 0; rep < 3; ++rep) {
-            sc.step_index = static_cast<uint32_t>(rep + 1);
+            GraphStepScalars sc{};
+            sc.active_batch = B;
+            sc.step_index   = static_cast<uint32_t>(rep + 1);
+            for (uint32_t b = 0u; b < B; ++b) {
+                sc.slot_ids[b]  = static_cast<int32_t>(b);
+                sc.positions[b] = step_pos_base[rep] + static_cast<int32_t>(b * 7u);
+                sc.seq_lens[b]  = sc.positions[b] + 1;
+            }
             CHECK(graph_cache.update_step_scalars_async(sc, stream.handle()) == ORBIQ_OK);
             bool cap2 = true;
             CHECK(graph_cache.capture_or_replay(
@@ -237,22 +285,33 @@ void test_gpu_cuda_graph_capture_and_replay(
                       [&](StreamHandle st) { return run_4layer_step(B, st); },
                       &cap2, &err) == ORBIQ_OK);
             CHECK(cap2 == false);
+            CHECK(driver.memcpy_dtod_async(
+                      d_replay_outs[rep].ptr(), d_x_work.ptr(),
+                      h_in.size() * sizeof(float), stream.handle()) == ORBIQ_OK);
         }
+        // Single sync AFTER all 3 queued steps!
         CHECK(stream.synchronize() == ORBIQ_OK);
 
-        std::vector<float> graph_out(h_in.size());
-        std::vector<int32_t> graph_ids(static_cast<size_t>(B) * kTopK);
-        CHECK(d_x_work.copy_to_host(graph_out.data(), graph_out.size() * sizeof(float)) == ORBIQ_OK);
-        CHECK(d_topk_ids.copy_to_host(graph_ids.data(), graph_ids.size() * sizeof(int32_t)) == ORBIQ_OK);
-
-        float max_abs = 0.0f;
-        for (size_t i = 0u; i < eager_out.size(); ++i) {
-            max_abs = std::max(max_abs, std::abs(eager_out[i] - graph_out[i]));
+        float worst_abs = 0.0f;
+        std::vector<std::vector<float>> graph_outs(3, std::vector<float>(h_in.size()));
+        for (int rep = 0; rep < 3; ++rep) {
+            CHECK(d_replay_outs[rep].copy_to_host(
+                      graph_outs[rep].data(), h_in.size() * sizeof(float)) == ORBIQ_OK);
+            for (size_t i = 0u; i < h_in.size(); ++i) {
+                worst_abs = std::max(worst_abs, std::abs(eager_outs[rep][i] - graph_outs[rep][i]));
+            }
         }
-        CHECK(max_abs <= 1e-5f);
-        CHECK(graph_ids == eager_ids);
-        std::printf("[GRAPH] B=%u 4-layer capture+replay parity max_abs=%.3e (0 host syncs)\n",
-                    B, static_cast<double>(max_abs));
+        CHECK(worst_abs <= 1e-5f);
+        // Confirm distinct step positions genuinely produced distinct outputs (proving RoPE read d_positions)
+        float diff_01 = 0.0f, diff_12 = 0.0f;
+        for (size_t i = 0u; i < h_in.size(); ++i) {
+            diff_01 = std::max(diff_01, std::abs(graph_outs[0][i] - graph_outs[1][i]));
+            diff_12 = std::max(diff_12, std::abs(graph_outs[1][i] - graph_outs[2][i]));
+        }
+        CHECK(diff_01 > 1e-2f && diff_12 > 1e-2f);
+        std::printf("[GRAPH] B=%u 4-layer + RoPE(d_positions) 3-step zero-sync replay max_abs=%.3e (diff01=%.3f diff12=%.3f)\n",
+                    B, static_cast<double>(worst_abs),
+                    static_cast<double>(diff_01), static_cast<double>(diff_12));
     }
 
     const GraphCacheStats gs = graph_cache.stats();
@@ -399,10 +458,39 @@ void test_gpu_tierh_lru_async_dma_uva_and_dac_borrow(const orbiq::cuda::CudaDriv
         talloc.free_fn(p3);
         talloc.free_fn(p2);
         talloc.free_fn(p1);
+        // Repeated alloc/free inside ONE borrow scope must reclaim slab tail without draining!
+        const DevicePtr slab_first_ptr = talloc.alloc_fn(borrow1_bytes);
+        CHECK(slab_first_ptr != 0ULL);
+        talloc.free_fn(slab_first_ptr);
+        for (int iter = 0; iter < 10; ++iter) {
+            const DevicePtr rp = talloc.alloc_fn(borrow1_bytes);
+            CHECK(rp == slab_first_ptr);
+            talloc.free_fn(rp);
+        }
+        CHECK(cache.usable_slots() == cache.capacity_slots());
         talloc.on_end_fn();
     }
     CHECK(!cache.is_borrow_active());
     CHECK(cache.usable_slots() == cache.capacity_slots());
+
+    // Epoch-protection test: refuse to evict slots belonging to the current active layer epoch!
+    {
+        ExpertLruCache tiny_cache;
+        CHECK(tiny_cache.init(driver, 1u, 8u, 4u, layout, &err) == ORBIQ_OK);
+        tiny_cache.begin_layer_epoch();
+        DeviceExpertSlot ds{};
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            CHECK(tiny_cache.acquire_slot_for_expert(0u, e, 256u, 256u, nullptr, &ds) == ORBIQ_OK);
+        }
+        // 5th expert in the SAME epoch must fail with ORBIQ_ERR_OOM rather than corrupting slot 0..3!
+        CHECK(tiny_cache.acquire_slot_for_expert(0u, 4u, 256u, 256u, nullptr, &ds) == ORBIQ_ERR_OOM);
+        for (uint32_t e = 0u; e < 4u; ++e) {
+            CHECK(tiny_cache.lookup_readonly(0u, e));
+        }
+        // Once epoch advances, eviction succeeds cleanly!
+        tiny_cache.begin_layer_epoch();
+        CHECK(tiny_cache.acquire_slot_for_expert(0u, 4u, 256u, 256u, nullptr, &ds) == ORBIQ_OK);
+    }
 
     // Error-path simulation: allocate inside borrow scope and call on_end_fn() without manual free ->
     // verify RAII/end-hook cleans up every remaining allocation with 0 VRAM leak!
@@ -711,6 +799,74 @@ void test_gpu_tierh_real_q2fast_codec_parity(
     std::printf("[TIERH-Q2FAST] Real L0 compacted Q2_KWT_V4_W3 MoE Tier-H vs Resident parity max_abs=%.3e (evictions=%llu)\n",
                 static_cast<double>(worst_abs),
                 static_cast<unsigned long long>(tierh_cache.stats().evictions));
+
+    // Real L0 compacted Q2_KWT_V4_W3 MoE with `--uva-zero-copy` (CPU-repacked warp tiles + zero-padded tails)
+    // AND staged DMA from already-tiled store (`is_tiled == true`, skipping GPU repack)!
+    CHECK(store.materialize_pinned_uva(driver, &err) == ORBIQ_OK);
+    CHECK(store.has_pinned_uva());
+    CHECK(store.find(0u, 0u)->is_tiled == true);
+
+    ExpertLruCache uva_q2_cache;
+    CHECK(uva_q2_cache.init(driver, 1u, kNumExp, 4u, layout, &err) == ORBIQ_OK);
+    AsyncExpertDma uva_q2_dma;
+    CHECK(uva_q2_dma.init(driver, layout, 8u, true, &codec, &err) == ORBIQ_OK);
+
+    ExpertLruCache tiled_dma_cache;
+    CHECK(tiled_dma_cache.init(driver, 1u, kNumExp, 6u, layout, &err) == ORBIQ_OK);
+    AsyncExpertDma tiled_dma;
+    CHECK(tiled_dma.init(driver, layout, 8u, false, &codec, &err) == ORBIQ_OK);
+
+    float uva_worst = 0.0f;
+    float tiled_dma_worst = 0.0f;
+    for (uint32_t step = 0u; step < 3u; ++step) {
+        uint32_t req_u[kTopK] = {
+            (step * 4u + 0u) % kNumExp,
+            (step * 4u + 1u) % kNumExp,
+            (step * 4u + 2u) % kNumExp,
+            (step * 4u + 3u) % kNumExp,
+        };
+        int32_t req_i[kTopK] = {
+            static_cast<int32_t>(req_u[0]), static_cast<int32_t>(req_u[1]),
+            static_cast<int32_t>(req_u[2]), static_cast<int32_t>(req_u[3]),
+        };
+        CHECK(d_ids.copy_from_host_async(req_i, sizeof(req_i), compute_stream.handle()) == ORBIQ_OK);
+
+        // Resident reference
+        run_moe(resident_cache.device_layer_table(0u), d_y_res.ptr());
+
+        // 1) UVA zero-copy directly from CPU-repacked pinned host tiles (includes compacted n_active=232!)
+        uva_q2_cache.begin_layer_epoch();
+        LayerMissPlan mp_uva{};
+        CHECK(uva_q2_dma.prepare_layer_misses_async(
+                  0u, req_u, store, uva_q2_cache, compute_stream.handle(), mp_uva, &err) == ORBIQ_OK);
+        CHECK(mp_uva.used_uva);
+        run_moe(uva_q2_cache.device_layer_table(0u), d_y_th.ptr());
+        CHECK(compute_stream.synchronize() == ORBIQ_OK);
+        CHECK(d_y_res.copy_to_host(y_res.data(), y_res.size() * sizeof(float)) == ORBIQ_OK);
+        CHECK(d_y_th.copy_to_host(y_th.data(), y_th.size() * sizeof(float)) == ORBIQ_OK);
+        for (size_t i = 0u; i < kHidden; ++i) {
+            uva_worst = std::max(uva_worst, std::abs(y_res[i] - y_th[i]));
+        }
+
+        // 2) Staged DMA from already-tiled pinned store (skips GPU repack via `is_tiled == true`)
+        tiled_dma_cache.begin_layer_epoch();
+        LayerMissPlan mp_td{};
+        CHECK(tiled_dma.prepare_layer_misses_async(
+                  0u, req_u, store, tiled_dma_cache, compute_stream.handle(), mp_td, &err) == ORBIQ_OK);
+        if (mp_td.dma_launched) {
+            CHECK(tiled_dma.wait_misses_on_compute_stream(compute_stream.handle()) == ORBIQ_OK);
+        }
+        run_moe(tiled_dma_cache.device_layer_table(0u), d_y_th.ptr());
+        CHECK(compute_stream.synchronize() == ORBIQ_OK);
+        CHECK(d_y_th.copy_to_host(y_th.data(), y_th.size() * sizeof(float)) == ORBIQ_OK);
+        for (size_t i = 0u; i < kHidden; ++i) {
+            tiled_dma_worst = std::max(tiled_dma_worst, std::abs(y_res[i] - y_th[i]));
+        }
+    }
+    CHECK(uva_worst == 0.0f);
+    CHECK(tiled_dma_worst == 0.0f);
+    std::printf("[TIERH-Q2FAST-UVA] Real L0 compacted Q2_KWT_V4_W3 MoE UVA zero-copy max_abs=%.3e, pre-tiled DMA max_abs=%.3e\n",
+                static_cast<double>(uva_worst), static_cast<double>(tiled_dma_worst));
 }
 
 } // namespace

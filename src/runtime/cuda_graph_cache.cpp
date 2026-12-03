@@ -32,13 +32,15 @@ orbiq_status_t CudaGraphCache::init(const cuda::CudaDriver& driver, std::string*
         return st;
     }
 
-    st = h_scalars_pinned_.allocate(driver, sizeof(GraphStepScalars), cuda::kCuMemHostAllocPortable);
+    const size_t ring_bytes = static_cast<size_t>(kScalarRingSlots) * sizeof(GraphStepScalars);
+    st = h_scalars_pinned_.allocate(driver, ring_bytes, cuda::kCuMemHostAllocPortable);
     if (st != ORBIQ_OK) {
-        if (err_out) *err_out = "CudaGraphCache: failed allocating pinned host step scalars";
+        if (err_out) *err_out = "CudaGraphCache: failed allocating pinned host step scalars ring";
         shutdown();
         return st;
     }
-    std::memset(h_scalars_pinned_.host_ptr(), 0, sizeof(GraphStepScalars));
+    std::memset(h_scalars_pinned_.host_ptr(), 0, ring_bytes);
+    scalar_ring_cursor_ = 0u;
 
     captures_    = 0ULL;
     replays_     = 0ULL;
@@ -79,12 +81,14 @@ orbiq_status_t CudaGraphCache::update_step_scalars_async(
     cuda::StreamHandle      stream
 ) {
     if (!initialized_) return ORBIQ_ERR_INVALID_ARG;
-    std::memcpy(h_scalars_pinned_.host_ptr(), &scalars, sizeof(GraphStepScalars));
+    const uint32_t slot = scalar_ring_cursor_++ % kScalarRingSlots;
+    uint8_t* h_slot =
+        static_cast<uint8_t*>(h_scalars_pinned_.host_ptr()) +
+        static_cast<size_t>(slot) * sizeof(GraphStepScalars);
+    std::memcpy(h_slot, &scalars, sizeof(GraphStepScalars));
     return stream
-        ? driver_->memcpy_htod_async(
-              d_scalars_.ptr(), h_scalars_pinned_.host_ptr(), sizeof(GraphStepScalars), stream)
-        : driver_->memcpy_htod(
-              d_scalars_.ptr(), h_scalars_pinned_.host_ptr(), sizeof(GraphStepScalars));
+        ? driver_->memcpy_htod_async(d_scalars_.ptr(), h_slot, sizeof(GraphStepScalars), stream)
+        : driver_->memcpy_htod(d_scalars_.ptr(), h_slot, sizeof(GraphStepScalars));
 }
 
 bool CudaGraphCache::has_graph(GraphCacheKey key) const noexcept {

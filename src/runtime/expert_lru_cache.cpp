@@ -195,15 +195,13 @@ void ExpertLruCache::lru_push_front(uint32_t idx) noexcept {
 }
 
 uint32_t ExpertLruCache::pick_victim_slot() const noexcept {
-    // Walk from LRU tail toward head, skipping slots protected by the current layer epoch
-    // or temporarily borrowed by DAC.
-    uint32_t fallback = kInvalidSlot;
+    // Walk from LRU tail toward head, strictly refusing to evict any slot touched in the
+    // current layer epoch (`last_epoch >= current_epoch_`) or borrowed by DAC.
     for (uint32_t cur = lru_tail_; cur != kInvalidSlot; cur = slots_[cur].lru_prev) {
         if (cur >= usable_slots_) continue;
         if (slots_[cur].last_epoch < current_epoch_) return cur;
-        if (fallback == kInvalidSlot) fallback = cur;
     }
-    return fallback;
+    return kInvalidSlot;
 }
 
 void ExpertLruCache::evict_slot_internal(uint32_t slot_idx, cuda::StreamHandle stream) {
@@ -405,10 +403,24 @@ audio::DacTransientAllocator ExpertLruCache::make_dac_borrow_allocator() {
         for (size_t i = active_borrows_.size(); i > 0u; --i) {
             const auto& rec = active_borrows_[i - 1u];
             if (rec.ptr == ptr) {
-                if (!rec.from_slab) {
+                const bool was_slab = rec.from_slab;
+                if (!was_slab) {
                     (void)driver_->mem_free(rec.ptr);
                 }
                 active_borrows_.erase(active_borrows_.begin() + static_cast<std::ptrdiff_t>(i - 1u));
+                if (was_slab && borrow_active_) {
+                    size_t min_off = slab_.size();
+                    for (const auto& rem : active_borrows_) {
+                        if (rem.from_slab && rem.ptr >= slab_.ptr()) {
+                            const size_t off = static_cast<size_t>(rem.ptr - slab_.ptr());
+                            if (off < min_off) min_off = off;
+                        }
+                    }
+                    borrow_tail_end_ = min_off;
+                    usable_slots_ = std::min(
+                        capacity_slots_,
+                        static_cast<uint32_t>(borrow_tail_end_ / layout_.slot_bytes));
+                }
                 return;
             }
         }
