@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "orbiq-engine"
+version = "0.1.0"
+description = "Zero-PyTorch Python SDK & HuggingFace Hub loader for Orbiq Engine (native C11 ABI / CUDA .omoe runtime)"
+requires-python = ">=3.9"
+dependencies = [
+    "huggingface-hub>=0.23.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["orbiq_engine*"]
