@@ -1,0 +1,45 @@
+# Zig build artifacts
+.zig-cache/
+zig-out/
+
+# CMake / native build directories
+build/
+cmake-build-*/
+out/
+gen/
+
+# Compiled binaries & libraries
+*.obj
+*.o
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.a
+*.dll
+*.so
+*.dylib
+*.exe
+*.ptx
+*.cubin
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+dist/
+
+# Model weights & generated media
+*.omoe
+*.pth
+*.safetensors
+*.wav
+*.pcm
+
+# IDE & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
