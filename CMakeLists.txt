@@ -8,6 +8,7 @@ set(CMAKE_C_EXTENSIONS OFF)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(ORBIQ_BUILD_TESTS "Build orbiq-engine test suite" ON)
 set(ORBIQ_NVRTC_DIR "" CACHE PATH "Directory containing build-time NVRTC shared library")
@@ -142,6 +143,89 @@ if(WIN32)
 endif()
 target_compile_options(orbiq_runtime PRIVATE ${ORBIQ_CXX_FLAGS})
 
+add_library(orbiq_drama3 STATIC
+    src/models/drama3/drama3_config.cpp
+    src/models/drama3/drama3_loader.cpp
+    src/models/drama3/drama3_prefill.cpp
+    src/models/drama3/drama3_mtp.cpp
+    src/models/drama3/drama3_runner.cpp
+)
+target_link_libraries(orbiq_drama3 PUBLIC
+    orbiq_runtime
+    orbiq_audio_dac
+    orbiq_cuda_codecs
+    orbiq_cuda_ops
+    orbiq_cuda_base
+    orbiq_tokenizer
+    orbiq_format
+    orbiq_core
+)
+if(WIN32)
+    target_link_libraries(orbiq_drama3 PRIVATE psapi)
+endif()
+target_compile_options(orbiq_drama3 PRIVATE ${ORBIQ_CXX_FLAGS})
+
+# Layer 5: Public C11 ABI Shared Library (`orbiq_engine.dll` / `liborbiq_engine.so`)
+add_library(orbiq_engine SHARED
+    src/api/engine_impl.cpp
+    src/api/c_api.cpp
+)
+target_include_directories(orbiq_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_include_directories(orbiq_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_compile_definitions(orbiq_engine PRIVATE ORBIQ_BUILD_SHARED INTERFACE ORBIQ_USE_SHARED)
+target_compile_options(orbiq_engine PRIVATE ${ORBIQ_CXX_FLAGS})
+target_link_libraries(orbiq_engine PRIVATE
+    orbiq_drama3
+    orbiq_runtime
+    orbiq_audio_dac
+    orbiq_cuda_codecs
+    orbiq_cuda_ops
+    orbiq_cuda_base
+    orbiq_tokenizer
+    orbiq_format
+    orbiq_core
+)
+if(WIN32)
+    target_link_libraries(orbiq_engine PRIVATE psapi)
+elseif(UNIX AND NOT APPLE)
+    target_link_libraries(orbiq_engine PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
+# Layer 6: Standalone CLI, OpenAI HTTP Server & Benchmark Harness
+add_executable(orbiq-cli src/apps/orbiq_cli.cpp)
+target_link_libraries(orbiq-cli PRIVATE orbiq_engine orbiq_core)
+if(WIN32)
+    target_link_libraries(orbiq-cli PRIVATE shell32)
+endif()
+target_compile_options(orbiq-cli PRIVATE ${ORBIQ_CXX_FLAGS})
+
+add_executable(orbiq-server
+    src/apps/orbiq_server.cpp
+    src/apps/http_server.cpp
+)
+target_link_libraries(orbiq-server PRIVATE orbiq_engine orbiq_core)
+if(WIN32)
+    target_link_libraries(orbiq-server PRIVATE ws2_32 shell32)
+elseif(UNIX AND NOT APPLE)
+    target_link_libraries(orbiq-server PRIVATE pthread)
+endif()
+target_compile_options(orbiq-server PRIVATE ${ORBIQ_CXX_FLAGS})
+
+add_executable(orbiq-bench src/apps/orbiq_bench.cpp)
+target_link_libraries(orbiq-bench PRIVATE
+    orbiq_engine
+    orbiq_cuda_codecs
+    orbiq_cuda_base
+    orbiq_format
+    orbiq_core
+)
+if(WIN32)
+    target_link_libraries(orbiq-bench PRIVATE shell32)
+elseif(UNIX AND NOT APPLE)
+    target_link_libraries(orbiq-bench PRIVATE ${CMAKE_DL_LIBS})
+endif()
+target_compile_options(orbiq-bench PRIVATE ${ORBIQ_CXX_FLAGS})
+
 if(ORBIQ_BUILD_TESTS)
     enable_testing()
 
@@ -187,4 +271,39 @@ if(ORBIQ_BUILD_TESTS)
     endif()
     target_compile_options(test_tierh_and_graph PRIVATE ${ORBIQ_CXX_FLAGS})
     add_test(NAME test_tierh_and_graph COMMAND test_tierh_and_graph)
+
+    add_executable(test_drama3_runner tests/test_drama3_runner.cpp)
+    target_link_libraries(test_drama3_runner PRIVATE
+        orbiq_drama3
+        orbiq_runtime
+        orbiq_audio_dac
+        orbiq_cuda_codecs
+        orbiq_cuda_ops
+        orbiq_cuda_base
+        orbiq_tokenizer
+        orbiq_format
+        orbiq_core
+    )
+    if(WIN32)
+        target_link_libraries(test_drama3_runner PRIVATE psapi)
+    endif()
+    target_compile_options(test_drama3_runner PRIVATE ${ORBIQ_CXX_FLAGS})
+    add_test(NAME test_drama3_runner COMMAND test_drama3_runner)
+
+    add_executable(test_c_api_and_server
+        tests/test_c_api_and_server.cpp
+        src/apps/http_server.cpp
+    )
+    target_link_libraries(test_c_api_and_server PRIVATE
+        orbiq_engine
+        orbiq_cuda_base
+        orbiq_core
+    )
+    if(WIN32)
+        target_link_libraries(test_c_api_and_server PRIVATE ws2_32)
+    elseif(UNIX AND NOT APPLE)
+        target_link_libraries(test_c_api_and_server PRIVATE ${CMAKE_DL_LIBS} pthread)
+    endif()
+    target_compile_options(test_c_api_and_server PRIVATE ${ORBIQ_CXX_FLAGS})
+    add_test(NAME test_c_api_and_server COMMAND test_c_api_and_server)
 endif()

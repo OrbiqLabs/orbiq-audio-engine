@@ -13,6 +13,24 @@ const cpp_flags = [_][]const u8{
     "-Werror",
 };
 
+const cpp_shared_build_flags = [_][]const u8{
+    "-std=c++20",
+    "-O3",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-DORBIQ_BUILD_SHARED",
+};
+
+const cpp_shared_use_flags = [_][]const u8{
+    "-std=c++20",
+    "-O3",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-DORBIQ_USE_SHARED",
+};
+
 const c11_flags = [_][]const u8{
     "-std=c11",
     "-O3",
@@ -67,6 +85,29 @@ const runtime_srcs = [_][]const u8{
     "src/runtime/scheduler.cpp",
 };
 
+const drama3_srcs = [_][]const u8{
+    "src/models/drama3/drama3_config.cpp",
+    "src/models/drama3/drama3_loader.cpp",
+    "src/models/drama3/drama3_prefill.cpp",
+    "src/models/drama3/drama3_mtp.cpp",
+    "src/models/drama3/drama3_runner.cpp",
+};
+
+const api_srcs = [_][]const u8{
+    "src/api/engine_impl.cpp",
+    "src/api/c_api.cpp",
+};
+
+const server_srcs = [_][]const u8{
+    "src/apps/orbiq_server.cpp",
+    "src/apps/http_server.cpp",
+};
+
+const api_test_srcs = [_][]const u8{
+    "tests/test_c_api_and_server.cpp",
+    "src/apps/http_server.cpp",
+};
+
 const aot_arches_default = "compute_75,compute_80,compute_86,compute_89,compute_90";
 const default_win_nvrtc_dir = "C:\\Work\\Tools\\VieNeu-TTS\\.venv\\Lib\\site-packages\\torch\\lib";
 
@@ -104,6 +145,7 @@ fn makeCppModule(
         .optimize = optimize,
         .link_libc = true,
         .link_libcpp = true,
+        .pic = if (target.result.os.tag == .windows) null else true,
     });
     addIncludeDirs(b, mod);
     return mod;
@@ -276,6 +318,101 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib_runtime);
 
+    // Layer 4B: Fish Audio Drama-3-35B Model Runner (`IModelRunner` -> `Drama3Runner`)
+    const drama3_mod = makeCppModule(b, target, optimize);
+    drama3_mod.addCSourceFiles(.{ .files = &drama3_srcs, .flags = &cpp_flags });
+    drama3_mod.linkLibrary(lib_runtime);
+    drama3_mod.linkLibrary(lib_audio_dac);
+    drama3_mod.linkLibrary(lib_cuda_codecs);
+    drama3_mod.linkLibrary(lib_cuda_ops);
+    drama3_mod.linkLibrary(lib_cuda_base);
+    drama3_mod.linkLibrary(lib_tokenizer);
+    drama3_mod.linkLibrary(lib_format);
+    drama3_mod.linkLibrary(lib_core);
+    if (target.result.os.tag == .windows) {
+        drama3_mod.linkSystemLibrary("psapi", .{});
+    }
+    const lib_drama3 = b.addLibrary(.{
+        .name = "orbiq_drama3",
+        .linkage = .static,
+        .root_module = drama3_mod,
+    });
+    b.installArtifact(lib_drama3);
+
+    // Layer 5: Public C11 ABI Shared Library (`orbiq_engine.dll` / `liborbiq_engine.so`)
+    const engine_mod = makeCppModule(b, target, optimize);
+    engine_mod.addCSourceFiles(.{ .files = &api_srcs, .flags = &cpp_shared_build_flags });
+    engine_mod.linkLibrary(lib_drama3);
+    engine_mod.linkLibrary(lib_runtime);
+    engine_mod.linkLibrary(lib_audio_dac);
+    engine_mod.linkLibrary(lib_cuda_codecs);
+    engine_mod.linkLibrary(lib_cuda_ops);
+    engine_mod.linkLibrary(lib_cuda_base);
+    engine_mod.linkLibrary(lib_tokenizer);
+    engine_mod.linkLibrary(lib_format);
+    engine_mod.linkLibrary(lib_core);
+    if (target.result.os.tag == .windows) {
+        engine_mod.linkSystemLibrary("psapi", .{});
+    } else if (target.result.os.tag == .linux) {
+        engine_mod.linkSystemLibrary("dl", .{});
+    }
+    const lib_engine = b.addLibrary(.{
+        .name = "orbiq_engine",
+        .linkage = .dynamic,
+        .root_module = engine_mod,
+    });
+    b.installArtifact(lib_engine);
+
+    // Layer 6A: Standalone CLI (`orbiq-cli`)
+    const cli_mod = makeCppModule(b, target, optimize);
+    cli_mod.addCSourceFile(.{ .file = b.path("src/apps/orbiq_cli.cpp"), .flags = &cpp_shared_use_flags });
+    cli_mod.linkLibrary(lib_engine);
+    cli_mod.linkLibrary(lib_core);
+    if (target.result.os.tag == .windows) {
+        cli_mod.linkSystemLibrary("shell32", .{});
+    }
+    const exe_cli = b.addExecutable(.{
+        .name = "orbiq-cli",
+        .root_module = cli_mod,
+    });
+    b.installArtifact(exe_cli);
+
+    // Layer 6B: OpenAI-Compatible HTTP/1.1 + SSE Server (`orbiq-server`)
+    const server_mod = makeCppModule(b, target, optimize);
+    server_mod.addCSourceFiles(.{ .files = &server_srcs, .flags = &cpp_shared_use_flags });
+    server_mod.linkLibrary(lib_engine);
+    server_mod.linkLibrary(lib_core);
+    if (target.result.os.tag == .windows) {
+        server_mod.linkSystemLibrary("ws2_32", .{});
+        server_mod.linkSystemLibrary("shell32", .{});
+    } else if (target.result.os.tag == .linux) {
+        server_mod.linkSystemLibrary("pthread", .{});
+    }
+    const exe_server = b.addExecutable(.{
+        .name = "orbiq-server",
+        .root_module = server_mod,
+    });
+    b.installArtifact(exe_server);
+
+    // Layer 6C: L2-Cold Micro-Bench & Live Bundle Telemetry Harness (`orbiq-bench`)
+    const bench_mod = makeCppModule(b, target, optimize);
+    bench_mod.addCSourceFile(.{ .file = b.path("src/apps/orbiq_bench.cpp"), .flags = &cpp_shared_use_flags });
+    bench_mod.linkLibrary(lib_engine);
+    bench_mod.linkLibrary(lib_cuda_codecs);
+    bench_mod.linkLibrary(lib_cuda_base);
+    bench_mod.linkLibrary(lib_format);
+    bench_mod.linkLibrary(lib_core);
+    if (target.result.os.tag == .windows) {
+        bench_mod.linkSystemLibrary("shell32", .{});
+    } else if (target.result.os.tag == .linux) {
+        bench_mod.linkSystemLibrary("dl", .{});
+    }
+    const exe_bench = b.addExecutable(.{
+        .name = "orbiq-bench",
+        .root_module = bench_mod,
+    });
+    b.installArtifact(exe_bench);
+
     // Install public C11 headers
     b.installDirectory(.{
         .source_dir = b.path("include/orbiq"),
@@ -395,4 +532,74 @@ pub fn build(b: *std.Build) void {
     });
     const run_test_rt = b.addRunArtifact(exe_test_rt);
     test_runtime_step.dependOn(&run_test_rt.step);
+
+    // Task 8 tests: `zig build test-drama3`
+    const test_drama3_step = b.step("test-drama3", "Build and run live GPU Drama3Runner batched prefill, MTP, RefPrefixCache, and async DAC tests");
+    const drama3_test_mod = makeCppModule(b, target, optimize);
+    drama3_test_mod.addCSourceFile(.{ .file = b.path("tests/test_drama3_runner.cpp"), .flags = &cpp_flags });
+    drama3_test_mod.linkLibrary(lib_drama3);
+    drama3_test_mod.linkLibrary(lib_runtime);
+    drama3_test_mod.linkLibrary(lib_audio_dac);
+    drama3_test_mod.linkLibrary(lib_cuda_codecs);
+    drama3_test_mod.linkLibrary(lib_cuda_ops);
+    drama3_test_mod.linkLibrary(lib_cuda_base);
+    drama3_test_mod.linkLibrary(lib_tokenizer);
+    drama3_test_mod.linkLibrary(lib_format);
+    drama3_test_mod.linkLibrary(lib_core);
+    if (target.result.os.tag == .windows) {
+        drama3_test_mod.linkSystemLibrary("psapi", .{});
+    }
+    const exe_test_drama3 = b.addExecutable(.{
+        .name = "test_drama3_runner",
+        .root_module = drama3_test_mod,
+    });
+    const run_test_drama3 = b.addRunArtifact(exe_test_drama3);
+    test_drama3_step.dependOn(&run_test_drama3.step);
+
+    // Task 9 tests: `zig build test-api`
+    const test_api_step = b.step("test-api", "Build and run C11 ABI DLL, cancellation, UTF-8, and live HTTP server tests");
+    const api_test_mod = makeCppModule(b, target, optimize);
+    api_test_mod.addCSourceFiles(.{ .files = &api_test_srcs, .flags = &cpp_shared_use_flags });
+    api_test_mod.linkLibrary(lib_engine);
+    api_test_mod.linkLibrary(lib_cuda_base);
+    api_test_mod.linkLibrary(lib_core);
+    if (target.result.os.tag == .windows) {
+        api_test_mod.linkSystemLibrary("ws2_32", .{});
+    } else if (target.result.os.tag == .linux) {
+        api_test_mod.linkSystemLibrary("dl", .{});
+        api_test_mod.linkSystemLibrary("pthread", .{});
+    }
+    const exe_test_api = b.addExecutable(.{
+        .name = "test_c_api_and_server",
+        .root_module = api_test_mod,
+    });
+    const run_test_api = b.addRunArtifact(exe_test_api);
+    test_api_step.dependOn(&run_test_api.step);
+
+    // Unified sequential full-suite runner: `zig build test-all`
+    // Chains GPU test runs strictly one-at-a-time so 6 GB Tier H GPUs never OOM from concurrent tests.
+    const test_all_step = b.step("test-all", "Build and sequentially run all C/C++/CUDA/Drama-3/API test suites");
+    const seq_tests = [_]*std.Build.Step.Compile{
+        exe_test_core,
+        exe_test_c11,
+        exe_test_fmt,
+        exe_test_rht,
+        exe_test_codecs,
+        exe_test_ops,
+        exe_test_dac,
+        exe_test_rt,
+        exe_test_drama3,
+        exe_test_api,
+    };
+    var prev_step: ?*std.Build.Step = null;
+    for (seq_tests) |exe| {
+        const run_step = b.addRunArtifact(exe);
+        if (prev_step) |prev| {
+            run_step.step.dependOn(prev);
+        }
+        prev_step = &run_step.step;
+    }
+    if (prev_step) |last| {
+        test_all_step.dependOn(last);
+    }
 }
