@@ -45,6 +45,10 @@ const cuda_base_srcs = [_][]const u8{
     "src/backend/cuda/ptx_registry.cpp",
 };
 
+const cuda_codecs_srcs = [_][]const u8{
+    "src/backend/cuda/cuda_codec_backend.cpp",
+};
+
 const cuda_ops_srcs = [_][]const u8{
     "src/backend/cuda/ops_dispatcher.cpp",
 };
@@ -66,6 +70,9 @@ const PtxModuleSpec = struct {
 const committed_ptx_modules = [_]PtxModuleSpec{
     .{ .name = "rht", .path = "cuda/rht.cu" },
     .{ .name = "repack", .path = "cuda/repack.cu" },
+    .{ .name = "codec_v4_w3", .path = "cuda/codec_v4_w3.cu" },
+    .{ .name = "codec_alu_f12", .path = "cuda/codec_alu_f12.cu" },
+    .{ .name = "codec_q4_l16", .path = "cuda/codec_q4_l16.cu" },
     .{ .name = "ops_norm_rope_sample", .path = "cuda/ops_norm_rope_sample.cu" },
     .{ .name = "ops_deltanet", .path = "cuda/ops_deltanet.cu" },
     .{ .name = "ops_attention", .path = "cuda/ops_attention.cu" },
@@ -207,7 +214,19 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib_cuda_base);
 
-    // Layer 2B: Backbone CUDA operators (Norm, RoPE, Router, GPU RAS, DeltaNet, Attention)
+    // Layer 2B: `.omoe` v1 Codec Backend (V4_W3, ALU_F12, Q4_L16, RAW FP16)
+    const cuda_codecs_mod = makeCppModule(b, target, optimize);
+    cuda_codecs_mod.addCSourceFiles(.{ .files = &cuda_codecs_srcs, .flags = &cpp_flags });
+    cuda_codecs_mod.linkLibrary(lib_cuda_base);
+    cuda_codecs_mod.linkLibrary(lib_core);
+    const lib_cuda_codecs = b.addLibrary(.{
+        .name = "orbiq_cuda_codecs",
+        .linkage = .static,
+        .root_module = cuda_codecs_mod,
+    });
+    b.installArtifact(lib_cuda_codecs);
+
+    // Layer 2C: Backbone CUDA operators (Norm, RoPE, Router, GPU RAS, DeltaNet, Attention)
     const cuda_ops_mod = makeCppModule(b, target, optimize);
     cuda_ops_mod.addCSourceFiles(.{ .files = &cuda_ops_srcs, .flags = &cpp_flags });
     cuda_ops_mod.linkLibrary(lib_cuda_base);
@@ -287,6 +306,21 @@ pub fn build(b: *std.Build) void {
     });
     const run_test_rht = b.addRunArtifact(exe_test_rht);
     test_cuda_rht_step.dependOn(&run_test_rht.step);
+
+    // Task 4 tests: `zig build test-cuda-codecs` (Gate G2-CODECS)
+    const test_cuda_codecs_step = b.step("test-cuda-codecs", "Build and run live GPU Q2/Q4 codec GEMV, prefill GEMM, embed gather, and MoE tests");
+    const codecs_test_mod = makeCppModule(b, target, optimize);
+    codecs_test_mod.addCSourceFile(.{ .file = b.path("tests/test_cuda_codecs.cpp"), .flags = &cpp_flags });
+    codecs_test_mod.linkLibrary(lib_cuda_codecs);
+    codecs_test_mod.linkLibrary(lib_cuda_base);
+    codecs_test_mod.linkLibrary(lib_format);
+    codecs_test_mod.linkLibrary(lib_core);
+    const exe_test_codecs = b.addExecutable(.{
+        .name = "test_cuda_codecs",
+        .root_module = codecs_test_mod,
+    });
+    const run_test_codecs = b.addRunArtifact(exe_test_codecs);
+    test_cuda_codecs_step.dependOn(&run_test_codecs.step);
 
     // Task 5 tests: `zig build test-cuda-ops` (Gate G2-OPS)
     const test_cuda_ops_step = b.step("test-cuda-ops", "Build and run live GPU DeltaNet, Attention, Norm/RoPE, and GPU RAS tests");

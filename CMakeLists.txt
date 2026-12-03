@@ -64,6 +64,9 @@ set(ORBIQ_PTXGEN_ARGS
     --include-dir "${CMAKE_CURRENT_SOURCE_DIR}/cuda"
     --kernel "rht=${CMAKE_CURRENT_SOURCE_DIR}/cuda/rht.cu"
     --kernel "repack=${CMAKE_CURRENT_SOURCE_DIR}/cuda/repack.cu"
+    --kernel "codec_v4_w3=${CMAKE_CURRENT_SOURCE_DIR}/cuda/codec_v4_w3.cu"
+    --kernel "codec_alu_f12=${CMAKE_CURRENT_SOURCE_DIR}/cuda/codec_alu_f12.cu"
+    --kernel "codec_q4_l16=${CMAKE_CURRENT_SOURCE_DIR}/cuda/codec_q4_l16.cu"
     --kernel "ops_norm_rope_sample=${CMAKE_CURRENT_SOURCE_DIR}/cuda/ops_norm_rope_sample.cu"
     --kernel "ops_deltanet=${CMAKE_CURRENT_SOURCE_DIR}/cuda/ops_deltanet.cu"
     --kernel "ops_attention=${CMAKE_CURRENT_SOURCE_DIR}/cuda/ops_attention.cu"
@@ -82,6 +85,9 @@ add_custom_command(
         "${CMAKE_CURRENT_SOURCE_DIR}/cuda/common.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/cuda/rht.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/cuda/repack.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cuda/codec_v4_w3.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cuda/codec_alu_f12.cu"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cuda/codec_q4_l16.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/cuda/ops_norm_rope_sample.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/cuda/ops_deltanet.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/cuda/ops_attention.cu"
@@ -102,6 +108,12 @@ if(UNIX AND NOT APPLE)
     target_link_libraries(orbiq_cuda_base PRIVATE ${CMAKE_DL_LIBS})
 endif()
 target_compile_options(orbiq_cuda_base PRIVATE ${ORBIQ_CXX_FLAGS})
+
+add_library(orbiq_cuda_codecs STATIC
+    src/backend/cuda/cuda_codec_backend.cpp
+)
+target_link_libraries(orbiq_cuda_codecs PUBLIC orbiq_cuda_base orbiq_core)
+target_compile_options(orbiq_cuda_codecs PRIVATE ${ORBIQ_CXX_FLAGS})
 
 add_library(orbiq_cuda_ops STATIC
     src/backend/cuda/ops_dispatcher.cpp
@@ -138,6 +150,11 @@ if(ORBIQ_BUILD_TESTS)
     target_link_libraries(test_cuda_rht PRIVATE orbiq_cuda_base orbiq_core)
     target_compile_options(test_cuda_rht PRIVATE ${ORBIQ_CXX_FLAGS})
     add_test(NAME test_cuda_rht COMMAND test_cuda_rht)
+
+    add_executable(test_cuda_codecs tests/test_cuda_codecs.cpp)
+    target_link_libraries(test_cuda_codecs PRIVATE orbiq_cuda_codecs orbiq_cuda_base orbiq_format orbiq_core)
+    target_compile_options(test_cuda_codecs PRIVATE ${ORBIQ_CXX_FLAGS})
+    add_test(NAME test_cuda_codecs COMMAND test_cuda_codecs)
 
     add_executable(test_cuda_ops tests/test_cuda_ops.cpp)
     target_link_libraries(test_cuda_ops PRIVATE orbiq_cuda_ops orbiq_cuda_base orbiq_core)
