@@ -26,6 +26,7 @@ public:
     orbiq_status_t load_from_json(std::string_view json_bytes, std::string* err_out = nullptr);
 
     bool     is_loaded() const noexcept { return loaded_; }
+    bool     has_nfc_normalizer() const noexcept { return normalize_nfc_; }
     uint32_t vocab_size() const noexcept { return static_cast<uint32_t>(id_to_token_.size()); }
 
     std::vector<int32_t> encode(std::string_view utf8_text, bool allow_special = true) const;
@@ -53,7 +54,8 @@ private:
     void bpe_encode_piece(std::string_view piece, std::vector<int32_t>& out) const;
     void pretokenize_and_encode(std::string_view plain, std::vector<int32_t>& out) const;
 
-    bool                                  loaded_ = false;
+    bool                                  loaded_        = false;
+    bool                                  normalize_nfc_ = false;
     std::array<std::string, 256>          byte_to_utf8_{};
     std::array<int32_t, 256>              byte_to_id_{};
     std::unordered_map<uint32_t, uint8_t> cp_to_byte_;
@@ -63,6 +65,7 @@ private:
     std::unordered_map<uint64_t, MergeVal>   merges_;
 
     std::vector<TrieNode>       added_trie_;
+    std::unordered_set<int32_t> added_ids_;
     std::unordered_set<int32_t> special_ids_;
 };
 

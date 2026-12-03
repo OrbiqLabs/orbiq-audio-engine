@@ -137,14 +137,27 @@ bool parse_zip_central_directory(
         }
 
         // Validate local file header (`PK\x03\x04`) and compute exact data offset.
-        if (local_off + 30u > fsz || rd_u32_le(base + local_off) != 0x04034b50u) {
+        if (local_off > fsz || 30u > fsz - local_off ||
+            rd_u32_le(base + local_off) != 0x04034b50u) {
             if (err_out) *err_out = "TorchZipReader: corrupt local file header for " + fname;
             return false;
         }
         const uint16_t l_fname_len = rd_u16_le(base + local_off + 26u);
         const uint16_t l_extra_len = rd_u16_le(base + local_off + 28u);
-        const uint64_t data_off = local_off + 30u + l_fname_len + l_extra_len;
-        if (data_off > fsz || comp_size > fsz - data_off) {
+        const uint64_t hdr_total = 30u + static_cast<uint64_t>(l_fname_len) +
+                                   static_cast<uint64_t>(l_extra_len);
+        if (hdr_total > fsz - local_off) {
+            if (err_out) *err_out = "TorchZipReader: local file header out of bounds for " + fname;
+            return false;
+        }
+        const uint64_t data_off = local_off + hdr_total;
+        if (method == 0u && comp_size != uncomp_size) {
+            if (err_out) {
+                *err_out = "TorchZipReader: ZIP_STORED comp_size != uncomp_size for " + fname;
+            }
+            return false;
+        }
+        if (comp_size > fsz - data_off || (method == 0u && uncomp_size > fsz - data_off)) {
             if (err_out) *err_out = "TorchZipReader: ZIP entry payload out of bounds for " + fname;
             return false;
         }
@@ -599,12 +612,14 @@ bool eval_torch_pickle(
                     pid->items[1]->kind == PickleVal::Kind::Global &&
                     pid->items[2]->kind == PickleVal::Kind::String &&
                     pid->items[4]->kind == PickleVal::Kind::Int) {
+                    if (pid->items[4]->i < 0) {
+                        if (err_out) *err_out = "TorchZipReader: negative storage numel in data.pkl";
+                        return false;
+                    }
                     auto sv = PickleVal::make(PickleVal::Kind::Storage);
                     sv->storage.dtype = parse_omoe_dtype(pid->items[1]->s2);
                     sv->storage.key   = pid->items[2]->s;
-                    sv->storage.numel = (pid->items[4]->i >= 0)
-                        ? static_cast<uint64_t>(pid->items[4]->i)
-                        : 0ULL;
+                    sv->storage.numel = static_cast<uint64_t>(pid->items[4]->i);
                     stack.push_back(std::move(sv));
                 } else {
                     stack.push_back(PickleVal::make(PickleVal::Kind::None));
@@ -634,15 +649,29 @@ bool eval_torch_pickle(
                                args->items.size() >= 4u &&
                                args->items[0]->kind == PickleVal::Kind::Storage &&
                                args->items[1]->kind == PickleVal::Kind::Int) {
+                        if (args->items[1]->i < 0) {
+                            if (err_out) *err_out = "TorchZipReader: negative tensor storage_offset in data.pkl";
+                            return false;
+                        }
                         auto tv = PickleVal::make(PickleVal::Kind::Tensor);
                         tv->tensor.storage        = args->items[0]->storage;
-                        tv->tensor.storage_offset = (args->items[1]->i >= 0)
-                            ? static_cast<uint64_t>(args->items[1]->i)
-                            : 0ULL;
+                        tv->tensor.storage_offset = static_cast<uint64_t>(args->items[1]->i);
                         if (!extract_int_tuple(args->items[2], tv->tensor.shape) ||
                             !extract_int_tuple(args->items[3], tv->tensor.strides)) {
                             if (err_out) *err_out = "TorchZipReader: malformed tensor shape/strides in data.pkl";
                             return false;
+                        }
+                        for (int64_t d : tv->tensor.shape) {
+                            if (d < 0) {
+                                if (err_out) *err_out = "TorchZipReader: negative dimension in tensor shape";
+                                return false;
+                            }
+                        }
+                        for (int64_t st : tv->tensor.strides) {
+                            if (st < 0) {
+                                if (err_out) *err_out = "TorchZipReader: negative stride in tensor strides";
+                                return false;
+                            }
                         }
                         stack.push_back(std::move(tv));
                     } else {
@@ -714,6 +743,34 @@ void TorchZipReader::close() noexcept {
     mmap_.close();
     big_endian_ = false;
     open_ = false;
+}
+
+TorchZipReader::TorchZipReader(TorchZipReader&& other)
+    : open_(other.open_),
+      big_endian_(other.big_endian_),
+      mmap_(std::move(other.mmap_)),
+      tensors_(std::move(other.tensors_)),
+      name_index_(std::move(other.name_index_)) {
+    other.open_       = false;
+    other.big_endian_ = false;
+    other.tensors_.clear();
+    other.name_index_.clear();
+}
+
+TorchZipReader& TorchZipReader::operator=(TorchZipReader&& other) {
+    if (this != &other) {
+        close();
+        open_             = other.open_;
+        big_endian_       = other.big_endian_;
+        mmap_             = std::move(other.mmap_);
+        tensors_          = std::move(other.tensors_);
+        name_index_       = std::move(other.name_index_);
+        other.open_       = false;
+        other.big_endian_ = false;
+        other.tensors_.clear();
+        other.name_index_.clear();
+    }
+    return *this;
 }
 
 orbiq_status_t TorchZipReader::open(const std::string& path_utf8, std::string* err_out) {
@@ -833,9 +890,32 @@ orbiq_status_t TorchZipReader::open(const std::string& path_utf8, std::string* e
         tv.strides              = std::move(pt.strides);
         tv.is_contiguous        = check_contiguous(tv.shape, tv.strides);
 
-        const uint64_t numel = static_cast<uint64_t>(tv.numel());
-        const uint64_t byte_off = tv.storage_offset_elems * elem_bytes;
-        const uint64_t byte_len = numel * elem_bytes;
+        uint64_t numel = 0ULL;
+        if (!tv.checked_numel(numel)) {
+            close();
+            if (err_out) {
+                *err_out = "TorchZipReader: invalid or overflowing tensor shape for " + tv.name;
+            }
+            return ORBIQ_ERR_CORRUPT_FORMAT;
+        }
+        if (tv.storage_offset_elems > pt.storage.numel ||
+            numel > pt.storage.numel - tv.storage_offset_elems) {
+            close();
+            if (err_out) {
+                *err_out = "TorchZipReader: tensor exceeds declared storage numel for " + tv.name;
+            }
+            return ORBIQ_ERR_CORRUPT_FORMAT;
+        }
+        const uint64_t eb = static_cast<uint64_t>(elem_bytes);
+        if (tv.storage_offset_elems > UINT64_MAX / eb || numel > UINT64_MAX / eb) {
+            close();
+            if (err_out) {
+                *err_out = "TorchZipReader: tensor byte offset/length overflow for " + tv.name;
+            }
+            return ORBIQ_ERR_CORRUPT_FORMAT;
+        }
+        const uint64_t byte_off = tv.storage_offset_elems * eb;
+        const uint64_t byte_len = numel * eb;
         if (byte_off > blob->uncomp_size || byte_len > blob->uncomp_size - byte_off) {
             close();
             if (err_out) {

@@ -259,6 +259,38 @@ void OmoeReader::close() noexcept {
     open_ = false;
 }
 
+OmoeReader::OmoeReader(OmoeReader&& other)
+    : open_(other.open_),
+      mmap_(std::move(other.mmap_)),
+      header_(std::move(other.header_)),
+      codec_tables_(std::move(other.codec_tables_)),
+      tensors_(std::move(other.tensors_)),
+      name_index_(std::move(other.name_index_)) {
+    other.open_ = false;
+    other.header_ = OmoeHeaderInfo{};
+    other.codec_tables_.clear();
+    other.tensors_.clear();
+    other.name_index_.clear();
+}
+
+OmoeReader& OmoeReader::operator=(OmoeReader&& other) {
+    if (this != &other) {
+        close();
+        open_         = other.open_;
+        mmap_         = std::move(other.mmap_);
+        header_       = std::move(other.header_);
+        codec_tables_ = std::move(other.codec_tables_);
+        tensors_      = std::move(other.tensors_);
+        name_index_   = std::move(other.name_index_);
+        other.open_   = false;
+        other.header_ = OmoeHeaderInfo{};
+        other.codec_tables_.clear();
+        other.tensors_.clear();
+        other.name_index_.clear();
+    }
+    return *this;
+}
+
 orbiq_status_t OmoeReader::open(const std::string& path_utf8, std::string* err_out) {
     close();
 

@@ -114,8 +114,8 @@ public:
 
     OmoeReader(const OmoeReader&) = delete;
     OmoeReader& operator=(const OmoeReader&) = delete;
-    OmoeReader(OmoeReader&&) noexcept = default;
-    OmoeReader& operator=(OmoeReader&&) noexcept = default;
+    OmoeReader(OmoeReader&& other);
+    OmoeReader& operator=(OmoeReader&& other);
 
     orbiq_status_t open(const std::string& path_utf8, std::string* err_out = nullptr);
     void           close() noexcept;

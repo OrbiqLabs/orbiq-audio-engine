@@ -147,7 +147,16 @@ void test_real_omoe_q2_fast_and_pro() {
         CHECK(pro_l0e0->metadata.bias == 30u);
         CHECK(pro.verify_tensor_sha256(*pro_l0e0, &err) == ORBIQ_OK);
     }
-    CHECK(pro.verify_tensor_sha256(pro.tensors().back(), &err) == ORBIQ_OK);
+    // Verify move semantics leave moved-from OmoeReader cleanly closed & empty.
+    OmoeReader pro_moved = std::move(pro);
+    CHECK(!pro.is_open());
+    CHECK(pro.tensor_count() == 0u);
+    CHECK(pro.file_size_bytes() == 0u);
+    CHECK(pro.header().format_version == 0u);
+    CHECK(pro.find_tensor("layers.0.mlp.experts.0.gate_proj") == nullptr);
+    CHECK(pro_moved.is_open());
+    CHECK(pro_moved.tensor_count() == 31525u);
+    CHECK(pro_moved.verify_tensor_sha256(pro_moved.tensors().back(), &err) == ORBIQ_OK);
 }
 
 void test_review_focus_1_corrupt_and_missing() {
@@ -221,6 +230,153 @@ void test_review_focus_1_corrupt_and_missing() {
     CHECK(zr.open(p_badzip.string(), &err) == ORBIQ_ERR_CORRUPT_FORMAT);
     CHECK(!zr.is_open());
 
+    // 8. Synthetic TorchZipReader ZIP_STORED mismatch & malicious pickle bounds tests
+    auto build_zip = [](const std::vector<std::pair<std::string, std::vector<uint8_t>>>& files,
+                        int mismatch_idx = -1,
+                        uint32_t bogus_uncomp = 0u) {
+        std::vector<uint8_t> z;
+        auto pu16 = [&](uint16_t v) {
+            z.push_back(static_cast<uint8_t>(v & 0xFFu));
+            z.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+        };
+        auto pu32 = [&](uint32_t v) {
+            z.push_back(static_cast<uint8_t>(v & 0xFFu));
+            z.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+            z.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+            z.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+        };
+        std::vector<uint32_t> local_offs;
+        for (size_t i = 0u; i < files.size(); ++i) {
+            const auto& [name, body] = files[i];
+            local_offs.push_back(static_cast<uint32_t>(z.size()));
+            const uint32_t csz = static_cast<uint32_t>(body.size());
+            const uint32_t usz = (static_cast<int>(i) == mismatch_idx) ? bogus_uncomp : csz;
+            pu32(0x04034b50u);
+            pu16(20u); pu16(0u); pu16(0u); pu16(0u); pu16(0u);
+            pu32(0u); pu32(csz); pu32(usz);
+            pu16(static_cast<uint16_t>(name.size())); pu16(0u);
+            z.insert(z.end(), name.begin(), name.end());
+            z.insert(z.end(), body.begin(), body.end());
+        }
+        const uint32_t cd_off = static_cast<uint32_t>(z.size());
+        for (size_t i = 0u; i < files.size(); ++i) {
+            const auto& [name, body] = files[i];
+            const uint32_t csz = static_cast<uint32_t>(body.size());
+            const uint32_t usz = (static_cast<int>(i) == mismatch_idx) ? bogus_uncomp : csz;
+            pu32(0x02014b50u);
+            pu16(20u); pu16(20u); pu16(0u); pu16(0u); pu16(0u); pu16(0u);
+            pu32(0u); pu32(csz); pu32(usz);
+            pu16(static_cast<uint16_t>(name.size())); pu16(0u); pu16(0u);
+            pu16(0u); pu16(0u); pu32(0u);
+            pu32(local_offs[i]);
+            z.insert(z.end(), name.begin(), name.end());
+        }
+        const uint32_t cd_sz = static_cast<uint32_t>(z.size()) - cd_off;
+        pu32(0x06054b50u);
+        pu16(0u); pu16(0u);
+        pu16(static_cast<uint16_t>(files.size()));
+        pu16(static_cast<uint16_t>(files.size()));
+        pu32(cd_sz); pu32(cd_off); pu16(0u);
+        return z;
+    };
+
+    auto build_tensor_pkl = [](int32_t storage_numel, int32_t storage_off,
+                               const std::vector<int32_t>& shape,
+                               const std::vector<int32_t>& strides) {
+        std::vector<uint8_t> pk;
+        auto push_str = [&](std::string_view s) {
+            pk.push_back(0x8Cu); // SHORT_BINUNICODE
+            pk.push_back(static_cast<uint8_t>(s.size()));
+            pk.insert(pk.end(), s.begin(), s.end());
+        };
+        auto push_global = [&](std::string_view mod, std::string_view name) {
+            pk.push_back('c');
+            pk.insert(pk.end(), mod.begin(), mod.end()); pk.push_back('\n');
+            pk.insert(pk.end(), name.begin(), name.end()); pk.push_back('\n');
+        };
+        auto push_i32 = [&](int32_t v) {
+            pk.push_back('J');
+            const uint32_t u = static_cast<uint32_t>(v);
+            pk.push_back(static_cast<uint8_t>(u & 0xFFu));
+            pk.push_back(static_cast<uint8_t>((u >> 8) & 0xFFu));
+            pk.push_back(static_cast<uint8_t>((u >> 16) & 0xFFu));
+            pk.push_back(static_cast<uint8_t>((u >> 24) & 0xFFu));
+        };
+        auto push_tuple = [&](const std::vector<int32_t>& vals) {
+            pk.push_back('(');
+            for (int32_t v : vals) push_i32(v);
+            pk.push_back('t');
+        };
+        pk.push_back(0x80u); pk.push_back(2u); // PROTO 2
+        pk.push_back('}');                     // EMPTY_DICT
+        push_str("w");
+        push_global("torch._utils", "_rebuild_tensor_v2");
+        pk.push_back('(');
+        pk.push_back('(');
+        push_str("storage");
+        push_global("torch", "FloatStorage");
+        push_str("0");
+        push_str("cpu");
+        push_i32(storage_numel);
+        pk.push_back('t');
+        pk.push_back('Q'); // BINPERSID
+        push_i32(storage_off);
+        push_tuple(shape);
+        push_tuple(strides);
+        pk.push_back(0x89u); // NEWFALSE
+        pk.push_back('}');   // empty hooks
+        pk.push_back('t');
+        pk.push_back('R');   // REDUCE
+        pk.push_back('s');   // SETITEM
+        pk.push_back('.');   // STOP
+        return pk;
+    };
+
+    const std::vector<uint8_t> blob16(16u, 0u);
+    const auto good_pkl = build_tensor_pkl(4, 0, {4}, {1});
+
+    // 8a. Valid synthetic TorchZip opens cleanly
+    const auto p_zgood = tmp / "z_good.pth";
+    write_bytes_file(p_zgood, build_zip({{"m/data.pkl", good_pkl}, {"m/data/0", blob16}}));
+    CHECK(zr.open(p_zgood.string(), &err) == ORBIQ_OK);
+    CHECK(zr.tensor_count() == 1u);
+    zr.close();
+
+    // 8b. ZIP_STORED comp_size != uncomp_size -> ORBIQ_ERR_CORRUPT_FORMAT
+    const auto p_zmismatch = tmp / "z_mismatch.pth";
+    write_bytes_file(p_zmismatch,
+                     build_zip({{"m/data.pkl", good_pkl}, {"m/data/0", blob16}}, 1, 64u));
+    CHECK(zr.open(p_zmismatch.string(), &err) == ORBIQ_ERR_CORRUPT_FORMAT);
+
+    // 8c. Negative storage_offset -> ORBIQ_ERR_CORRUPT_FORMAT
+    const auto p_znegoff = tmp / "z_negoff.pth";
+    write_bytes_file(p_znegoff,
+                     build_zip({{"m/data.pkl", build_tensor_pkl(4, -1, {4}, {1})},
+                                {"m/data/0", blob16}}));
+    CHECK(zr.open(p_znegoff.string(), &err) == ORBIQ_ERR_CORRUPT_FORMAT);
+
+    // 8d. Negative storage numel -> ORBIQ_ERR_CORRUPT_FORMAT
+    const auto p_znegstor = tmp / "z_negstor.pth";
+    write_bytes_file(p_znegstor,
+                     build_zip({{"m/data.pkl", build_tensor_pkl(-4, 0, {4}, {1})},
+                                {"m/data/0", blob16}}));
+    CHECK(zr.open(p_znegstor.string(), &err) == ORBIQ_ERR_CORRUPT_FORMAT);
+
+    // 8e. Negative shape dimension -> ORBIQ_ERR_CORRUPT_FORMAT
+    const auto p_znegdim = tmp / "z_negdim.pth";
+    write_bytes_file(p_znegdim,
+                     build_zip({{"m/data.pkl", build_tensor_pkl(4, 0, {-4}, {1})},
+                                {"m/data/0", blob16}}));
+    CHECK(zr.open(p_znegdim.string(), &err) == ORBIQ_ERR_CORRUPT_FORMAT);
+
+    // 8f. Overflowing shape product -> ORBIQ_ERR_CORRUPT_FORMAT
+    const auto p_zovf = tmp / "z_ovf.pth";
+    write_bytes_file(p_zovf,
+                     build_zip({{"m/data.pkl",
+                                 build_tensor_pkl(4, 0, {1000000000, 1000000000, 1000000000}, {1, 1, 1})},
+                                {"m/data/0", blob16}}));
+    CHECK(zr.open(p_zovf.string(), &err) == ORBIQ_ERR_CORRUPT_FORMAT);
+
     std::error_code ec;
     std::filesystem::remove_all(tmp, ec);
 }
@@ -279,6 +435,16 @@ void test_real_codec_pth_torch_zip() {
             CHECK(Sha256::hex(tv->data.as_span()) == s.sha256);
         }
     }
+
+    // Verify move semantics leave moved-from TorchZipReader cleanly closed & empty.
+    TorchZipReader zr_moved = std::move(zr);
+    CHECK(!zr.is_open());
+    CHECK(zr.tensor_count() == 0u);
+    CHECK(zr.file_size_bytes() == 0u);
+    CHECK(zr.find_tensor("encoder.block.0.conv.bias") == nullptr);
+    CHECK(zr_moved.is_open());
+    CHECK(zr_moved.tensor_count() == 541u);
+    CHECK(zr_moved.find_tensor("encoder.block.0.conv.bias") != nullptr);
 }
 
 void test_review_focus_5_bpe_and_drama3_prompt() {
@@ -291,6 +457,7 @@ void test_review_focus_5_bpe_and_drama3_prompt() {
     std::string err;
     CHECK(tok.load(kTokJson, &err) == ORBIQ_OK);
     CHECK(tok.is_loaded());
+    CHECK(tok.has_nfc_normalizer());
     CHECK(tok.vocab_size() >= 252195u);
     CHECK(tok.token_to_id("<|im_start|>") == 248045);
     CHECK(tok.token_to_id("<|im_end|>") == 248046);
@@ -338,6 +505,52 @@ void test_review_focus_5_bpe_and_drama3_prompt() {
         const std::string dec = tok.decode(got, false);
         CHECK(dec == cases[ci].text);
     }
+
+    // NFD Vietnamese + canonical combining order NFC parity vs HuggingFace `tokenizers`:
+    struct NfcCase {
+        const char*          nfd_input;
+        const char*          expected_nfc_decoded;
+        std::vector<int32_t> expected_ids;
+    };
+    const NfcCase nfc_cases[] = {
+        // "Tiếng Việt" in NFD (e + circumflex + acute, e + circumflex + dot below)
+        {"Tie\xCC\x82\xCC\x81ng Vie\xCC\x82\xCC\xA3t",
+         "Ti\xE1\xBA\xBFng Vi\xE1\xBB\x87t",
+         {43838, 151422, 169932}},
+        // Out-of-order combining marks: e + dot_below(220) + circumflex(230) -> ệ
+        {"e\xCC\xA3\xCC\x82", "\xE1\xBB\x87", {24431}},
+        // o + acute(230) + horn(216) -> canonical reorder -> ớ
+        {"o\xCC\x81\xCC\x9B", "\xE1\xBB\x9B", {42454}},
+        // u + hook(230) + horn(216) -> canonical reorder -> ử
+        {"u\xCC\x89\xCC\x9B", "\xE1\xBB\xAD", {48969}},
+        // Speaker tag + NFD Vietnamese sentence
+        {"<|speaker:0|> Tie\xCC\x82\xCC\x81ng Vie\xCC\xA3\xCC\x82t gio\xCC\xA3ng Ha\xCC\x80 No\xCC\xA3\xCC\x82i, Sa\xCC\x80i Go\xCC\x80n, \xC4\x90" "a\xCC\x80 Na\xCC\x86\xCC\x83ng!",
+         "<|speaker:0|> Ti\xE1\xBA\xBFng Vi\xE1\xBB\x87t gi\xE1\xBB\x8Dng H\xC3\xA0 N\xE1\xBB\x99i, S\xC3\xA0i G\xC3\xB2n, \xC4\x90\xC3\xA0 N\xE1\xBA\xB5ng!",
+         {248083, 176668, 169932, 180034, 170115, 170191, 11, 175228, 175514, 11, 171819, 172982, 0}},
+        // French NFD accents: "café naïve"
+        {"cafe\xCC\x81 nai\xCC\x88ve", "caf\xC3\xA9 na\xC3\xAFve", {895, 56868, 91603, 571}},
+    };
+    for (size_t ci = 0u; ci < sizeof(nfc_cases) / sizeof(nfc_cases[0]); ++ci) {
+        const auto got = tok.encode(nfc_cases[ci].nfd_input, true);
+        if (got != nfc_cases[ci].expected_ids) {
+            std::fprintf(stderr, "FAIL: NFC BPE parity mismatch on nfc_case %zu\n  got:", ci);
+            for (int32_t id : got) std::fprintf(stderr, " %d", id);
+            std::fprintf(stderr, "\n  exp:");
+            for (int32_t id : nfc_cases[ci].expected_ids) std::fprintf(stderr, " %d", id);
+            std::fprintf(stderr, "\n");
+            ++g_failures;
+        }
+        CHECK(tok.decode(got, false) == nfc_cases[ci].expected_nfc_decoded);
+    }
+
+    // Non-special added token (`<|fim_prefix|>`, special=false) must decode literally!
+    const int32_t fim_id = tok.token_to_id("<|fim_prefix|>");
+    CHECK(fim_id == 248060);
+    CHECK(!tok.is_special_token(fim_id));
+    const auto fim_ids = tok.encode("<|fim_prefix|>hello", true);
+    CHECK(fim_ids.size() == 2u && fim_ids[0] == fim_id);
+    CHECK(tok.decode(fim_ids, true) == "<|fim_prefix|>hello");
+    CHECK(tok.decode(fim_ids, false) == "<|fim_prefix|>hello");
 
     // Drama3PromptBuilder: empty / whitespace prompt rejected with ORBIQ_ERR_INVALID_ARG.
     Drama3PromptMatrix pm;

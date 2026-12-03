@@ -26,14 +26,26 @@ struct TorchTensorView {
     uint64_t             file_offset   = 0ULL;
     TensorSpan           data{};
 
-    size_t numel() const noexcept {
-        if (shape.empty()) return 1u;
-        size_t n = 1u;
+    bool checked_numel(uint64_t& out) const noexcept {
+        uint64_t n = 1ULL;
         for (int64_t d : shape) {
-            if (d <= 0) return 0u;
-            n *= static_cast<size_t>(d);
+            if (d < 0) return false;
+            const uint64_t ud = static_cast<uint64_t>(d);
+            if (ud == 0ULL) {
+                out = 0ULL;
+                return true;
+            }
+            if (n > UINT64_MAX / ud) return false;
+            n *= ud;
         }
-        return n;
+        out = n;
+        return true;
+    }
+
+    size_t numel() const noexcept {
+        uint64_t n = 0ULL;
+        if (!checked_numel(n) || n > static_cast<uint64_t>(SIZE_MAX)) return 0u;
+        return static_cast<size_t>(n);
     }
 };
 
@@ -47,8 +59,8 @@ public:
 
     TorchZipReader(const TorchZipReader&) = delete;
     TorchZipReader& operator=(const TorchZipReader&) = delete;
-    TorchZipReader(TorchZipReader&&) noexcept = default;
-    TorchZipReader& operator=(TorchZipReader&&) noexcept = default;
+    TorchZipReader(TorchZipReader&& other);
+    TorchZipReader& operator=(TorchZipReader&& other);
 
     orbiq_status_t open(const std::string& path_utf8, std::string* err_out = nullptr);
     void           close() noexcept;
