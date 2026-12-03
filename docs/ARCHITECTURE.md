@@ -172,10 +172,10 @@ Implements `IModelRunner` for Fish Audio Drama-3-35B (`FishOmniModel`):
 ## 7. Layers 5 & 6 — Public C11 ABI, Native Apps & Python HF SDK
 
 - **Layer 5 (`include/orbiq/engine.h`, `src/api/{engine_impl,c_api}.cpp`):**
-  - Exports a strict C11 binary-stable ABI (`ORBIQ_ABI_VERSION = 1`, `struct_size` forward-compatibility checks, thread-local `orbiq_last_error()`, serialized GPU execution across sessions, offline zero-GPU `orbiq_inspect_file` / `orbiq_verify_file`).
+  - Exports a strict C11 binary-stable ABI (`ORBIQ_ABI_VERSION = 1`, `struct_size` forward-compatibility checks, thread-local `orbiq_last_error()`, serialized GPU execution across sessions, offline zero-GPU `orbiq_inspect_path` / `orbiq_verify_path`).
 - **Layer 6 Native Binaries (`src/apps/`):**
   - `orbiq-cli`: Local `--inspect`, `--verify [--full-sha256]`, and `--tts` (Win32 UTF-8 argv support, optional `--voice-ref` + `--ref-text`, `--json` telemetry).
-  - `orbiq-server`: Embedded zero-dependency HTTP/1.1 server (`ws2_32` on Windows, POSIX sockets on Linux) exposing `GET /health`, `GET /v1/models`, `POST /v1/audio/speech` (`wav` & chunked streaming `pcm`, inline `voice_ref_base64`), and `/v1/chat/completions` (v1.1 LLM hook).
+  - `orbiq-server`: Embedded zero-dependency HTTP/1.1 server (`ws2_32` on Windows, POSIX sockets on Linux) exposing `GET /health`, `GET /v1/models`, `POST /v1/audio/speech` (`wav`, chunked 16-bit LE `pcm`, and chunked float32 `pcm_f32`, inline `voice_ref_base64`), and `/v1/chat/completions` (v1.1 LLM hook).
   - `orbiq-bench`: L2-cold codec micro-benchmark + live bundle E2E TTFA / tok/s / RTF / VRAM / cache-hit / NVML clock & temperature JSON reporter.
 - **Layer 6 Python SDK (`python/orbiq_engine/`):**
   - Pure `ctypes` binding to `orbiq_engine.dll` / `liborbiq_engine.so` (`_abi.py`) with **zero PyTorch import** (`"torch" not in sys.modules`), paired with `OrbiqEngine.from_pretrained("OrbiqProject/drama-3-Orbiq-Q2-Fast")` (`hub.py`) using `huggingface_hub.snapshot_download` to resolve HF repos to local cache folders before opening the native engine.

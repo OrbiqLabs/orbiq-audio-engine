@@ -128,7 +128,7 @@ curl -X POST http://127.0.0.1:8080/v1/audio/speech \
   --output speech.wav
 ```
 
-Supports `"response_format": "wav"` (full 44.1 kHz RIFF WAV) and `"pcm"` (HTTP/1.1 chunked real-time float32 streaming with immediate GPU cancellation on client disconnect), plus optional `"voice_ref_base64"` and `"ref_text"`.
+Supports `"response_format": "wav"` (full 44.1 kHz mono PCM16 RIFF WAV), `"pcm"` (HTTP/1.1 chunked real-time 16-bit signed LE PCM streaming, `Content-Type: audio/pcm`), and `"pcm_f32"` (HTTP/1.1 chunked real-time 32-bit float PCM streaming, `Content-Type: application/octet-stream`) — all streaming formats support immediate GPU cancellation on client disconnect, plus optional `"voice_ref_base64"` and `"ref_text"`.
 
 ### 4. Stable C11 ABI (`include/orbiq/engine.h`)
 
