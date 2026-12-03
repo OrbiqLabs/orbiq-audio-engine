@@ -251,11 +251,16 @@ orbiq_status_t Drama3Runner::load(
     uint64_t free_now = 0ULL, total_now = 0ULL;
     (void)driver_.mem_get_info(&free_now, &total_now);
     const uint64_t used_so_far = (vram_free_at_open_ > free_now) ? (vram_free_at_open_ - free_now) : 0ULL;
-    constexpr uint64_t kSafetyReserve = 96ULL * 1024ULL * 1024ULL;
-    constexpr uint64_t kMinFreeHeadroom = 384ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kSafetyReserve   = 256ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMinFreeHeadroom = 640ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kTierHAllocCap   = 4450ULL * 1024ULL * 1024ULL;
 
-    const uint64_t budget_rem = (plan_.vram_budget_bytes > used_so_far + kSafetyReserve)
-        ? (plan_.vram_budget_bytes - used_so_far - kSafetyReserve)
+    uint64_t eff_budget = plan_.vram_budget_bytes;
+    if (plan_.tier == ORBIQ_TIER_H && eff_budget > kTierHAllocCap) {
+        eff_budget = kTierHAllocCap;
+    }
+    const uint64_t budget_rem = (eff_budget > used_so_far + kSafetyReserve)
+        ? (eff_budget - used_so_far - kSafetyReserve)
         : 0ULL;
     const uint64_t live_rem = (free_now > kMinFreeHeadroom) ? (free_now - kMinFreeHeadroom) : 0ULL;
     uint64_t avail_for_cache = std::min(budget_rem, live_rem);
@@ -672,10 +677,11 @@ orbiq_status_t Drama3Runner::synthesize_tts(
             return st;
         }
     } else {
-        // Pure-text prompts skip MTP teacher-forcing (`prompt_has_vq == false`)!
+        // Always populate the 13-layer MTP KV cache over prompt rows [0, pm.rows - 1)
+        // even on pure-text prompts so residual codebooks cb1..cb9 attend to full prompt context.
         st = drama3::run_backbone_prefill_range(
             ctx, 0u, start_r, pm.rows, pm.data.data(), pm.rows, pm.cols,
-            /*run_mtp_teacher_forcing=*/prompt_has_vq, /*run_mtp_for_end_row=*/false,
+            /*run_mtp_teacher_forcing=*/true, /*run_mtp_for_end_row=*/false,
             /*force_token_by_token=*/false, st_c, err_out);
         if (st != ORBIQ_OK) return st;
     }
@@ -767,7 +773,7 @@ orbiq_status_t Drama3Runner::synthesize_tts(
     int32_t* h_sem_tok = static_cast<int32_t*>(ws_.h_sem_token_pinned.host_ptr());
 
     uint32_t pos     = pm.rows - 1u;
-    uint32_t mtp_pos = prompt_has_vq ? (pm.rows - 1u) : 0u;
+    uint32_t mtp_pos = pm.rows - 1u;
     orbiq_status_t ret = ORBIQ_OK;
     const auto t_dec0 = std::chrono::steady_clock::now();
 

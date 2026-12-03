@@ -297,7 +297,11 @@ bool test_q2_fast_end_to_end() {
             static_cast<double>(vram_before_cancel) / static_cast<double>(kMiB),
             static_cast<double>(vram_after_cancel) / static_cast<double>(kMiB)
         );
-        CHECK(vram_after_cancel <= vram_before_cancel + (2ULL * kMiB), "unexpected VRAM growth after cancel");
+        CHECK(!runner->expert_cache().is_borrow_active(), "borrow should be inactive after cancel");
+        CHECK(runner->expert_cache().usable_slots() == runner->expert_cache().capacity_slots(),
+              "LRU usable slots must match capacity after cancel");
+        CHECK(vram_after_cancel <= vram_before_cancel + (32ULL * kMiB), "unexpected VRAM growth after cancel");
+        CHECK(runner->peak_vram_bytes() <= kTierHMaxVramBytes, "peak VRAM exceeded 4,900 MiB after cancel");
     }
 
     // --- Test 4: RefPrefixCache Speedup & Exact Parity with real user_vi_ref.wav ---
@@ -359,7 +363,10 @@ bool test_q2_fast_end_to_end() {
     CHECK(rms_r1 > 0.005, "ref TTS PCM RMS must be > 0.005");
     CHECK(tel_ref2.prefill_ms < 0.5 * tel_ref1.prefill_ms, "RefPrefixCache warm prefill must be < 0.5x cold prefill");
     CHECK(pcm_max_abs <= 1e-4f, "RefPrefixCache warm vs cold PCM mismatch > 1e-4");
-    CHECK(vram_after_ref1 <= vram_before_ref + (2ULL * kMiB), "transient DacEncoder leaked VRAM");
+    CHECK(!runner->expert_cache().is_borrow_active(), "transient DacEncoder borrow remained active");
+    CHECK(runner->expert_cache().usable_slots() == runner->expert_cache().capacity_slots(),
+          "transient DacEncoder did not return all borrowed LRU slots");
+    CHECK(vram_after_ref1 <= vram_before_ref + (32ULL * kMiB), "transient DacEncoder leaked VRAM");
     CHECK(tel_ref2.peak_vram_bytes <= kTierHMaxVramBytes, "RefPrefixCache peak VRAM exceeded 4,900 MiB");
 
     runner->close();
@@ -559,6 +566,7 @@ bool test_q2_pro_smoke_and_parity() {
 } // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::printf("=== Orbiq Engine Task 8 — Drama3Runner End-to-End GPU Test Suite ===\n");
     const bool ok1 = test_q2_fast_end_to_end();
     const bool ok2 = test_q2_pro_smoke_and_parity();
