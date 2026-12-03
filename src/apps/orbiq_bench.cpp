@@ -256,21 +256,7 @@ orbiq_status_t run_tensor_family_microbench(
 
     DeviceBuffer lut_dev;
     CodecLutDevice lut{};
-    if (t0->codec_id == OMOE_CODEC_Q2_KWT_V4_W3) {
-        const OmoeCodecTableView* tbl = reader.codec_table(t0->codec_id, t0->variant);
-        if (!tbl || tbl->data.empty()) {
-            err_out = "Missing codec table for Q2_KWT_V4_W3";
-            return ORBIQ_ERR_CORRUPT_FORMAT;
-        }
-        st = lut_dev.allocate(driver, tbl->data.size);
-        if (st != ORBIQ_OK) { err_out = driver.last_error(); return st; }
-        st = lut_dev.copy_from_host(tbl->data.data, tbl->data.size);
-        if (st != ORBIQ_OK) { err_out = driver.last_error(); return st; }
-        lut = CodecLutDevice::for_v4_w3(
-            lut_dev.ptr(), static_cast<uint32_t>(tbl->data.size),
-            t0->metadata.n_states, t0->metadata.tr_mask, t0->metadata.w_shift,
-            static_cast<float>(t0->gamma));
-    } else if (t0->codec_id == OMOE_CODEC_Q2_KWT_ALU_F12) {
+    if (t0->codec_id == OMOE_CODEC_Q2_KWT_ALU_F12) {
         lut = CodecLutDevice::for_alu_f12(
             static_cast<float>(t0->gamma),
             t0->metadata.trellis_l ? t0->metadata.trellis_l : 16u,
@@ -441,7 +427,10 @@ void print_usage() {
         << "  --micro-iters <n>      Override micro-bench measured iterations (default: 80)\n"
         << "  --e2e-iters <n>        Override E2E measured iterations (default: 1)\n"
         << "  --pools <n>            Minimum distinct L2-cold tensor pools (default: 4)\n"
-        << "  --temperature <f>      TTS sampling temperature (default: 0.0 deterministic)\n"
+        << "  --temperature <f>      TTS sampling temperature (default: 0.5 seeded real-speech)\n"
+        << "  --top-k <n>            Top-k sampling (default: 30)\n"
+        << "  --top-p <f>            Top-p nucleus sampling (default: 0.8)\n"
+        << "  --rep-penalty <f>      Repetition penalty (default: 1.05)\n"
         << "  --seed <n>             RNG seed (default: 42)\n"
         << "  --tier <auto|s|m|h>    VRAM residency tier (default: auto)\n"
         << "  --vram-budget-mb <n>   VRAM budget in MiB (0 = auto)\n"
@@ -474,8 +463,12 @@ int main(int argc, char** argv) {
 
     orbiq_tts_params_t tts_params{};
     orbiq_tts_params_default(&tts_params);
-    tts_params.temperature      = 0.0f; // Deterministic benchmark default
-    tts_params.max_audio_frames = 64u;
+    tts_params.temperature        = 0.5f;  // Seeded real-speech benchmark default (avoids greedy silence loop)
+    tts_params.top_k              = 30u;
+    tts_params.top_p              = 0.8f;
+    tts_params.repetition_penalty = 1.05f;
+    tts_params.max_audio_frames   = 64u;
+    tts_params.seed               = 42ULL;
 
     auto require_val = [&](size_t& idx, const std::string& flag) -> std::string {
         if (idx + 1u >= args.size()) {
@@ -529,6 +522,12 @@ int main(int argc, char** argv) {
             min_pools = std::max<uint32_t>(1u, min_pools);
         } else if (a == "--temperature") {
             if (!parse_f32_flag(require_val(i, a), a, tts_params.temperature)) return 2;
+        } else if (a == "--top-k") {
+            if (!parse_u32_flag(require_val(i, a), a, tts_params.top_k)) return 2;
+        } else if (a == "--top-p") {
+            if (!parse_f32_flag(require_val(i, a), a, tts_params.top_p)) return 2;
+        } else if (a == "--rep-penalty") {
+            if (!parse_f32_flag(require_val(i, a), a, tts_params.repetition_penalty)) return 2;
         } else if (a == "--seed") {
             if (!parse_u64_flag(require_val(i, a), a, tts_params.seed)) return 2;
         } else if (a == "--tier") {
@@ -635,8 +634,7 @@ int main(int argc, char** argv) {
             if (t.role != OMOE_ROLE_ROUTED_EXPERT_GATE) continue;
             if (t.metadata.zero_skip || t.shape.size() != 2u) continue;
             if (t.shape[0] < 512 || t.shape[1] < 2048) continue;
-            if (t.codec_id != OMOE_CODEC_Q2_KWT_V4_W3 &&
-                t.codec_id != OMOE_CODEC_Q2_KWT_ALU_F12 &&
+            if (t.codec_id != OMOE_CODEC_Q2_KWT_ALU_F12 &&
                 t.codec_id != OMOE_CODEC_Q4_KWT_L16) continue;
             if (moe_tensors.empty()) {
                 moe_m = t.shape[0];
@@ -709,6 +707,8 @@ int main(int argc, char** argv) {
     orbiq_telemetry_t e2e_tel{};
     e2e_tel.struct_size = sizeof(orbiq_telemetry_t);
     uint32_t e2e_sample_rate = 44100u;
+    double   e2e_audio_rms   = 0.0;
+    float    e2e_audio_peak  = 0.0f;
 
     if (run_e2e) {
         {
@@ -734,10 +734,20 @@ int main(int argc, char** argv) {
         struct Sink {
             uint64_t total_samples = 0ULL;
             uint32_t sample_rate   = 44100u;
+            double   sum_sq        = 0.0;
+            float    peak_abs      = 0.0f;
         };
-        auto sink_cb = [](const float*, size_t n, uint32_t sr, void* ud) -> int {
+        auto sink_cb = [](const float* pcm, size_t n, uint32_t sr, void* ud) -> int {
             auto* s = static_cast<Sink*>(ud);
             if (sr > 0u) s->sample_rate = sr;
+            if (pcm && n > 0u) {
+                for (size_t i = 0u; i < n; ++i) {
+                    const float x = pcm[i];
+                    const float ax = std::fabs(x);
+                    if (ax > s->peak_abs) s->peak_abs = ax;
+                    s->sum_sq += static_cast<double>(x) * static_cast<double>(x);
+                }
+            }
             s->total_samples += static_cast<uint64_t>(n);
             return 0;
         };
@@ -756,7 +766,12 @@ int main(int argc, char** argv) {
             }
         }
 
-        std::vector<orbiq_telemetry_t> runs;
+        struct E2eRun {
+            orbiq_telemetry_t tel{};
+            double            rms = 0.0;
+            float             peak = 0.0f;
+        };
+        std::vector<E2eRun> runs;
         runs.reserve(e2e_iters);
         for (uint32_t it = 0u; it < e2e_iters; ++it) {
             Sink s{};
@@ -772,15 +787,21 @@ int main(int argc, char** argv) {
             }
             if (t.audio_samples == 0ULL) t.audio_samples = s.total_samples;
             e2e_sample_rate = s.sample_rate;
-            runs.push_back(t);
+            const double rms = (s.total_samples > 0ULL)
+                ? std::sqrt(s.sum_sq / static_cast<double>(s.total_samples))
+                : 0.0;
+            runs.push_back(E2eRun{t, rms, s.peak_abs});
         }
 
         // Report median run by decode_ms (verbatim single run, never fabricated)
         std::sort(runs.begin(), runs.end(),
-                  [](const orbiq_telemetry_t& a, const orbiq_telemetry_t& b) {
-                      return a.decode_ms < b.decode_ms;
+                  [](const E2eRun& a, const E2eRun& b) {
+                      return a.tel.decode_ms < b.tel.decode_ms;
                   });
-        e2e_tel = runs[runs.size() / 2u];
+        const E2eRun& med_run = runs[runs.size() / 2u];
+        e2e_tel = med_run.tel;
+        e2e_audio_rms = med_run.rms;
+        e2e_audio_peak = med_run.peak;
         orbiq_engine_close(engine);
 
         {
@@ -847,6 +868,9 @@ int main(int argc, char** argv) {
                       << ",\"generated_tokens\":" << e2e_tel.generated_tokens
                       << ",\"audio_samples\":" << e2e_tel.audio_samples
                       << ",\"audio_duration_s\":" << dur_s
+                      << ",\"audio_rms\":" << std::setprecision(5) << e2e_audio_rms
+                      << ",\"audio_peak\":" << e2e_audio_peak
+                      << std::setprecision(3)
                       << ",\"ttfa_ms\":" << e2e_tel.ttfa_ms
                       << ",\"prefill_ms\":" << e2e_tel.prefill_ms
                       << ",\"decode_ms\":" << e2e_tel.decode_ms
@@ -894,7 +918,9 @@ int main(int argc, char** argv) {
                       << "  Tier: " << tier_name(e2e_tel.active_tier)
                       << " | Prompt: " << e2e_tel.prompt_tokens << " tok"
                       << " | Frames: " << e2e_tel.generated_tokens
-                      << " | Samples: " << e2e_tel.audio_samples << "\n"
+                      << " | Samples: " << e2e_tel.audio_samples
+                      << " | RMS: " << std::setprecision(4) << e2e_audio_rms
+                      << " | Peak: " << e2e_audio_peak << std::setprecision(2) << "\n"
                       << "  TTFA: " << e2e_tel.ttfa_ms << " ms"
                       << " | Prefill: " << e2e_tel.prefill_ms << " ms"
                       << " | Decode: " << e2e_tel.decode_ms << " ms"

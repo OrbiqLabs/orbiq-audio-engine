@@ -186,36 +186,29 @@ void test_offline_c_api_and_base64() {
     // Struct-size and remote URL validation
     orbiq_model_info_t bad_info{};
     bad_info.struct_size = 12u;
-    CHECK(orbiq_inspect_path("E:\\orbiq-moe-builds\\release_drama3_q2_fast", &bad_info) ==
+    CHECK(orbiq_inspect_path("E:\\Orbiq\\models\\drama-3-Orbiq-Q2-Pro", &bad_info) ==
               ORBIQ_ERR_INVALID_ARG,
           "struct_size mismatch must return ORBIQ_ERR_INVALID_ARG");
 
     orbiq_model_info_t info{};
     info.struct_size = sizeof(orbiq_model_info_t);
-    CHECK(orbiq_inspect_path("https://huggingface.co/OrbiqProject/drama-3-Orbiq-Q2-Fast", &info) ==
+    CHECK(orbiq_inspect_path("https://huggingface.co/OrbiqProject/drama-3-Orbiq-Q2-Pro", &info) ==
               ORBIQ_ERR_INVALID_ARG,
           "remote https:// URL must be rejected by native C++ runtime");
-    CHECK(orbiq_inspect_path("hf://OrbiqProject/drama-3-Orbiq-Q2-Fast", &info) ==
+    CHECK(orbiq_inspect_path("hf://OrbiqProject/drama-3-Orbiq-Q2-Pro", &info) ==
               ORBIQ_ERR_INVALID_ARG,
           "remote hf:// URL must be rejected by native C++ runtime");
 
-    // Real q2-fast and q2-pro offline inspect & verify
-    CHECK(orbiq_inspect_path("E:\\orbiq-moe-builds\\release_drama3_q2_fast", &info) == ORBIQ_OK,
-          std::string("inspect q2-fast failed: ") + orbiq_last_error());
-    CHECK(info.tensor_count == 31525ULL, "q2-fast tensor_count != 31525");
-    CHECK(info.has_audio_codec == 1u, "q2-fast has_audio_codec != 1");
-    CHECK(std::strcmp(info.default_moe_codec, "Q2_KWT_V4_W3") == 0, "q2-fast codec mismatch");
-    CHECK(orbiq_verify_path("E:\\orbiq-moe-builds\\release_drama3_q2_fast", 0) == ORBIQ_OK,
-          std::string("verify q2-fast failed: ") + orbiq_last_error());
-
-    orbiq_model_info_t pro_info{};
-    pro_info.struct_size = sizeof(orbiq_model_info_t);
-    CHECK(orbiq_inspect_path("E:\\orbiq-moe-builds\\release_drama3_q2_pro", &pro_info) == ORBIQ_OK,
+    // Real q2-pro offline inspect & verify
+    CHECK(orbiq_inspect_path("E:\\Orbiq\\models\\drama-3-Orbiq-Q2-Pro", &info) == ORBIQ_OK,
           std::string("inspect q2-pro failed: ") + orbiq_last_error());
-    CHECK(pro_info.tensor_count == 31525ULL, "q2-pro tensor_count != 31525");
-    CHECK(std::strcmp(pro_info.default_moe_codec, "Q2_KWT_ALU_F12") == 0, "q2-pro codec mismatch");
+    CHECK(info.tensor_count == 31525ULL, "q2-pro tensor_count != 31525");
+    CHECK(info.has_audio_codec == 1u, "q2-pro has_audio_codec != 1");
+    CHECK(std::strcmp(info.default_moe_codec, "Q2_KWT_ALU_F12") == 0, "q2-pro codec mismatch");
+    CHECK(orbiq_verify_path("E:\\Orbiq\\models\\drama-3-Orbiq-Q2-Pro", 0) == ORBIQ_OK,
+          std::string("verify q2-pro failed: ") + orbiq_last_error());
 
-    std::cout << "  [PASS] Offline C11 ABI & real q2-fast/q2-pro inspect/verify green.\n";
+    std::cout << "  [PASS] Offline C11 ABI & real q2-pro inspect/verify green.\n";
 }
 
 void test_live_c_api_and_http_server() {
@@ -226,7 +219,7 @@ void test_live_c_api_and_http_server() {
 
     orbiq_engine_t* engine = nullptr;
     orbiq_status_t st = orbiq_engine_open(
-        "E:\\orbiq-moe-builds\\release_drama3_q2_fast", &opts, &engine);
+        "E:\\Orbiq\\models\\drama-3-Orbiq-Q2-Pro", &opts, &engine);
     CHECK(st == ORBIQ_OK && engine != nullptr,
           std::string("orbiq_engine_open failed: ") + orbiq_last_error());
 
@@ -372,7 +365,7 @@ void test_live_c_api_and_http_server() {
         CHECK(http_request(port, "GET", "/v1/models", {}, resp), "GET /v1/models I/O failed");
         CHECK(resp.status_code == 200, "GET /v1/models status != 200");
         CHECK(resp.body.find("\"object\":\"list\"") != std::string::npos, "/v1/models missing list");
-        CHECK(resp.body.find("Q2_KWT_V4_W3") != std::string::npos, "/v1/models missing codec");
+        CHECK(resp.body.find("Q2_KWT_ALU_F12") != std::string::npos, "/v1/models missing codec");
     }
 
     // 3. Review Focus #5 (HTTP): Empty / blank prompt -> HTTP 400

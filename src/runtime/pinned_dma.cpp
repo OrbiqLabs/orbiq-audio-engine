@@ -11,8 +11,7 @@ uint64_t align_up_256(uint64_t v) noexcept {
 }
 
 bool is_q2_codec(omoe_codec_id_t c) noexcept {
-    return c == OMOE_CODEC_Q2_KWT_V4_W3 ||
-           c == OMOE_CODEC_Q2_KWT_ALU_F12 ||
+    return c == OMOE_CODEC_Q2_KWT_ALU_F12 ||
            c == OMOE_CODEC_Q2_KWT_ALU_IH2;
 }
 

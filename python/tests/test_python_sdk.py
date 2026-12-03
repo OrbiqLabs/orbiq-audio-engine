@@ -29,7 +29,7 @@ from orbiq_engine import (  # noqa: E402
 )
 from orbiq_engine.hub import resolve_hf_bundle  # noqa: E402
 
-BUNDLE_Q2_FAST = Path(r"E:\orbiq-moe-builds\release_drama3_q2_fast")
+BUNDLE_Q2_PRO = Path(r"E:\Orbiq\models\drama-3-Orbiq-Q2-Pro")
 
 
 def test_zero_pytorch_imported_on_sdk_import() -> None:
@@ -38,38 +38,38 @@ def test_zero_pytorch_imported_on_sdk_import() -> None:
 
 
 def test_offline_inspect_and_verify_real_bundle() -> None:
-    assert BUNDLE_Q2_FAST.is_dir(), f"Expected real bundle at {BUNDLE_Q2_FAST}"
-    info = inspect_path(BUNDLE_Q2_FAST)
+    assert BUNDLE_Q2_PRO.is_dir(), f"Expected real bundle at {BUNDLE_Q2_PRO}"
+    info = inspect_path(BUNDLE_Q2_PRO)
     assert info.format_version == 1
     assert info.tensor_count == 31525
     assert info.has_audio_codec is True
-    assert info.default_moe_codec == "Q2_KWT_V4_W3"
+    assert info.default_moe_codec == "Q2_KWT_ALU_F12"
     assert info.shared_expert_codec == "Q4_KWT_L16"
     assert info.num_layers == 40
     assert info.num_experts == 256
     assert info.top_k == 8
 
     # Fast header CRC32 + bounds + codec table SHA-256 verification
-    verify_path(BUNDLE_Q2_FAST, full_sha256=False)
+    verify_path(BUNDLE_Q2_PRO, full_sha256=False)
 
     # Native C++ layer must reject remote URLs directly
     with pytest.raises(OrbiqInvalidArgError):
-        inspect_path("https://huggingface.co/OrbiqProject/drama-3-Orbiq-Q2-Fast")
+        inspect_path("https://huggingface.co/OrbiqProject/drama-3-Orbiq-Q2-Pro")
     with pytest.raises(OrbiqInvalidArgError):
-        inspect_path("hf://OrbiqProject/drama-3-Orbiq-Q2-Fast")
+        inspect_path("hf://OrbiqProject/drama-3-Orbiq-Q2-Pro")
 
     assert "torch" not in sys.modules
 
 
 def test_hub_resolve_hf_bundle_mocked_snapshot_download() -> None:
     fake_hub = mock.MagicMock()
-    fake_hub.snapshot_download.return_value = str(BUNDLE_Q2_FAST)
+    fake_hub.snapshot_download.return_value = str(BUNDLE_Q2_PRO)
     with mock.patch.dict(sys.modules, {"huggingface_hub": fake_hub}):
-        resolved = resolve_hf_bundle("OrbiqProject/drama-3-Orbiq-Q2-Fast", revision="main")
-    assert resolved == BUNDLE_Q2_FAST
+        resolved = resolve_hf_bundle("OrbiqProject/drama-3-Orbiq-Q2-Pro", revision="main")
+    assert resolved == BUNDLE_Q2_PRO
     fake_hub.snapshot_download.assert_called_once()
     call_kwargs = fake_hub.snapshot_download.call_args.kwargs
-    assert call_kwargs["repo_id"] == "OrbiqProject/drama-3-Orbiq-Q2-Fast"
+    assert call_kwargs["repo_id"] == "OrbiqProject/drama-3-Orbiq-Q2-Pro"
     assert call_kwargs["revision"] == "main"
     assert "*.omoe" in call_kwargs["allow_patterns"]
     assert "codec.pth" in call_kwargs["allow_patterns"]
@@ -77,13 +77,13 @@ def test_hub_resolve_hf_bundle_mocked_snapshot_download() -> None:
 
 
 def test_live_from_local_and_from_pretrained_tts_and_cancel() -> None:
-    assert BUNDLE_Q2_FAST.is_dir(), f"Expected real bundle at {BUNDLE_Q2_FAST}"
+    assert BUNDLE_Q2_PRO.is_dir(), f"Expected real bundle at {BUNDLE_Q2_PRO}"
 
     # Verify `from_pretrained` delegates to `resolve_hf_bundle` then opens native engine.
-    with mock.patch("orbiq_engine.resolve_hf_bundle", return_value=BUNDLE_Q2_FAST) as mock_res:
-        with OrbiqEngine.from_pretrained("OrbiqProject/drama-3-Orbiq-Q2-Fast") as eng:
+    with mock.patch("orbiq_engine.resolve_hf_bundle", return_value=BUNDLE_Q2_PRO) as mock_res:
+        with OrbiqEngine.from_pretrained("OrbiqProject/drama-3-Orbiq-Q2-Pro") as eng:
             mock_res.assert_called_once_with(
-                "OrbiqProject/drama-3-Orbiq-Q2-Fast",
+                "OrbiqProject/drama-3-Orbiq-Q2-Pro",
                 revision=None,
                 cache_dir=None,
                 token=None,

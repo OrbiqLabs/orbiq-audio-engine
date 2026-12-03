@@ -125,7 +125,7 @@ ModelMemoryFootprint ModelMemoryFootprint::analyze(
 
 ModelMemoryFootprint ModelMemoryFootprint::drama3_q2_profile(uint64_t dac_decoder_bytes) noexcept {
     ModelMemoryFootprint fp{};
-    fp.default_moe_codec         = OMOE_CODEC_Q2_KWT_V4_W3;
+    fp.default_moe_codec         = OMOE_CODEC_Q2_KWT_ALU_F12;
     fp.num_layers                = 40u;
     fp.num_experts_per_layer     = 256u;
     fp.num_kv_layers             = 10u;

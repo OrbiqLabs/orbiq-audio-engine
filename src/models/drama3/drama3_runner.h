@@ -30,7 +30,7 @@
 
 namespace orbiq::models {
 
-// Concrete Layer-4 `IModelRunner` for Fish Drama-3-35B (`q2-fast`, `q2-pro`, `q4-studio`):
+// Concrete Layer-4 `IModelRunner` for Fish Drama-3-35B (`q2-pro`, `q4-studio`):
 //   - 40-layer Hybrid 3:1 Gated DeltaNet + Full Attention + 256-expert Sparse MoE
 //   - 13-layer Codebook-MTP (4 shared enrichment + 9 acoustic residual heads)
 //   - Strictly causal 44.1 kHz Modded-DAC Decoder + Transient RAII `DacEncoder` voice cloning

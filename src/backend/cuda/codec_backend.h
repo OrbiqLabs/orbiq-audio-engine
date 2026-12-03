@@ -37,28 +37,13 @@ static_assert(sizeof(DeviceExpertSlot) == 56u,
 // Universal codec codebook LUT / ALU parameters uploaded once per codec variant.
 struct CodecLutDevice {
     DevicePtr ptr       = 0ULL;   // 0 for lookup-free ALU codecs (`Q2_KWT_ALU_F12`)
-    uint32_t  nbytes    = 0u;     // 4096 for V4_W3 & Q4_L16; 0 for ALU_F12
-    uint32_t  n_states  = 0u;     // S64/256/512/1024 for V4_W3; 0 for ALU/Q4
-    uint32_t  tr_mask   = 0u;     // V4_W3: e.g. 32767 (S1024); ALU_F12: 65535
-    uint32_t  w_shift   = 0u;     // V4_W3 LUT hash shift (e.g. 5 for S1024)
+    uint32_t  nbytes    = 0u;     // 4096 for Q4_L16; 0 for ALU_F12
+    uint32_t  n_states  = 0u;     // reserved (0 for ALU/Q4)
+    uint32_t  tr_mask   = 0u;     // ALU_F12 / Q4_L16: 65535
+    uint32_t  w_shift   = 0u;     // Q4_L16 hash shift (21)
     uint32_t  trellis_l = 16u;    // ALU_F12 trellis window length (16)
     uint32_t  fold_sh   = 5u;     // ALU_F12 coprime fold shift (5 for L16_FSH5)
     float     gamma     = 1.0f;   // universal codebook / ALU scale factor
-
-    static CodecLutDevice for_v4_w3(DevicePtr lut_ptr, uint32_t nbytes_in,
-                                    uint32_t n_states_in, uint32_t tr_mask_in,
-                                    uint32_t w_shift_in, float gamma_in) noexcept {
-        CodecLutDevice d{};
-        d.ptr       = lut_ptr;
-        d.nbytes    = nbytes_in;
-        d.n_states  = n_states_in;
-        d.tr_mask   = tr_mask_in;
-        d.w_shift   = w_shift_in;
-        d.trellis_l = 0u;
-        d.fold_sh   = 0u;
-        d.gamma     = gamma_in;
-        return d;
-    }
 
     static CodecLutDevice for_alu_f12(float gamma_in,
                                       uint32_t trellis_l_in = 16u,
@@ -90,8 +75,8 @@ struct CodecLutDevice {
     }
 };
 
-// Abstract Layer-2 Compute Backend for `.omoe` v1 codecs (`Q2_KWT_V4_W3`,
-// `Q2_KWT_ALU_F12`, `Q4_KWT_L16`, `RAW FP16`), external RHT, and warp-tile repack.
+// Abstract Layer-2 Compute Backend for `.omoe` v1 codecs (`Q2_KWT_ALU_F12`,
+// `Q4_KWT_L16`, `RAW FP16`), external RHT, and warp-tile repack.
 class ICodecBackend {
 public:
     virtual ~ICodecBackend() = default;
@@ -134,7 +119,7 @@ public:
     // Device-indexed intermediate RHT + optional i8 quantization before `moe_down_reduce_dev`.
     // Reads each active expert's own `down_padded_k` from `d_layer_table[d_topk_ids[slot]]` on GPU
     // so mixed compacted lengths (e.g., L0 `down_padded_k in {256, 512}`) execute with zero host sync.
-    // - For Q2 codecs (`V4_W3`, `ALU_F12`): writes `h_out_data` (int8), `h_out_scales` (fp32), `h_out_sum` (int32).
+    // - For Q2 codec (`ALU_F12`): writes `h_out_data` (int8), `h_out_scales` (fp32), `h_out_sum` (int32).
     // - For Q4_KWT_L16: writes rotated fp32 activations into `h_out_data` (`h_out_scales`/`h_out_sum` unused).
     virtual orbiq_status_t rht_moe_down_prep_dev(
         omoe_codec_id_t codec,

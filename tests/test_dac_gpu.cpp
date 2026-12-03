@@ -349,7 +349,7 @@ int main() {
     // TEST 1: Load real codec.pth via TorchZipReader (< 550 MiB decoder-only FP16)
     // -------------------------------------------------------------------------
     std::printf("\n--- [TEST 1] DacDecoder Load from Real codec.pth (< 550 MiB VRAM) ---\n");
-    const std::string codec_path = "E:\\orbiq-moe-builds\\release_drama3_q2_fast\\codec.pth";
+    const std::string codec_path = "E:\\Orbiq\\models\\drama-3-Orbiq-Q2-Pro\\codec.pth";
     TorchZipReader zip;
     if (zip.open(codec_path, &err) != ORBIQ_OK) {
         check(false, "TorchZipReader::open(codec.pth)", err);
@@ -510,7 +510,7 @@ int main() {
     };
 
     // 3A: Real Vietnamese voice reference WAV
-    const std::string ref_wav_path = "D:\\Work\\speech-engine\\eval_out_v02\\user_vi_ref.wav";
+    const std::string ref_wav_path = "E:\\Orbiq\\samples\\user_vi_ref.wav";
     std::vector<float> vi_pcm;
     core::WavInfo vi_info{};
     if (core::WavIo::read_mono_44k1(ref_wav_path, vi_pcm, &vi_info, &err) != ORBIQ_OK) {

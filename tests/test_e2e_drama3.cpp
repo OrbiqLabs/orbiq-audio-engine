@@ -14,11 +14,10 @@ namespace {
 constexpr uint64_t kMiB = 1024ULL * 1024ULL;
 constexpr uint64_t kTierHMaxVramBytes = 4900ULL * kMiB;
 
-const char* kBundleQ2Fast = "E:\\orbiq-moe-builds\\release_drama3_q2_fast";
-const char* kBundleQ2Pro  = "E:\\orbiq-moe-builds\\release_drama3_q2_pro";
-const char* kRefWavPath   = "D:\\Work\\speech-engine\\eval_out_v02\\user_vi_ref.wav";
+const char* kBundleQ2Pro = "E:\\Orbiq\\models\\drama-3-Orbiq-Q2-Pro";
+const char* kRefWavPath  = "E:\\Orbiq\\samples\\user_vi_ref.wav";
 
-// Verbatim transcript of `D:\Work\speech-engine\eval_out_v02\user_vi_ref.wav` (`user_vi_ref.txt`).
+// Verbatim transcript of `E:\Orbiq\samples\user_vi_ref.wav` (`user_vi_ref.txt`).
 const char* kRefViText =
     "\xE1\xBB\x9E b\xE1\xBB\x99 l\xE1\xBA\xA1" "c H\xE1\xBB\x91 B\xC4\x83ng c\xC3\xB3 m\xE1\xBB\x99t lu\xE1\xBA\xADt si\xC3\xAAu d\xE1\xBB\x8B! "
     "Mu\xE1\xBB\x91n nh\xC3\xB3m l\xE1\xBB\xAD" "a l\xC3\xA0 ph\xE1\xBA\xA3i \xC4\x91\xE1\xBB\x91t \xC4\x91\xE1\xBB\x93 k\xE1\xBB\xB7 ni\xE1\xBB\x87m r\xE1\xBB\x93i qu\xC3\xAAn s\xE1\xBA\xA1" "ch n\xC3\xB3. "
@@ -91,10 +90,10 @@ bool run_tts_case(
 ) {
     orbiq_tts_params_t params{};
     orbiq_tts_params_default(&params);
-    params.temperature        = 0.0f;
-    params.top_p              = 1.0f;
-    params.top_k              = 0u;
-    params.repetition_penalty = 1.0f;
+    params.temperature        = 0.5f;
+    params.top_p              = 0.8f;
+    params.top_k              = 30u;
+    params.repetition_penalty = 1.05f;
     params.max_audio_frames   = max_frames;
     params.seed               = seed;
     params.reference_wav_path = ref_wav_or_null;
@@ -170,43 +169,9 @@ bool run_tts_case(
     return true;
 }
 
-bool test_q2_fast_dual_cases() {
-    std::printf("\n=== [E2E 1/2] release_drama3_q2_fast (Q2_KWT_V4_W3) via C11 ABI ===\n");
-    CHECK(std::filesystem::exists(kBundleQ2Fast), "release_drama3_q2_fast bundle missing");
-    CHECK(std::filesystem::exists(kRefWavPath), "user_vi_ref.wav missing");
-
-    orbiq_open_options_t opts{};
-    orbiq_open_options_default(&opts);
-    opts.tier = ORBIQ_TIER_AUTO;
-
-    orbiq_engine_t* engine = nullptr;
-    const orbiq_status_t open_st = orbiq_engine_open(kBundleQ2Fast, &opts, &engine);
-    if (open_st != ORBIQ_OK) {
-        std::fprintf(stderr, "orbiq_engine_open(q2-fast) failed: %s\n", orbiq_last_error());
-    }
-    CHECK(open_st == ORBIQ_OK && engine != nullptr, "Failed opening q2-fast engine");
-
-    orbiq_model_info_t info{};
-    info.struct_size = sizeof(orbiq_model_info_t);
-    CHECK(orbiq_engine_inspect(engine, &info) == ORBIQ_OK, "inspect q2-fast failed");
-    CHECK(info.tensor_count == 31525ULL, "q2-fast tensor_count must be 31525");
-    CHECK(std::strcmp(info.default_moe_codec, "Q2_KWT_V4_W3") == 0, "expected Q2_KWT_V4_W3");
-    CHECK(info.codec_table_count == 2u, "q2-fast must carry 2 universal LUT tables");
-
-    const bool ok_en = run_tts_case(
-        engine, "q2-fast EN", kPromptEn, nullptr, nullptr, 24u, 42ULL);
-    const bool ok_vi = ok_en && run_tts_case(
-        engine, "q2-fast VI clone", kPromptVi, kRefWavPath, kRefViText, 24u, 101ULL);
-
-    orbiq_engine_close(engine);
-    if (!ok_en || !ok_vi) return false;
-    ++g_pass;
-    return true;
-}
-
-bool test_q2_pro_vi_clone() {
-    std::printf("\n=== [E2E 2/2] release_drama3_q2_pro (Q2_KWT_ALU_F12 0 B LUT) via C11 ABI ===\n");
-    CHECK(std::filesystem::exists(kBundleQ2Pro), "release_drama3_q2_pro bundle missing");
+bool test_q2_pro_e2e_cases() {
+    std::printf("\n=== [E2E] drama-3-Orbiq-Q2-Pro (Q2_KWT_ALU_F12, 0 B LUT) via C11 ABI ===\n");
+    CHECK(std::filesystem::exists(kBundleQ2Pro), "drama-3-Orbiq-Q2-Pro bundle missing");
     CHECK(std::filesystem::exists(kRefWavPath), "user_vi_ref.wav missing");
 
     orbiq_open_options_t opts{};
@@ -226,11 +191,13 @@ bool test_q2_pro_vi_clone() {
     CHECK(info.tensor_count == 31525ULL, "q2-pro tensor_count must be 31525");
     CHECK(std::strcmp(info.default_moe_codec, "Q2_KWT_ALU_F12") == 0, "expected Q2_KWT_ALU_F12");
 
-    const bool ok_vi = run_tts_case(
+    const bool ok_en = run_tts_case(
+        engine, "q2-pro EN", kPromptEn, nullptr, nullptr, 24u, 42ULL);
+    const bool ok_vi = ok_en && run_tts_case(
         engine, "q2-pro VI clone", kPromptVi, kRefWavPath, kRefViText, 24u, 101ULL);
 
     orbiq_engine_close(engine);
-    if (!ok_vi) return false;
+    if (!ok_en || !ok_vi) return false;
     ++g_pass;
     return true;
 }
@@ -239,15 +206,14 @@ bool test_q2_pro_vi_clone() {
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    if (!test_q2_fast_dual_cases()) return 1;
-    if (!test_q2_pro_vi_clone()) return 1;
+    if (!test_q2_pro_e2e_cases()) return 1;
 
     if (g_fail != 0) {
         std::fprintf(stderr, "FAIL: test_e2e_drama3 (%d failures)\n", g_fail);
         return 1;
     }
     std::printf(
-        "\nPASS: test_e2e_drama3 (G4-E2E-DRAMA3 green: %d suites — q2-fast EN + q2-fast VI clone + q2-pro 0B-LUT VI clone <= 4900 MiB)\n",
+        "\nPASS: test_e2e_drama3 (G4-E2E-DRAMA3 green: %d suite — q2-pro EN + q2-pro VI clone <= 4900 MiB)\n",
         g_pass
     );
     return 0;

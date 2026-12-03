@@ -514,7 +514,6 @@ std::vector<KernelSpec> discover_default_kernels(const std::filesystem::path& ro
     const std::pair<const char*, const char*> kKnownModules[] = {
         {"rht",                  "cuda/rht.cu"},
         {"repack",               "cuda/repack.cu"},
-        {"codec_v4_w3",          "cuda/codec_v4_w3.cu"},
         {"codec_alu_f12",        "cuda/codec_alu_f12.cu"},
         {"codec_q4_l16",         "cuda/codec_q4_l16.cu"},
         {"ops_norm_rope_sample", "cuda/ops_norm_rope_sample.cu"},

@@ -130,50 +130,6 @@ void apply_rht_cpu(const float* in, float* out, uint32_t rows, uint32_t K,
     }
 }
 
-// CPU exact decode of rotated Q2_KWT_V4_W3 weight matrix [M, K] (in RHT domain!)
-std::vector<float> dequant_rot_v4_w3_cpu(
-    const uint32_t* payload, const uint16_t* scales,
-    const int8_t* lut_i8, float gamma,
-    uint32_t M, uint32_t K, uint32_t tr_mask, uint32_t w_shift
-) {
-    const uint32_t n_words = K / 16u;
-    const uint32_t n_chunks = n_words / 8u;
-    std::vector<float> W(static_cast<size_t>(M) * K);
-    for (uint32_t r = 0; r < M; ++r) {
-        const float sc = fp16_to_f32_cpu(scales[r]) * gamma;
-        const uint32_t* rw = payload + static_cast<size_t>(r) * n_words;
-        for (uint32_t ch = 0; ch < n_chunks; ++ch) {
-            const uint32_t* cw = rw + ch * 8u;
-            const uint32_t t_prev = (ch > 0u) ? rw[(ch - 1u) * 8u + 0u] : 0u;
-            for (uint32_t j = 0; j < 32u; ++j) {
-                const uint32_t bit_pos = (31u - j) * 5u;
-                const uint32_t wi = bit_pos >> 5u;
-                const uint32_t bi = bit_pos & 31u;
-                const uint32_t lo = cw[wi];
-                const uint32_t hi = (wi < 4u) ? cw[wi + 1u] : t_prev;
-                const uint32_t tr_val = (bi > 0u) ? ((lo >> bi) | (hi << (32u - bi))) : lo;
-                const uint32_t tr = tr_val & tr_mask;
-
-                const uint32_t s_pos = j * 3u;
-                const uint32_t swi = s_pos >> 5u;
-                const uint32_t sbi = s_pos & 31u;
-                uint32_t h3 = cw[5u + swi] >> sbi;
-                if (sbi > 29u) h3 |= cw[6u + swi] << (32u - sbi);
-                h3 &= 7u;
-
-                const uint32_t li = ((tr * 20251u) >> w_shift) & 1023u;
-                const uint32_t m4 = (0x935F6CA0u >> (h3 << 2u)) & 15u;
-                const size_t base = static_cast<size_t>(r) * K + ch * 128u + j * 4u;
-                for (uint32_t lane = 0; lane < 4u; ++lane) {
-                    const float sign = ((m4 >> lane) & 1u) ? -1.0f : 1.0f;
-                    W[base + lane] = static_cast<float>(lut_i8[li * 4u + lane]) * sign * sc;
-                }
-            }
-        }
-    }
-    return W;
-}
-
 // CPU exact decode of rotated Q2_KWT_ALU_F12 (L16_FSH5) weight matrix [M, K] (in RHT domain!)
 std::vector<float> dequant_rot_alu_f12_cpu(
     const uint32_t* payload, const uint16_t* scales, float gamma,
@@ -349,7 +305,6 @@ std::vector<float> get_dequant_act_from_gpu(
 void test_loc_zero_all_codecs(const PtxKernelRegistry& reg) {
     std::cout << "[TEST] Zero-spill audit across ALL RHT/Repack/Codec kernels\n";
     const char* expected[] = {
-        "gemv_dense_v4_w3", "gemm_dense_v4_w3", "moe_gu_v4_w3_dev", "moe_dn_v4_w3_dev",
         "gemv_dense_alu_f12", "gemm_dense_alu_f12", "moe_gu_alu_f12_dev", "moe_dn_alu_f12_dev",
         "gemv_dense_alu_generic", "gemm_dense_alu_generic", "moe_gu_alu_generic_dev", "moe_dn_alu_generic_dev",
         "gemv_dense_kwt_q4_l16", "gemm_dense_kwt_q4_l16", "moe_gu_kwt_q4_l16_dev", "moe_dn_kwt_q4_l16_dev",
@@ -369,275 +324,25 @@ void test_loc_zero_all_codecs(const PtxKernelRegistry& reg) {
     std::cout << "  ALL " << reg.kernel_count() << " kernels verified loc = 0 B!\n";
 }
 
-void test_real_q2_fast_v4_w3_and_q4(
+void test_real_q2_pro_q4_and_fp16(
     const CudaDriver& drv,
     CudaCodecBackend& backend,
     StreamHandle stream
 ) {
-    std::cout << "[TEST] Real `release_drama3_q2_fast\\model.omoe` (Q2_KWT_V4_W3 + Q4_KWT_L16 + FP16)\n";
+    std::cout << "[TEST] Real `drama-3-Orbiq-Q2-Pro\\model.omoe` (Q4_KWT_L16 + FP16 + embed_gather)\n";
     OmoeReader reader;
     std::string err;
-    const std::string path = "E:\\orbiq-moe-builds\\release_drama3_q2_fast\\model.omoe";
-    CHECK(reader.open(path, &err) == ORBIQ_OK, "Failed opening q2_fast model.omoe: " + err);
+    const std::string path = "E:\\Orbiq\\models\\drama-3-Orbiq-Q2-Pro\\model.omoe";
+    CHECK(reader.open(path, &err) == ORBIQ_OK, "Failed opening q2_pro model.omoe: " + err);
 
-    const auto* lut_v4_tbl = reader.codec_table(OMOE_CODEC_Q2_KWT_V4_W3);
     const auto* lut_q4_tbl = reader.codec_table(OMOE_CODEC_Q4_KWT_L16);
-    CHECK(lut_v4_tbl != nullptr && lut_v4_tbl->data.size == 4096u, "Missing V4_W3 4096B LUT");
     CHECK(lut_q4_tbl != nullptr && lut_q4_tbl->data.size == 4096u, "Missing Q4_L16 4096B LUT");
 
-    DeviceBuffer d_lut_v4, d_lut_q4;
-    CHECK(d_lut_v4.allocate(drv, 4096u) == ORBIQ_OK, "alloc lut v4");
+    DeviceBuffer d_lut_q4;
     CHECK(d_lut_q4.allocate(drv, 4096u) == ORBIQ_OK, "alloc lut q4");
-    CHECK(d_lut_v4.copy_from_host(lut_v4_tbl->data.data, 4096u) == ORBIQ_OK, "htod lut v4");
     CHECK(d_lut_q4.copy_from_host(lut_q4_tbl->data.data, 4096u) == ORBIQ_OK, "htod lut q4");
 
-    const CodecLutDevice lut_v4 = CodecLutDevice::for_v4_w3(
-        d_lut_v4.ptr(), 4096u, 1024u, 32767u, 5u, static_cast<float>(lut_v4_tbl->gamma));
     const CodecLutDevice lut_q4 = CodecLutDevice::for_q4_l16(d_lut_q4.ptr(), 4096u, 1.0f);
-
-    // 1. Q2_KWT_V4_W3 GEMV & Batched GEMM (N=1, 16, 32, 64) on real L0E0 compacted gate_proj [232, 2048]
-    {
-        const auto* tv = reader.find_tensor("model.language_model.layers.0.mlp.experts.0.gate_proj");
-        if (!tv) tv = reader.find_tensor("layers.0.mlp.experts.0.gate_proj");
-        CHECK(tv != nullptr, "Could not find L0E0 gate_proj in q2_fast");
-        const uint32_t M = static_cast<uint32_t>(tv->shape[0]);
-        const uint32_t K = static_cast<uint32_t>(tv->shape[1]);
-        auto gpu_w = upload_and_repack(drv, backend, *tv, stream);
-        auto W_rot = dequant_rot_v4_w3_cpu(
-            reinterpret_cast<const uint32_t*>(tv->payload.data),
-            reinterpret_cast<const uint16_t*>(tv->scales.data),
-            reinterpret_cast<const int8_t*>(lut_v4_tbl->data.data),
-            static_cast<float>(tv->gamma), M, K, tv->metadata.tr_mask, tv->metadata.w_shift);
-
-        for (uint32_t N : {1u, 16u, 32u, 64u}) {
-            std::vector<float> h_x(static_cast<size_t>(N) * K);
-            fill_det_f32(h_x, 10000ULL + N);
-            DeviceBuffer d_x, d_y;
-            CHECK(d_x.allocate(drv, h_x.size() * sizeof(float)) == ORBIQ_OK, "alloc x");
-            CHECK(d_y.allocate(drv, static_cast<size_t>(N) * M * sizeof(float)) == ORBIQ_OK, "alloc y");
-            CHECK(d_x.copy_from_host(h_x.data(), h_x.size() * sizeof(float)) == ORBIQ_OK, "htod x");
-
-            orbiq_status_t st = (N == 1u)
-                ? backend.dense_gemv(OMOE_CODEC_Q2_KWT_V4_W3, gpu_w.w_tiles.ptr(), gpu_w.scales.ptr(),
-                                     lut_v4, d_x.ptr(), d_y.ptr(), M, K, tv->rht_seed, tv->rht_mode, stream)
-                : backend.dense_gemm(OMOE_CODEC_Q2_KWT_V4_W3, gpu_w.w_tiles.ptr(), gpu_w.scales.ptr(),
-                                     lut_v4, d_x.ptr(), d_y.ptr(), N, M, K, tv->rht_seed, tv->rht_mode, stream);
-            CHECK(st == ORBIQ_OK, "V4_W3 dense launch failed: " + backend.last_error());
-            CHECK(drv.stream_synchronize(stream) == ORBIQ_OK, "sync");
-
-            std::vector<float> h_y(static_cast<size_t>(N) * M);
-            CHECK(d_y.copy_to_host(h_y.data(), h_y.size() * sizeof(float)) == ORBIQ_OK, "dtoh y");
-
-            auto X_dq = get_dequant_act_from_gpu(drv, backend, d_x.ptr(), N, K, tv->rht_seed, tv->rht_mode, stream);
-            auto Y_ref = matmul_nt_cpu(X_dq, W_rot, N, M, K);
-            const float err_m = max_abs_diff(h_y, Y_ref);
-            std::cout << "  V4_W3 real L0E0 [" << M << "x" << K << "] N=" << N << " max_abs=" << err_m << "\n";
-            CHECK(err_m <= 1e-5f, "V4_W3 parity > 1e-5 for N=" + std::to_string(N));
-        }
-    }
-
-    // 2. Real Layer 0 8-Expert Device-Driven MoE (V4_W3, mixed compacted dk in {256, 512} + empty n_active==0!)
-    {
-        const uint32_t inter_stride = 512u;
-        const uint32_t hidden = 2048u;
-        const uint32_t top_k = 8u;
-        const uint32_t B = 2u;
-
-        // Load 7 real L0 experts + 1 synthetic degenerate empty expert (index 7, n_active==0)
-        std::vector<GpuPackedTensor> g_bufs(8), u_bufs(8), d_bufs(8);
-        std::vector<DeviceExpertSlot> table(16);
-        std::vector<std::vector<float>> Wg_cpu(8), Wu_cpu(8), Wd_cpu(8);
-        std::vector<uint32_t> n_acts(8, 0u), dks(8, 0u);
-        uint64_t seed_gu = 0ULL, seed_dn = 0ULL;
-        omoe_rht_mode_t mode_gu = OMOE_RHT_FULL, mode_dn = OMOE_RHT_FULL;
-
-        for (uint32_t e = 0; e < 7u; ++e) {
-            const std::string pfx = "layers.0.mlp.experts." + std::to_string(e) + ".";
-            const auto* tg = reader.find_tensor(pfx + "gate_proj");
-            const auto* tu = reader.find_tensor(pfx + "up_proj");
-            const auto* td = reader.find_tensor(pfx + "down_proj");
-            CHECK(tg && tu && td, "Missing L0 expert " + std::to_string(e));
-            seed_gu = tg->rht_seed; mode_gu = tg->rht_mode;
-            seed_dn = td->rht_seed; mode_dn = td->rht_mode;
-
-            g_bufs[e] = upload_and_repack(drv, backend, *tg, stream);
-            u_bufs[e] = upload_and_repack(drv, backend, *tu, stream);
-            d_bufs[e] = upload_and_repack(drv, backend, *td, stream);
-
-            n_acts[e] = tg->metadata.n_active;
-            dks[e]    = td->metadata.down_padded_k;
-            table[e].gw = g_bufs[e].w_tiles.ptr();
-            table[e].gs = g_bufs[e].scales.ptr();
-            table[e].uw = u_bufs[e].w_tiles.ptr();
-            table[e].us = u_bufs[e].scales.ptr();
-            table[e].dw = d_bufs[e].w_tiles.ptr();
-            table[e].ds = d_bufs[e].scales.ptr();
-            table[e].n_active = n_acts[e];
-            table[e].down_padded_k = dks[e];
-
-            Wg_cpu[e] = dequant_rot_v4_w3_cpu(
-                reinterpret_cast<const uint32_t*>(tg->payload.data),
-                reinterpret_cast<const uint16_t*>(tg->scales.data),
-                reinterpret_cast<const int8_t*>(lut_v4_tbl->data.data),
-                static_cast<float>(tg->gamma), n_acts[e], hidden, tg->metadata.tr_mask, tg->metadata.w_shift);
-            Wu_cpu[e] = dequant_rot_v4_w3_cpu(
-                reinterpret_cast<const uint32_t*>(tu->payload.data),
-                reinterpret_cast<const uint16_t*>(tu->scales.data),
-                reinterpret_cast<const int8_t*>(lut_v4_tbl->data.data),
-                static_cast<float>(tu->gamma), n_acts[e], hidden, tu->metadata.tr_mask, tu->metadata.w_shift);
-            Wd_cpu[e] = dequant_rot_v4_w3_cpu(
-                reinterpret_cast<const uint32_t*>(td->payload.data),
-                reinterpret_cast<const uint16_t*>(td->scales.data),
-                reinterpret_cast<const int8_t*>(lut_v4_tbl->data.data),
-                static_cast<float>(td->gamma), hidden, dks[e], td->metadata.tr_mask, td->metadata.w_shift);
-        }
-        // Expert 7: Review Focus #2 degenerate empty expert (null pointers, n_active=0, down_padded_k=0)
-        table[7] = DeviceExpertSlot{};
-
-        std::vector<int32_t> h_topk_ids = {
-            0, 1, 2, 3, 4, 5, 6, 7, // Batch 0: 7 real mixed-dk L0 experts + 1 empty expert
-            7, 7, 7, 7, 7, 7, 7, 7  // Batch 1: ALL 8 empty experts (must output exact 0.0f!)
-        };
-        std::vector<float> h_topk_w(B * top_k, 0.125f);
-        std::vector<float> h_x(B * hidden);
-        fill_det_f32(h_x, 202601ULL);
-
-        DeviceBuffer d_tbl, d_ids, d_w, d_x, d_xi8, d_xsc, d_xsum, d_h, d_hi8, d_hsc, d_hsum, d_y;
-        CHECK(d_tbl.allocate(drv, table.size() * sizeof(DeviceExpertSlot)) == ORBIQ_OK, "alloc tbl");
-        CHECK(d_ids.allocate(drv, h_topk_ids.size() * sizeof(int32_t)) == ORBIQ_OK, "alloc ids");
-        CHECK(d_w.allocate(drv, h_topk_w.size() * sizeof(float)) == ORBIQ_OK, "alloc w");
-        CHECK(d_x.allocate(drv, h_x.size() * sizeof(float)) == ORBIQ_OK, "alloc x");
-        CHECK(d_xi8.allocate(drv, B * hidden) == ORBIQ_OK, "alloc xi8");
-        CHECK(d_xsc.allocate(drv, B * (hidden / 256u) * sizeof(float)) == ORBIQ_OK, "alloc xsc");
-        CHECK(d_xsum.allocate(drv, B * (hidden / 256u) * sizeof(int32_t)) == ORBIQ_OK, "alloc xsum");
-        CHECK(d_h.allocate(drv, B * top_k * inter_stride * sizeof(float)) == ORBIQ_OK, "alloc h");
-        CHECK(d_hi8.allocate(drv, B * top_k * inter_stride) == ORBIQ_OK, "alloc hi8");
-        CHECK(d_hsc.allocate(drv, B * top_k * (inter_stride / 256u) * sizeof(float)) == ORBIQ_OK, "alloc hsc");
-        CHECK(d_hsum.allocate(drv, B * top_k * (inter_stride / 256u) * sizeof(int32_t)) == ORBIQ_OK, "alloc hsum");
-        CHECK(d_y.allocate(drv, B * hidden * sizeof(float)) == ORBIQ_OK, "alloc y");
-
-        CHECK(d_tbl.copy_from_host(table.data(), table.size() * sizeof(DeviceExpertSlot)) == ORBIQ_OK, "htod tbl");
-        CHECK(d_ids.copy_from_host(h_topk_ids.data(), h_topk_ids.size() * sizeof(int32_t)) == ORBIQ_OK, "htod ids");
-        CHECK(d_w.copy_from_host(h_topk_w.data(), h_topk_w.size() * sizeof(float)) == ORBIQ_OK, "htod w");
-        CHECK(d_x.copy_from_host(h_x.data(), h_x.size() * sizeof(float)) == ORBIQ_OK, "htod x");
-
-        // Capture full zero-sync MoE chain in a CUDA Graph AND replay it!
-        CHECK(drv.stream_begin_capture(stream) == ORBIQ_OK, "begin graph capture");
-        CHECK(backend.rht256_quant_i8(d_x.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(),
-                                      B, hidden, seed_gu, mode_gu, stream) == ORBIQ_OK, "rht gu");
-        CHECK(backend.moe_gate_up_swiglu_dev(OMOE_CODEC_Q2_KWT_V4_W3, d_tbl.ptr(), d_ids.ptr(),
-                                             d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_h.ptr(),
-                                             B, top_k, inter_stride, hidden, lut_v4, stream) == ORBIQ_OK, "moe gu");
-        CHECK(backend.rht_moe_down_prep_dev(OMOE_CODEC_Q2_KWT_V4_W3, d_tbl.ptr(), d_ids.ptr(),
-                                            d_h.ptr(), d_hi8.ptr(), d_hsc.ptr(), d_hsum.ptr(),
-                                            B, top_k, inter_stride, seed_dn, mode_dn, stream) == ORBIQ_OK, "prep dn");
-        CHECK(backend.moe_down_reduce_dev(OMOE_CODEC_Q2_KWT_V4_W3, d_tbl.ptr(), d_ids.ptr(), d_w.ptr(),
-                                          d_hi8.ptr(), d_hsc.ptr(), d_hsum.ptr(), d_y.ptr(),
-                                          B, top_k, hidden, inter_stride, lut_v4, stream) == ORBIQ_OK, "moe dn");
-        CudaGraph graph;
-        CudaGraphExec exec;
-        CHECK(graph.end_capture(drv, stream) == ORBIQ_OK, "end capture");
-        CHECK(graph.instantiate(&exec) == ORBIQ_OK, "instantiate");
-        CHECK(exec.launch(stream) == ORBIQ_OK, "graph launch");
-        CHECK(drv.stream_synchronize(stream) == ORBIQ_OK, "sync graph");
-
-        std::vector<float> h_y_gpu(B * hidden);
-        CHECK(d_y.copy_to_host(h_y_gpu.data(), h_y_gpu.size() * sizeof(float)) == ORBIQ_OK, "dtoh y");
-
-        // Batch 1 (all empty n_active==0): MUST be exact 0.0f with zero NaNs
-        for (uint32_t j = 0; j < hidden; ++j) {
-            CHECK(h_y_gpu[hidden + j] == 0.0f && !std::isnan(h_y_gpu[hidden + j]),
-                  "V4_W3 all-empty n_active==0 batch did not produce exact 0.0f");
-        }
-
-        // Batch 0 reference: compare directly against CPU exact SwiGLU + per-expert compacted down_proj!
-        std::vector<int8_t> h_xi8(B * hidden), h_hi8(B * top_k * inter_stride);
-        std::vector<float> h_xsc(B * (hidden / 256u)), h_hsc(B * top_k * (inter_stride / 256u));
-        std::vector<float> h_h_gpu(B * top_k * inter_stride);
-        d_xi8.copy_to_host(h_xi8.data(), h_xi8.size());
-        d_xsc.copy_to_host(h_xsc.data(), h_xsc.size() * sizeof(float));
-        d_h.copy_to_host(h_h_gpu.data(), h_h_gpu.size() * sizeof(float));
-        d_hi8.copy_to_host(h_hi8.data(), h_hi8.size());
-        d_hsc.copy_to_host(h_hsc.data(), h_hsc.size() * sizeof(float));
-
-        std::vector<float> x0_dq(hidden);
-        for (uint32_t b = 0; b < hidden / 256u; ++b) {
-            for (uint32_t j = 0; j < 256u; ++j) x0_dq[b * 256u + j] = h_xi8[b * 256u + j] * h_xsc[b];
-        }
-        std::vector<float> y0_ref(hidden, 0.0f);
-        float max_h_err = 0.0f;
-        for (uint32_t e = 0; e < 7u; ++e) {
-            auto g_ref = matmul_nt_cpu(x0_dq, Wg_cpu[e], 1u, n_acts[e], hidden);
-            auto u_ref = matmul_nt_cpu(x0_dq, Wu_cpu[e], 1u, n_acts[e], hidden);
-            for (uint32_t i = 0; i < inter_stride; ++i) {
-                float hv = 0.0f;
-                if (i < n_acts[e]) {
-                    hv = (g_ref[i] / (1.0f + std::exp(-g_ref[i]))) * u_ref[i];
-                }
-                max_h_err = std::max(max_h_err, std::fabs(h_h_gpu[e * inter_stride + i] - hv));
-            }
-            // Down reference using exact quantized h_e of length dks[e]
-            std::vector<float> he_dq(dks[e]);
-            const uint32_t nb = dks[e] / 256u;
-            for (uint32_t b = 0; b < nb; ++b) {
-                const float sc = h_hsc[e * (inter_stride / 256u) + b];
-                for (uint32_t j = 0; j < 256u; ++j) {
-                    he_dq[b * 256u + j] = static_cast<float>(h_hi8[e * inter_stride + b * 256u + j]) * sc;
-                }
-            }
-            auto dn_ref = matmul_nt_cpu(he_dq, Wd_cpu[e], 1u, hidden, dks[e]);
-            for (uint32_t j = 0; j < hidden; ++j) y0_ref[j] += 0.125f * dn_ref[j];
-        }
-        // Verify empty slot 7 h_out is exact zero
-        for (uint32_t i = 0; i < inter_stride; ++i) {
-            CHECK(h_h_gpu[7 * inter_stride + i] == 0.0f, "V4_W3 empty expert h_out not zero");
-        }
-        std::vector<float> y0_gpu(h_y_gpu.begin(), h_y_gpu.begin() + hidden);
-        const float err_y0 = max_abs_diff(y0_gpu, y0_ref);
-        std::cout << "  V4_W3 L0 8-expert CUDA-Graph MoE (mixed dk=256/512 + empty): max_h_err="
-                  << max_h_err << " max_y_err=" << err_y0 << "\n";
-        CHECK(max_h_err <= 1e-5f, "V4_W3 MoE SwiGLU parity > 1e-5");
-        CHECK(err_y0 <= 1e-5f, "V4_W3 MoE Down parity > 1e-5");
-
-        // Review Focus #2: Verify direct compacted L0E0 (n_active=232, dk=256) matches full
-        // bitmask-expanded [512, 2048] / [2048, 512] SwiGLU without ever expanding on GPU!
-        {
-            const auto* tg0 = reader.find_tensor("layers.0.mlp.experts.0.gate_proj");
-            CHECK(tg0 != nullptr && tg0->extra.size >= 64u, "Missing L0E0 64-byte zero_mask");
-            std::vector<uint32_t> active_indices;
-            active_indices.reserve(n_acts[0]);
-            for (uint32_t i = 0; i < inter_stride; ++i) {
-                if ((tg0->extra.data[i >> 3u] >> (i & 7u)) & 1u) {
-                    active_indices.push_back(i);
-                }
-            }
-            CHECK(active_indices.size() == n_acts[0], "L0E0 zero_mask popcount != n_active");
-
-            // Dequantize compacted Wd0 to unrotated [hidden, dk=256] and expand to [hidden, 512]
-            std::vector<float> Wd0_unrot(static_cast<size_t>(hidden) * dks[0]);
-            apply_rht_cpu(Wd_cpu[0].data(), Wd0_unrot.data(), hidden, dks[0], seed_dn, mode_dn, true);
-            std::vector<float> Wd0_exp(static_cast<size_t>(hidden) * inter_stride, 0.0f);
-            for (uint32_t row = 0; row < hidden; ++row) {
-                for (uint32_t a = 0; a < n_acts[0]; ++a) {
-                    Wd0_exp[static_cast<size_t>(row) * inter_stride + active_indices[a]] =
-                        Wd0_unrot[static_cast<size_t>(row) * dks[0] + a];
-                }
-            }
-            // Build expanded h_exp [512] from compacted GPU h_h_gpu[0..n_active-1]
-            std::vector<float> h0_exp(inter_stride, 0.0f);
-            for (uint32_t a = 0; a < n_acts[0]; ++a) h0_exp[active_indices[a]] = h_h_gpu[a];
-            // Compare expanded SwiGLU output against unrotated compacted matmul (exact mathematical identity!)
-            auto y_exp_exact = matmul_nt_cpu(h0_exp, Wd0_exp, 1u, hidden, inter_stride);
-            // Also compare against compacted-domain unrotated matmul (with h0[0..255], padded 0s)
-            std::vector<float> h0_pad(dks[0], 0.0f);
-            for (uint32_t a = 0; a < n_acts[0]; ++a) h0_pad[a] = h_h_gpu[a];
-            auto y_cmp_exact = matmul_nt_cpu(h0_pad, Wd0_unrot, 1u, hidden, dks[0]);
-            const float err_comp_vs_exp = max_abs_diff(y_exp_exact, y_cmp_exact);
-            std::cout << "  L0E0 compacted (n_active=" << n_acts[0] << ", dk=" << dks[0]
-                      << ") vs full [512] expanded SwiGLU identity: max_abs=" << err_comp_vs_exp << "\n";
-            CHECK(err_comp_vs_exp <= 1e-5f, "Compacted vs expanded L0E0 identity mismatch > 1e-5");
-        }
-    }
 
     // 3. Q4_KWT_L16 Dense GEMV & Batched GEMM (N=1,16,32,64) on real shared_expert gate [512,2048] AND down [2048,512]!
     for (const char* tname : {"layers.0.mlp.shared_expert.gate_proj", "layers.0.mlp.shared_expert.down_proj"}) {
@@ -895,10 +600,10 @@ void test_real_q2_pro_alu_f12(
     CudaCodecBackend& backend,
     StreamHandle stream
 ) {
-    std::cout << "[TEST] Real `release_drama3_q2_pro\\model.omoe` (0 B LUT Q2_KWT_ALU_F12:L16_FSH5)\n";
+    std::cout << "[TEST] Real `drama-3-Orbiq-Q2-Pro\\model.omoe` (0 B LUT Q2_KWT_ALU_F12:L16_FSH5)\n";
     OmoeReader reader;
     std::string err;
-    const std::string path = "E:\\orbiq-moe-builds\\release_drama3_q2_pro\\model.omoe";
+    const std::string path = "E:\\Orbiq\\models\\drama-3-Orbiq-Q2-Pro\\model.omoe";
     CHECK(reader.open(path, &err) == ORBIQ_OK, "Failed opening q2_pro model.omoe: " + err);
 
     const auto* lut_alu_tbl = reader.codec_table(OMOE_CODEC_Q2_KWT_ALU_F12);
@@ -1096,13 +801,13 @@ int main() {
     }
 
     test_loc_zero_all_codecs(reg);
-    test_real_q2_fast_v4_w3_and_q4(drv, backend, stream.handle());
+    test_real_q2_pro_q4_and_fp16(drv, backend, stream.handle());
     test_real_q2_pro_alu_f12(drv, backend, stream.handle());
 
     if (g_failures > 0) {
         std::cerr << "[SUMMARY] test_cuda_codecs FAILED (" << g_failures << " failure(s))\n";
         return 1;
     }
-    std::cout << "[SUMMARY] test_cuda_codecs PASSED (100% loc=0B, V4_W3 + ALU_F12 + Q4_L16 + FP16 parity<=1e-5 on real .omoe bundles)\n";
+    std::cout << "[SUMMARY] test_cuda_codecs PASSED (100% loc=0B, ALU_F12 + Q4_L16 + FP16 parity<=1e-5 on real .omoe bundle)\n";
     return 0;
 }

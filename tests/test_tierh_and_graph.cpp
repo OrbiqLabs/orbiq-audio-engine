@@ -32,7 +32,7 @@ void check(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) check(static_cast<bool>(expr), #expr, __LINE__)
 
-constexpr const char* kQ2FastOmoe = "E:/orbiq-moe-builds/release_drama3_q2_fast/model.omoe";
+constexpr const char* kQ2ProOmoe = "E:/Orbiq/models/drama-3-Orbiq-Q2-Pro/model.omoe";
 
 orbiq_open_options_t make_default_opts() {
     orbiq_open_options_t o{};
@@ -66,7 +66,7 @@ void test_memory_planner_profiles() {
         CHECK(plan.kv_gdn_arena_bytes >= real_pool + 64ULL * kMiB);
     };
 
-    // 1. 6 GB RTX 2060 Windows WDDM + q2-fast -> Tier H, <= 4,900 MiB (with >= 64 MiB safety margin)
+    // 1. 6 GB RTX 2060 Windows WDDM + q2-pro -> Tier H, <= 4,900 MiB (with >= 64 MiB safety margin)
     const TierPlan p6_q2 = MemoryPlanner::plan_from_footprint(
         q2_fp, 5600ULL * kMiB, opts, 6ULL * kGiB, true);
     CHECK(p6_q2.tier == ORBIQ_TIER_H);
@@ -77,9 +77,9 @@ void test_memory_planner_profiles() {
     CHECK(p6_q2.estimated_peak_vram_bytes + 64ULL * kMiB <= 4900ULL * kMiB);
     CHECK(p6_q2.lru_slot_count >= 2000u);
     check_arena_covers_pool(p6_q2, q2_fp);
-    std::printf("[PLAN] 6GB q2-fast: %s\n", p6_q2.summary.c_str());
+    std::printf("[PLAN] 6GB q2-pro: %s\n", p6_q2.summary.c_str());
 
-    // 2. 12 GB RTX 3060 Windows WDDM + q2-fast -> Tier M preserving full CUDA Graphs, max_batch 2..4
+    // 2. 12 GB RTX 3060 Windows WDDM + q2-pro -> Tier M preserving full CUDA Graphs, max_batch 2..4
     const TierPlan p12_q2 = MemoryPlanner::plan_from_footprint(
         q2_fp, 11800ULL * kMiB, opts, 12ULL * kGiB, true);
     CHECK(p12_q2.tier == ORBIQ_TIER_M);
@@ -88,18 +88,18 @@ void test_memory_planner_profiles() {
     CHECK(p12_q2.max_batch_size >= 2u && p12_q2.max_batch_size <= 4u);
     CHECK(p12_q2.estimated_peak_vram_bytes <= p12_q2.vram_budget_bytes);
     check_arena_covers_pool(p12_q2, q2_fp);
-    std::printf("[PLAN] 12GB q2-fast: %s\n", p12_q2.summary.c_str());
+    std::printf("[PLAN] 12GB q2-pro: %s\n", p12_q2.summary.c_str());
 
-    // 3. 16 GB GPU + q2-fast -> Tier M (or Tier S), full CUDA Graphs preserved
+    // 3. 16 GB GPU + q2-pro -> Tier M (or Tier S), full CUDA Graphs preserved
     const TierPlan p16_q2 = MemoryPlanner::plan_from_footprint(
         q2_fp, 15500ULL * kMiB, opts, 16ULL * kGiB, true);
     CHECK(p16_q2.all_experts_resident);
     CHECK(p16_q2.enable_cuda_graph);
     CHECK(p16_q2.max_batch_size >= 4u);
     check_arena_covers_pool(p16_q2, q2_fp);
-    std::printf("[PLAN] 16GB q2-fast: %s\n", p16_q2.summary.c_str());
+    std::printf("[PLAN] 16GB q2-pro: %s\n", p16_q2.summary.c_str());
 
-    // 4. 24 GB RTX 4090 + q2-fast -> Tier S, full-resident + embed on GPU + CUDA Graphs B>=4
+    // 4. 24 GB RTX 4090 + q2-pro -> Tier S, full-resident + embed on GPU + CUDA Graphs B>=4
     const TierPlan p24_q2 = MemoryPlanner::plan_from_footprint(
         q2_fp, 23200ULL * kMiB, opts, 24ULL * kGiB, true);
     CHECK(p24_q2.tier == ORBIQ_TIER_S);
@@ -108,7 +108,7 @@ void test_memory_planner_profiles() {
     CHECK(p24_q2.enable_cuda_graph);
     CHECK(p24_q2.max_batch_size >= 4u);
     check_arena_covers_pool(p24_q2, q2_fp);
-    std::printf("[PLAN] 24GB q2-fast: %s\n", p24_q2.summary.c_str());
+    std::printf("[PLAN] 24GB q2-pro: %s\n", p24_q2.summary.c_str());
 
     // 5. Q4-Studio (18.7 GiB): 12 GB & 16 GB -> auto Tier H; 24 GB -> Tier S
     const TierPlan p12_q4 = MemoryPlanner::plan_from_footprint(
@@ -133,11 +133,11 @@ void test_memory_planner_profiles() {
     check_arena_covers_pool(p24_q4, q4_fp);
     std::printf("[PLAN] 24GB q4-studio: %s\n", p24_q4.summary.c_str());
 
-    // 6. Real `q2-fast\model.omoe` footprint analysis on simulated 6 GB RTX 2060
-    if (std::filesystem::exists(kQ2FastOmoe)) {
+    // 6. Real `q2-pro\model.omoe` footprint analysis on simulated 6 GB RTX 2060
+    if (std::filesystem::exists(kQ2ProOmoe)) {
         orbiq::format::OmoeReader reader;
         std::string err;
-        CHECK(reader.open(kQ2FastOmoe, &err) == ORBIQ_OK);
+        CHECK(reader.open(kQ2ProOmoe, &err) == ORBIQ_OK);
         const auto real_fp = ModelMemoryFootprint::analyze(reader, 480ULL * kMiB);
         const TierPlan real_p6 = MemoryPlanner::plan_from_footprint(
             real_fp, 5600ULL * kMiB, opts, 6ULL * kGiB, true);
@@ -145,7 +145,7 @@ void test_memory_planner_profiles() {
         CHECK(real_p6.estimated_peak_vram_bytes + 64ULL * kMiB <= 4900ULL * kMiB);
         CHECK(real_p6.lru_slot_count >= 1800u);
         check_arena_covers_pool(real_p6, real_fp);
-        std::printf("[PLAN] Real q2-fast on 6GB: %s\n", real_p6.summary.c_str());
+        std::printf("[PLAN] Real q2-pro on 6GB: %s\n", real_p6.summary.c_str());
     }
 }
 
@@ -657,20 +657,21 @@ void test_kv_gdn_pool_and_continuous_scheduler(const orbiq::cuda::CudaDriver& dr
                 pool.free_kv_pages(), total_pages);
 }
 
-void test_gpu_tierh_real_q2fast_codec_parity(
+void test_gpu_tierh_real_q2pro_codec_parity(
     const orbiq::cuda::CudaDriver&        driver,
     const orbiq::cuda::PtxKernelRegistry& registry
 ) {
     using namespace orbiq::cuda;
     using namespace orbiq::runtime;
-    if (!std::filesystem::exists(kQ2FastOmoe)) return;
+    CHECK(std::filesystem::exists(kQ2ProOmoe));
+    if (!std::filesystem::exists(kQ2ProOmoe)) return;
 
     orbiq::format::OmoeReader reader;
     std::string err;
-    CHECK(reader.open(kQ2FastOmoe, &err) == ORBIQ_OK);
+    CHECK(reader.open(kQ2ProOmoe, &err) == ORBIQ_OK);
     if (!reader.is_open()) return;
 
-    // Load Layer 0 experts 0..15 (real compacted Q2_KWT_V4_W3 S1024 experts with mixed n_active & down_padded_k!)
+    // Load Layer 0 experts 0..15 (real compacted Q2_KWT_ALU_F12 0 B LUT experts with mixed n_active & down_padded_k!)
     constexpr uint32_t kNumExp = 16u;
     constexpr uint32_t kTopK   = 4u;
     constexpr uint32_t kHidden = 2048u;
@@ -679,14 +680,10 @@ void test_gpu_tierh_real_q2fast_codec_parity(
     PinnedExpertStore store;
     CHECK(store.init_from_omoe(reader, 1u, kNumExp, &err) == ORBIQ_OK);
 
-    const auto* lut_tbl = reader.codec_table(OMOE_CODEC_Q2_KWT_V4_W3, "S1024");
-    CHECK(lut_tbl != nullptr && lut_tbl->data.size == 4096u);
-    DeviceBuffer d_lut;
-    CHECK(d_lut.allocate(driver, lut_tbl->data.size) == ORBIQ_OK);
-    CHECK(d_lut.copy_from_host(lut_tbl->data.data, lut_tbl->data.size) == ORBIQ_OK);
-    const CodecLutDevice lut = CodecLutDevice::for_v4_w3(
-        d_lut.ptr(), static_cast<uint32_t>(lut_tbl->data.size),
-        1024u, 32767u, 5u, static_cast<float>(lut_tbl->gamma));
+    const auto* lut_tbl = reader.codec_table(OMOE_CODEC_Q2_KWT_ALU_F12, "L16_FSH5");
+    CHECK(lut_tbl != nullptr && lut_tbl->nbytes == 0u);
+    const CodecLutDevice lut = CodecLutDevice::for_alu_f12(
+        static_cast<float>(lut_tbl->gamma), 16u, 5u);
 
     // Max GPU warp-tiled slot layout for [512, 2048] Q2 expert:
     // gate/up: 512 * (2048/16) * 4 = 262,144 B payload, 512 * 2 = 1,024 B scales
@@ -746,15 +743,15 @@ void test_gpu_tierh_real_q2fast_codec_parity(
 
     auto run_moe = [&](DevicePtr d_table, DevicePtr y_out) {
         CHECK(codec.moe_gate_up_swiglu_dev(
-                  OMOE_CODEC_Q2_KWT_V4_W3, d_table, d_ids.ptr(),
+                  OMOE_CODEC_Q2_KWT_ALU_F12, d_table, d_ids.ptr(),
                   d_xq.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_h.ptr(),
                   1u, kTopK, kInter, kHidden, lut, compute_stream.handle()) == ORBIQ_OK);
         CHECK(codec.rht_moe_down_prep_dev(
-                  OMOE_CODEC_Q2_KWT_V4_W3, d_table, d_ids.ptr(),
+                  OMOE_CODEC_Q2_KWT_ALU_F12, d_table, d_ids.ptr(),
                   d_h.ptr(), d_hq.ptr(), d_hsc.ptr(), d_hsum.ptr(),
                   1u, kTopK, kInter, seed_dn, OMOE_RHT_FULL, compute_stream.handle()) == ORBIQ_OK);
         CHECK(codec.moe_down_reduce_dev(
-                  OMOE_CODEC_Q2_KWT_V4_W3, d_table, d_ids.ptr(), d_w.ptr(),
+                  OMOE_CODEC_Q2_KWT_ALU_F12, d_table, d_ids.ptr(), d_w.ptr(),
                   d_hq.ptr(), d_hsc.ptr(), d_hsum.ptr(), y_out,
                   1u, kTopK, kHidden, kInter, lut, compute_stream.handle()) == ORBIQ_OK);
     };
@@ -796,11 +793,11 @@ void test_gpu_tierh_real_q2fast_codec_parity(
     }
     CHECK(worst_abs == 0.0f);
     CHECK(tierh_cache.stats().evictions > 0u);
-    std::printf("[TIERH-Q2FAST] Real L0 compacted Q2_KWT_V4_W3 MoE Tier-H vs Resident parity max_abs=%.3e (evictions=%llu)\n",
+    std::printf("[TIERH-Q2PRO] Real L0 compacted Q2_KWT_ALU_F12 MoE Tier-H vs Resident parity max_abs=%.3e (evictions=%llu)\n",
                 static_cast<double>(worst_abs),
                 static_cast<unsigned long long>(tierh_cache.stats().evictions));
 
-    // Real L0 compacted Q2_KWT_V4_W3 MoE with `--uva-zero-copy` (CPU-repacked warp tiles + zero-padded tails)
+    // Real L0 compacted Q2_KWT_ALU_F12 MoE with `--uva-zero-copy` (CPU-repacked warp tiles + zero-padded tails)
     // AND staged DMA from already-tiled store (`is_tiled == true`, skipping GPU repack)!
     CHECK(store.materialize_pinned_uva(driver, &err) == ORBIQ_OK);
     CHECK(store.has_pinned_uva());
@@ -865,7 +862,7 @@ void test_gpu_tierh_real_q2fast_codec_parity(
     }
     CHECK(uva_worst == 0.0f);
     CHECK(tiled_dma_worst == 0.0f);
-    std::printf("[TIERH-Q2FAST-UVA] Real L0 compacted Q2_KWT_V4_W3 MoE UVA zero-copy max_abs=%.3e, pre-tiled DMA max_abs=%.3e\n",
+    std::printf("[TIERH-Q2PRO-UVA] Real L0 compacted Q2_KWT_ALU_F12 MoE UVA zero-copy max_abs=%.3e, pre-tiled DMA max_abs=%.3e\n",
                 static_cast<double>(uva_worst), static_cast<double>(tiled_dma_worst));
 }
 
@@ -886,7 +883,7 @@ int main() {
         test_gpu_cuda_graph_capture_and_replay(driver, registry, ops);
         test_gpu_tierh_lru_async_dma_uva_and_dac_borrow(driver);
         test_kv_gdn_pool_and_continuous_scheduler(driver);
-        test_gpu_tierh_real_q2fast_codec_parity(driver, registry);
+        test_gpu_tierh_real_q2pro_codec_parity(driver, registry);
     }
 
     if (g_failures > 0) {

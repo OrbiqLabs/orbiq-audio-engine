@@ -48,10 +48,9 @@ _Static_assert(sizeof(omoe_preamble_t) == OMOE_PREAMBLE_SIZE,
 typedef enum omoe_codec_id {
     OMOE_CODEC_UNKNOWN       = 0,
     OMOE_CODEC_RAW           = 1, /* Uncompressed FP16 / FP32 / BF16 / etc.    */
-    OMOE_CODEC_Q2_KWT_V4_W3  = 2, /* q2-fast: +-H4 x V=4 trellis (4 KB LUT)    */
-    OMOE_CODEC_Q2_KWT_ALU_F12= 3, /* q2-pro:  0 B LUT coprime XOR-fold IH4 ALU */
-    OMOE_CODEC_Q4_KWT_L16    = 4, /* q4-studio / dense / shared (4 KB Weyl-EM) */
-    OMOE_CODEC_Q2_KWT_ALU_IH2= 5  /* 0 B LUT IH2-Tri SWAR ALU                  */
+    OMOE_CODEC_Q2_KWT_ALU_F12= 2, /* q2-pro:  0 B LUT coprime XOR-fold IH4 ALU */
+    OMOE_CODEC_Q4_KWT_L16    = 3, /* q4-studio / dense / shared (4 KB Weyl-EM) */
+    OMOE_CODEC_Q2_KWT_ALU_IH2= 4  /* 0 B LUT IH2-Tri SWAR ALU                  */
 } omoe_codec_id_t;
 
 /* Orthogonal Randomized Hadamard Transform (RHT) modes. */

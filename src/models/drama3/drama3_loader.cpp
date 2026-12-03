@@ -167,7 +167,6 @@ void Drama3Weights::reset() noexcept {
     slabs_.clear();
     slab_cursor_       = 0u;
     core_vram_bytes_   = 0u;
-    d_lut_v4_.free();
     d_lut_q4_.free();
     h_lut_q4_          = nullptr;
     q4_lut_            = cuda::CodecLutDevice{};
@@ -468,14 +467,10 @@ orbiq_status_t Drama3Weights::upload_linear_weight(
         return ORBIQ_ERR_UNSUPPORTED;
     }
 
-    // Quantized Q4_KWT_L16 / Q2_KWT_V4_W3 / Q2_KWT_ALU_F12: upload raw & GPU warp-tile repack.
+    // Quantized Q4_KWT_L16 / Q2_KWT_ALU_F12: upload raw & GPU warp-tile repack.
     if (tv->codec_id == OMOE_CODEC_Q4_KWT_L16) {
         out.lut = q4_lut_;
         out.lut.gamma = tv->gamma;
-    } else if (tv->codec_id == OMOE_CODEC_Q2_KWT_V4_W3) {
-        out.lut = cuda::CodecLutDevice::for_v4_w3(
-            d_lut_v4_.ptr(), static_cast<uint32_t>(d_lut_v4_.size()),
-            tv->metadata.n_states, tv->metadata.tr_mask, tv->metadata.w_shift, tv->gamma);
     } else if (tv->codec_id == OMOE_CODEC_Q2_KWT_ALU_F12) {
         out.lut = cuda::CodecLutDevice::for_alu_f12(
             tv->gamma, tv->metadata.trellis_l ? tv->metadata.trellis_l : 16u,
@@ -613,14 +608,7 @@ orbiq_status_t Drama3Weights::load(
 
     // 1. Upload universal codec LUT tables from `.omoe`
     for (const auto& ct : reader.codec_tables()) {
-        if (ct.codec_id == OMOE_CODEC_Q2_KWT_V4_W3 && ct.data.data && ct.data.size > 0u) {
-            if (d_lut_v4_.allocate(driver, ct.data.size) != ORBIQ_OK ||
-                d_lut_v4_.copy_from_host(ct.data.data, ct.data.size) != ORBIQ_OK) {
-                set_err(err_out, "Drama3Weights: failed uploading Q2_KWT_V4_W3 LUT");
-                reset();
-                return ORBIQ_ERR_CUDA;
-            }
-        } else if (ct.codec_id == OMOE_CODEC_Q4_KWT_L16 && ct.data.data && ct.data.size > 0u) {
+        if (ct.codec_id == OMOE_CODEC_Q4_KWT_L16 && ct.data.data && ct.data.size > 0u) {
             if (d_lut_q4_.allocate(driver, ct.data.size) != ORBIQ_OK ||
                 d_lut_q4_.copy_from_host(ct.data.data, ct.data.size) != ORBIQ_OK) {
                 set_err(err_out, "Drama3Weights: failed uploading Q4_KWT_L16 LUT");
@@ -747,11 +735,7 @@ orbiq_status_t Drama3Weights::load(
             ly.routed_rht_mode  = e0_g->rht_mode;
             ly.routed_in_seed   = e0_g->rht_seed;
             ly.routed_down_seed = e0_d->rht_seed;
-            if (ly.routed_codec == OMOE_CODEC_Q2_KWT_V4_W3) {
-                ly.routed_lut = cuda::CodecLutDevice::for_v4_w3(
-                    d_lut_v4_.ptr(), static_cast<uint32_t>(d_lut_v4_.size()),
-                    e0_g->metadata.n_states, e0_g->metadata.tr_mask, e0_g->metadata.w_shift, e0_g->gamma);
-            } else if (ly.routed_codec == OMOE_CODEC_Q2_KWT_ALU_F12) {
+            if (ly.routed_codec == OMOE_CODEC_Q2_KWT_ALU_F12) {
                 ly.routed_lut = cuda::CodecLutDevice::for_alu_f12(
                     e0_g->gamma,
                     e0_g->metadata.trellis_l ? e0_g->metadata.trellis_l : 16u,

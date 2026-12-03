@@ -11,23 +11,6 @@ inline bool is_power_of_two(uint32_t v) noexcept {
     return v > 0u && (v & (v - 1u)) == 0u;
 }
 
-inline void resolve_v4_w3_params(const CodecLutDevice& lut, uint32_t& tr_mask, uint32_t& w_shift) noexcept {
-    if (lut.tr_mask != 0u) {
-        tr_mask = lut.tr_mask;
-        w_shift = lut.w_shift;
-        return;
-    }
-    const uint32_t s = (lut.n_states != 0u) ? lut.n_states : 1024u;
-    tr_mask = 32u * s - 1u;
-    uint32_t log2_s = 0u;
-    uint32_t tmp = s;
-    while (tmp > 1u) {
-        tmp >>= 1u;
-        ++log2_s;
-    }
-    w_shift = (log2_s >= 5u) ? (log2_s - 5u) : 0u;
-}
-
 inline void resolve_alu_params(
     omoe_codec_id_t codec,
     const CodecLutDevice& lut,
@@ -57,8 +40,7 @@ inline void resolve_alu_params(
 }
 
 inline bool is_q2_codec(omoe_codec_id_t codec) noexcept {
-    return codec == OMOE_CODEC_Q2_KWT_V4_W3 ||
-           codec == OMOE_CODEC_Q2_KWT_ALU_F12 ||
+    return codec == OMOE_CODEC_Q2_KWT_ALU_F12 ||
            codec == OMOE_CODEC_Q2_KWT_ALU_IH2;
 }
 
@@ -601,17 +583,6 @@ orbiq_status_t CudaCodecBackend::dense_gemv(
     float gamma = lut.gamma;
     const uint32_t gx = (M + 31u) >> 5u;
 
-    if (codec == OMOE_CODEC_Q2_KWT_V4_W3) {
-        if (!lut.ptr) return fail(ORBIQ_ERR_INVALID_ARG, "Q2_KWT_V4_W3 requires non-null LUT device ptr");
-        FunctionHandle fn = require_kernel("gemv_dense_v4_w3");
-        if (!fn) return ORBIQ_ERR_NOT_FOUND;
-        uint32_t tr_mask = 0u, w_shift = 0u;
-        resolve_v4_w3_params(lut, tr_mask, w_shift);
-        DevicePtr lut_ptr = lut.ptr;
-        void* args[] = {&w_tiles, &scales, &lut_ptr, &xi8, &xsc, &y_f32, &M, &K, &gamma, &tr_mask, &w_shift};
-        return driver_->launch_kernel(fn, gx, 1u, 1u, 256u, 1u, 1u, 0u, stream, args);
-    }
-
     // Q2_KWT_ALU_F12 or Q2_KWT_ALU_IH2
     bool is_fast_f12 = false, is_fast_ih2 = false;
     uint32_t tr_mask = 0u, fold_sh = 0u, use_f12 = 0u, is_ih4 = 0u;
@@ -703,20 +674,6 @@ orbiq_status_t CudaCodecBackend::dense_gemm(
     float gamma = lut.gamma;
     const uint32_t gx = (M + 127u) >> 7u;
     const uint32_t gy = (N_tokens + 7u) >> 3u;
-
-    if (codec == OMOE_CODEC_Q2_KWT_V4_W3) {
-        if (!lut.ptr) return fail(ORBIQ_ERR_INVALID_ARG, "Q2_KWT_V4_W3 GEMM requires non-null LUT");
-        FunctionHandle fn = require_kernel("gemm_dense_v4_w3");
-        if (!fn) return ORBIQ_ERR_NOT_FOUND;
-        uint32_t tr_mask = 0u, w_shift = 0u;
-        resolve_v4_w3_params(lut, tr_mask, w_shift);
-        DevicePtr lut_ptr = lut.ptr;
-        void* args[] = {
-            &w_tiles, &scales, &lut_ptr, &xi8, &xsc, &Y_batch_f32,
-            &N_tokens, &M, &K, &gamma, &tr_mask, &w_shift
-        };
-        return driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
-    }
 
     bool is_fast_f12 = false, is_fast_ih2 = false;
     uint32_t tr_mask = 0u, fold_sh = 0u, use_f12 = 0u, is_ih4 = 0u;
@@ -843,20 +800,6 @@ orbiq_status_t CudaCodecBackend::moe_gate_up_swiglu_dev(
     }
     float gamma = lut.gamma;
 
-    if (codec == OMOE_CODEC_Q2_KWT_V4_W3) {
-        if (!lut.ptr) return fail(ORBIQ_ERR_INVALID_ARG, "Q2_KWT_V4_W3 MoE requires non-null LUT");
-        FunctionHandle fn = require_kernel("moe_gu_v4_w3_dev");
-        if (!fn) return ORBIQ_ERR_NOT_FOUND;
-        uint32_t tr_mask = 0u, w_shift = 0u;
-        resolve_v4_w3_params(lut, tr_mask, w_shift);
-        DevicePtr lut_ptr = lut.ptr;
-        void* args[] = {
-            &d_layer_table, &d_topk_ids_i32, &lut_ptr, &x_data, &x_scales, &h_out_f32,
-            &batch_size, &top_k, &inter_stride, &in_dim, &gamma, &tr_mask, &w_shift
-        };
-        return driver_->launch_kernel(fn, gx, gy, 1u, 256u, 1u, 1u, 0u, stream, args);
-    }
-
     if (codec == OMOE_CODEC_Q2_KWT_ALU_F12 || codec == OMOE_CODEC_Q2_KWT_ALU_IH2) {
         bool is_fast_f12 = false, is_fast_ih2 = false;
         uint32_t tr_mask = 0u, fold_sh = 0u, use_f12 = 0u, is_ih4 = 0u;
@@ -926,20 +869,6 @@ orbiq_status_t CudaCodecBackend::moe_down_reduce_dev(
         return fail(ORBIQ_ERR_INVALID_ARG, "Q2 moe_down_reduce_dev requires h_scales");
     }
     float gamma = lut.gamma;
-
-    if (codec == OMOE_CODEC_Q2_KWT_V4_W3) {
-        if (!lut.ptr) return fail(ORBIQ_ERR_INVALID_ARG, "Q2_KWT_V4_W3 MoE down requires non-null LUT");
-        FunctionHandle fn = require_kernel("moe_dn_v4_w3_dev");
-        if (!fn) return ORBIQ_ERR_NOT_FOUND;
-        uint32_t tr_mask = 0u, w_shift = 0u;
-        resolve_v4_w3_params(lut, tr_mask, w_shift);
-        DevicePtr lut_ptr = lut.ptr;
-        void* args[] = {
-            &d_layer_table, &d_topk_ids_i32, &d_topk_w_f32, &lut_ptr, &h_data, &h_scales, &y_out_f32,
-            &batch_size, &top_k, &out_dim, &inter_stride, &gamma, &tr_mask, &w_shift
-        };
-        return driver_->launch_kernel(fn, gx, gy, 1u, 256u, 1u, 1u, 0u, stream, args);
-    }
 
     if (codec == OMOE_CODEC_Q2_KWT_ALU_F12 || codec == OMOE_CODEC_Q2_KWT_ALU_IH2) {
         bool is_fast_f12 = false, is_fast_ih2 = false;

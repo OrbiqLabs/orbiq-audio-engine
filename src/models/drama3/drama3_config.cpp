@@ -183,7 +183,6 @@ orbiq_status_t Drama3Config::load_from_bundle(
         const auto& meta = hdr.model_metadata;
         if (const auto* v = meta.find("architecture"); v && v->is_string())           out.architecture = v->as_string();
         if (const auto* v = meta.find("release_profile"); v && v->is_string())        out.release_profile = v->as_string();
-        else if (out.moe_codec_id == OMOE_CODEC_Q2_KWT_V4_W3)                         out.release_profile = "q2-fast";
         else if (out.moe_codec_id == OMOE_CODEC_Q2_KWT_ALU_F12)                       out.release_profile = "q2-pro";
         else if (out.moe_codec_id == OMOE_CODEC_Q4_KWT_L16)                           out.release_profile = "q4-studio";
 

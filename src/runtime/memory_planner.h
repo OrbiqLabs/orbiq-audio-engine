@@ -29,7 +29,7 @@ struct ModelMemoryFootprint {
     uint32_t        default_max_seq_len       = 2048u;
     uint32_t        hidden_size               = 2048u;
     uint32_t        moe_intermediate_size     = 512u;
-    omoe_codec_id_t default_moe_codec         = OMOE_CODEC_Q2_KWT_V4_W3;
+    omoe_codec_id_t default_moe_codec         = OMOE_CODEC_Q2_KWT_ALU_F12;
 
     // Inspect an open `.omoe` v1 container to compute exact byte footprints.
     static ModelMemoryFootprint analyze(

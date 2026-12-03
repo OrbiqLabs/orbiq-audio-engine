@@ -22,27 +22,29 @@ Standalone C++20 and CUDA inference runtime for `.omoe` v1 quantized Sparse-MoE 
 ## Overview
 
 - **Native `.omoe` + DAC execution:** Memory-maps `.omoe` v1 weights (`OmoeReader` with CRC32 and SHA-256 checks) and loads `codec.pth` directly in C++20 (`TorchZipReader`).
-- **Embedded AOT-PTX CUDA kernels:** All 9 `.cu` modules under [`cuda/`](./cuda/) are self-contained and compiled ahead of time for `compute_75` through `compute_90` (`fast_math = false`, 87/87 kernels verified with 0 bytes of local register spill).
+- **Embedded AOT-PTX CUDA kernels:** All 8 `.cu` modules under [`cuda/`](./cuda/) are self-contained and compiled ahead of time for `compute_75` through `compute_90` (`fast_math = false`, 83/83 kernels verified with 0 bytes of local register spill).
 - **Adaptive VRAM tiering:**
   - **Tier H (6–10 GB VRAM):** Keeps dense layers, MTP heads, and the FP16 DAC decoder (404 MiB) in VRAM, caches ~2,900 active experts on GPU, and overlaps cache-miss DMA from system RAM with shared-expert compute.
-  - **Tier M (12–16 GB VRAM):** Keeps all 9.68 GiB of `Q2-Pro` or `Q2-Fast` weights resident in VRAM with CUDA Graph replay (`B <= 4`).
+  - **Tier M (12–16 GB VRAM):** Keeps all 9.68 GiB of `Q2-Pro` weights resident in VRAM with CUDA Graph replay (`B <= 4`).
   - **Tier S (24 GB+ VRAM):** Full VRAM residency for larger batch sizes (`B <= 8`) and upcoming 4-bit studio models.
 - **Causal audio streaming:** Runs the 40-layer hybrid DeltaNet/Attention/MoE backbone and 13-layer acoustic MTP alongside a dedicated CUDA stream for 44.1 kHz DAC decoding, with prefix caching for repeated voice references (`13.9×–16.7×` faster prefill) and clean mid-stream cancellation.
 - **Interfaces:** Python SDK with HuggingFace Hub downloads, CLI (`orbiq-cli`), OpenAI-compatible HTTP server (`orbiq-server`), benchmarking tool (`orbiq-bench`), and a C11 shared library (`orbiq_engine.dll` / `liborbiq_engine.so`).
 
 ## Measured Performance (RTX 2060 6 GB, Tier H)
 
-| Metric | [`drama-3-Orbiq-Q2-Pro`](https://huggingface.co/OrbiqProject/drama-3-Orbiq-Q2-Pro) | [`drama-3-Orbiq-Q2-Fast`](https://huggingface.co/OrbiqProject/drama-3-Orbiq-Q2-Fast) |
-|---|---:|---:|
-| MoE codec | `Q2_KWT_ALU_F12` (lookup-free) | `Q2_KWT_V4_W3` (4 KB LUT) |
-| Model size (`model.omoe`) | 9.68 GiB (31,525 tensors) | 9.68 GiB (31,525 tensors) |
-| Peak VRAM (6 GB WDDM) | 4,220 MiB | 4,186 MiB |
-| Warm decode speed (64 frames) | 29.01 tok/s (1.35× RT) | 18.23 tok/s (0.85× RT) |
-| Expert GEMV (`512×2048`, `N=1`, L2-cold) | 14.34 µs | 13.12 µs |
-| Expert GEMM (`512×2048`, `N=32`, L2-cold) | 53.25 µs | 46.82 µs |
-| Causal FP16 DAC decoder | 404.4 MiB VRAM (33.4× RT) | 404.4 MiB VRAM (33.4× RT) |
+| Metric | [`drama-3-Orbiq-Q2-Pro`](https://huggingface.co/OrbiqProject/drama-3-Orbiq-Q2-Pro) |
+|---|---:|
+| MoE codec | `Q2_KWT_ALU_F12` (`L16_FSH5`, lookup-free) |
+| Dense codec | `Q4_KWT_L16` (`V1_L16_WEYL_EM`) |
+| Model size (`model.omoe`) | 9.68 GiB (31,525 tensors) |
+| Peak VRAM (6 GB WDDM) | 4,408 MiB |
+| Warm decode speed (64 frames, real speech `RMS=0.129`) | 16.58 tok/s (0.77× RT) staging / 16.75 tok/s (0.78× RT) UVA |
+| Expert GEMV (`512×2048`, `N=1`, L2-cold) | 14.53 µs |
+| Expert GEMM (`512×2048`, `N=32`, L2-cold) | 53.15 µs |
+| Dense Q4 GEMV (`2048×4096`, `N=1`, L2-cold) | 79.90 µs |
+| Causal FP16 DAC decoder | 404.4 MiB VRAM (33.4× RT) |
 
-*`audio_rtf = audio_duration_s / decode_s` (`>= 1.0×` is faster than real-time). Full cold/warm telemetry, clocks, temperatures, and audio checks are in [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md).*
+*`audio_rtf = audio_duration_s / decode_s` (`>= 1.0×` is faster than real-time). On 6 GB GPUs (`Tier H`), steady-state speed is PCIe expert-cache bound (~68% LRU hit across 2,911 of 10,240 experts); 12 GB+ GPUs (`Tier M`) keep all 9.68 GiB resident in VRAM with CUDA Graphs. Full cold/warm telemetry, clocks, temperatures, and audio checks are in [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md).*
 
 ## Quickstart
 
@@ -180,7 +182,7 @@ ctest --test-dir build --output-on-failure -j1
 
 ## Documentation
 
-- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md): Layered C++20 design, 87-kernel AOT-PTX layout, VRAM tiering, LRU cache, and CUDA Graphs.
+- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md): Layered C++20 design, 83-kernel AOT-PTX layout, VRAM tiering, LRU cache, and CUDA Graphs.
 - [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md): Verbatim RTX 2060 micro-benchmarks, cold/warm E2E runs, and audio verification metrics.
 - [`include/orbiq/engine.h`](./include/orbiq/engine.h) & [`include/orbiq/omoe_format.h`](./include/orbiq/omoe_format.h): Public C11 API and `.omoe` v1 binary definitions.
 

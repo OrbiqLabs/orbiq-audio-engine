@@ -27,10 +27,9 @@ void check(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) check(static_cast<bool>(expr), #expr, __LINE__)
 
-constexpr const char* kQ2FastOmoe = "E:/orbiq-moe-builds/release_drama3_q2_fast/model.omoe";
-constexpr const char* kQ2ProOmoe  = "E:/orbiq-moe-builds/release_drama3_q2_pro/model.omoe";
-constexpr const char* kCodecPth   = "E:/orbiq-moe-builds/release_drama3_q2_fast/codec.pth";
-constexpr const char* kTokJson    = "E:/orbiq-moe-builds/release_drama3_q2_fast/tokenizer.json";
+constexpr const char* kQ2ProOmoe  = "E:/Orbiq/models/drama-3-Orbiq-Q2-Pro/model.omoe";
+constexpr const char* kCodecPth   = "E:/Orbiq/models/drama-3-Orbiq-Q2-Pro/codec.pth";
+constexpr const char* kTokJson    = "E:/Orbiq/models/drama-3-Orbiq-Q2-Pro/tokenizer.json";
 
 void write_bytes_file(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
@@ -84,69 +83,44 @@ std::vector<uint8_t> build_synthetic_valid_omoe(std::vector<uint8_t> payload_byt
     return out;
 }
 
-void test_real_omoe_q2_fast_and_pro() {
+void test_real_omoe_q2_pro() {
     using orbiq::format::OmoeReader;
 
-    // 1. Real q2-fast bundle (31,525 tensors, 2 LUTs 4096 B each, L0 zero_skip=true)
-    OmoeReader fast;
-    std::string err;
-    CHECK(fast.open(kQ2FastOmoe, &err) == ORBIQ_OK);
-    CHECK(fast.is_open());
-    CHECK(fast.tensor_count() == 31525u);
-    CHECK(fast.header().format_version == 1u);
-    CHECK((fast.header().flags & OMOE_FLAG_HAS_ZERO_MASK) != 0u);
-    CHECK(fast.header().default_moe_codec == "Q2_KWT_V4_W3");
-    CHECK(fast.header().shared_expert_codec == "Q4_KWT_L16");
-    CHECK(fast.verify_header(&err) == ORBIQ_OK);
-
-    CHECK(fast.codec_tables().size() == 2u);
-    const auto* v4_lut = fast.codec_table(OMOE_CODEC_Q2_KWT_V4_W3, "S1024");
-    const auto* q4_lut = fast.codec_table(OMOE_CODEC_Q4_KWT_L16, "V1_L16_WEYL_EM");
-    CHECK(v4_lut != nullptr && v4_lut->nbytes == 4096u && v4_lut->data.size == 4096u);
-    CHECK(q4_lut != nullptr && q4_lut->nbytes == 4096u && q4_lut->data.size == 4096u);
-    CHECK(fast.verify_codec_tables_sha256(&err) == ORBIQ_OK);
-
-    const auto* l0e0_gate = fast.find_tensor("layers.0.mlp.experts.0.gate_proj");
-    CHECK(l0e0_gate != nullptr);
-    if (l0e0_gate) {
-        CHECK(l0e0_gate->codec_id == OMOE_CODEC_Q2_KWT_V4_W3);
-        CHECK(l0e0_gate->metadata.zero_skip == true);
-        CHECK(l0e0_gate->metadata.n_active == 232u);
-        CHECK(l0e0_gate->metadata.down_padded_k == 256u);
-        CHECK(l0e0_gate->metadata.n_states == 1024u);
-        CHECK(l0e0_gate->metadata.tr_mask == 32767u);
-        CHECK(l0e0_gate->metadata.w_shift == 5u);
-        CHECK(l0e0_gate->extra_nbytes == 64u && l0e0_gate->extra.size == 64u);
-        CHECK(l0e0_gate->rht_seed == 6741819538770190798ULL);
-        CHECK(fast.verify_tensor_sha256(*l0e0_gate, &err) == ORBIQ_OK);
-    }
-
-    // Spot-check SHA-256 across first, middle, and last tensors in q2-fast.
-    CHECK(fast.verify_tensor_sha256(fast.tensors().front(), &err) == ORBIQ_OK);
-    CHECK(fast.verify_tensor_sha256(fast.tensors()[fast.tensor_count() / 2u], &err) == ORBIQ_OK);
-    CHECK(fast.verify_tensor_sha256(fast.tensors().back(), &err) == ORBIQ_OK);
-
-    // 2. Real q2-pro bundle (31,525 tensors, Q2_KWT_ALU_F12 0 B LUT + Q4_KWT_L16 4096 B LUT)
+    // Real q2-pro bundle (31,525 tensors, Q2_KWT_ALU_F12 0 B LUT + Q4_KWT_L16 4096 B LUT, L0 zero_skip=true)
     OmoeReader pro;
+    std::string err;
     CHECK(pro.open(kQ2ProOmoe, &err) == ORBIQ_OK);
     CHECK(pro.is_open());
     CHECK(pro.tensor_count() == 31525u);
+    CHECK(pro.header().format_version == 1u);
+    CHECK((pro.header().flags & OMOE_FLAG_HAS_ZERO_MASK) != 0u);
     CHECK(pro.header().default_moe_codec == "Q2_KWT_ALU_F12");
+    CHECK(pro.header().shared_expert_codec == "Q4_KWT_L16");
     CHECK(pro.verify_header(&err) == ORBIQ_OK);
     CHECK(pro.verify_codec_tables_sha256(&err) == ORBIQ_OK);
 
     const auto* alu_lut = pro.codec_table(OMOE_CODEC_Q2_KWT_ALU_F12, "L16_FSH5");
+    const auto* q4_lut  = pro.codec_table(OMOE_CODEC_Q4_KWT_L16, "V1_L16_WEYL_EM");
     CHECK(alu_lut != nullptr && alu_lut->nbytes == 0u && alu_lut->data.empty());
+    CHECK(q4_lut != nullptr && q4_lut->nbytes == 4096u && q4_lut->data.size == 4096u);
+
     const auto* pro_l0e0 = pro.find_tensor("layers.0.mlp.experts.0.gate_proj");
     CHECK(pro_l0e0 != nullptr);
     if (pro_l0e0) {
         CHECK(pro_l0e0->codec_id == OMOE_CODEC_Q2_KWT_ALU_F12);
         CHECK(pro_l0e0->metadata.zero_skip == true);
+        CHECK(pro_l0e0->metadata.n_active == 232u);
+        CHECK(pro_l0e0->metadata.down_padded_k == 256u);
         CHECK(pro_l0e0->metadata.trellis_l == 16u);
         CHECK(pro_l0e0->metadata.fold_sh == 5u);
         CHECK(pro_l0e0->metadata.bias == 30u);
+        CHECK(pro_l0e0->extra_nbytes == 64u && pro_l0e0->extra.size == 64u);
+        CHECK(pro_l0e0->rht_seed == 6741819538770190798ULL);
         CHECK(pro.verify_tensor_sha256(*pro_l0e0, &err) == ORBIQ_OK);
     }
+    CHECK(pro.verify_tensor_sha256(pro.tensors().front(), &err) == ORBIQ_OK);
+    CHECK(pro.verify_tensor_sha256(pro.tensors()[pro.tensor_count() / 2u], &err) == ORBIQ_OK);
+
     // Verify move semantics leave moved-from OmoeReader cleanly closed & empty.
     OmoeReader pro_moved = std::move(pro);
     CHECK(!pro.is_open());
@@ -608,7 +582,7 @@ void test_review_focus_5_bpe_and_drama3_prompt() {
 } // namespace
 
 int main() {
-    test_real_omoe_q2_fast_and_pro();
+    test_real_omoe_q2_pro();
     test_review_focus_1_corrupt_and_missing();
     test_real_codec_pth_torch_zip();
     test_review_focus_5_bpe_and_drama3_prompt();
@@ -617,6 +591,6 @@ int main() {
         std::fprintf(stderr, "FAILED: %d assertions failed in test_format_and_tok\n", g_failures);
         return 1;
     }
-    std::printf("PASS: test_format_and_tok (G1-FORMAT green: q2-fast, q2-pro, codec.pth, HF BPE parity)\n");
+    std::printf("PASS: test_format_and_tok (G1-FORMAT green: q2-pro, codec.pth, HF BPE parity)\n");
     return 0;
 }

@@ -2,7 +2,7 @@
 
 Example:
     >>> from orbiq_engine import OrbiqEngine
-    >>> with OrbiqEngine.from_pretrained("OrbiqProject/drama-3-Orbiq-Q2-Fast") as eng:
+    >>> with OrbiqEngine.from_pretrained("OrbiqProject/drama-3-Orbiq-Q2-Pro") as eng:
     ...     wav_bytes, telemetry = eng.synthesize_wav("Hello from Orbiq Engine!")
 """
 

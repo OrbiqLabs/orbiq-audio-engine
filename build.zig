@@ -120,7 +120,6 @@ const PtxModuleSpec = struct {
 const committed_ptx_modules = [_]PtxModuleSpec{
     .{ .name = "rht", .path = "cuda/rht.cu" },
     .{ .name = "repack", .path = "cuda/repack.cu" },
-    .{ .name = "codec_v4_w3", .path = "cuda/codec_v4_w3.cu" },
     .{ .name = "codec_alu_f12", .path = "cuda/codec_alu_f12.cu" },
     .{ .name = "codec_q4_l16", .path = "cuda/codec_q4_l16.cu" },
     .{ .name = "ops_norm_rope_sample", .path = "cuda/ops_norm_rope_sample.cu" },
@@ -265,7 +264,7 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib_cuda_base);
 
-    // Layer 2B: `.omoe` v1 Codec Backend (V4_W3, ALU_F12, Q4_L16, RAW FP16)
+    // Layer 2B: `.omoe` v1 Codec Backend (ALU_F12, Q4_L16, RAW FP16)
     const cuda_codecs_mod = makeCppModule(b, target, optimize);
     cuda_codecs_mod.addCSourceFiles(.{ .files = &cuda_codecs_srcs, .flags = &cpp_flags });
     cuda_codecs_mod.linkLibrary(lib_cuda_base);
@@ -577,7 +576,7 @@ pub fn build(b: *std.Build) void {
     test_api_step.dependOn(&run_test_api.step);
 
     // Task 10 tests: `zig build test-e2e` (Gate G4-E2E-DRAMA3 dual-bundle regression)
-    const test_e2e_step = b.step("test-e2e", "Build and run G4-E2E-DRAMA3 dual-bundle (q2-fast & q2-pro) C11 ABI E2E tests");
+    const test_e2e_step = b.step("test-e2e", "Build and run G4-E2E-DRAMA3 (q2-pro) C11 ABI E2E tests");
     const e2e_test_mod = makeCppModule(b, target, optimize);
     e2e_test_mod.addCSourceFile(.{ .file = b.path("tests/test_e2e_drama3.cpp"), .flags = &cpp_shared_use_flags });
     e2e_test_mod.linkLibrary(lib_engine);

@@ -42,10 +42,10 @@ struct Drama3Config {
 
     // Model identity & quantization profile
     std::string     architecture        = "FishOmniModel";
-    std::string     release_profile     = "q2-fast";
-    std::string     default_moe_codec   = "Q2_KWT_V4_W3";
+    std::string     release_profile     = "q2-pro";
+    std::string     default_moe_codec   = "Q2_KWT_ALU_F12";
     std::string     shared_expert_codec = "Q4_KWT_L16";
-    omoe_codec_id_t moe_codec_id        = OMOE_CODEC_Q2_KWT_V4_W3;
+    omoe_codec_id_t moe_codec_id        = OMOE_CODEC_Q2_KWT_ALU_F12;
     omoe_codec_id_t shared_codec_id     = OMOE_CODEC_Q4_KWT_L16;
 
     // Backbone dimensions (defaults match Fish Drama-3-35B)

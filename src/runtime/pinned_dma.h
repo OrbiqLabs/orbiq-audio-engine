@@ -20,7 +20,7 @@ namespace orbiq::runtime {
 struct ExpertHostDesc {
     uint32_t        layer_idx     = 0u;
     uint32_t        expert_idx    = 0u;
-    omoe_codec_id_t codec_id      = OMOE_CODEC_Q2_KWT_V4_W3;
+    omoe_codec_id_t codec_id      = OMOE_CODEC_Q2_KWT_ALU_F12;
     uint32_t        m_inter       = 0u;
     uint32_t        k_hidden      = 0u;
     uint32_t        n_active      = 0u;

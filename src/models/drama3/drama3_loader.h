@@ -76,7 +76,7 @@ struct Drama3BackboneLayer {
     Drama3LinearWeight   moe_shared_w2;
 
     bool                 has_routed_moe   = false;
-    omoe_codec_id_t      routed_codec     = OMOE_CODEC_Q2_KWT_V4_W3;
+    omoe_codec_id_t      routed_codec     = OMOE_CODEC_Q2_KWT_ALU_F12;
     omoe_rht_mode_t      routed_rht_mode  = OMOE_RHT_FULL;
     uint64_t             routed_in_seed   = 0ULL;
     uint64_t             routed_down_seed = 0ULL;
@@ -113,7 +113,7 @@ struct Drama3MtpLayer {
 };
 
 // Owns all pinned-core GPU weights, codec LUTs, host mmap embedding views, and
-// routed-expert slot layout for Fish Drama-3 (q2-fast, q2-pro, and q4-studio).
+// routed-expert slot layout for Fish Drama-3 (q2-pro and q4-studio).
 class Drama3Weights {
 public:
     Drama3Weights() = default;
@@ -225,7 +225,6 @@ private:
     size_t                            slab_cursor_       = 0u;
     size_t                            core_vram_bytes_   = 0u;
 
-    cuda::DeviceBuffer                d_lut_v4_;
     cuda::DeviceBuffer                d_lut_q4_;
     const uint16_t*                   h_lut_q4_          = nullptr;
     cuda::CodecLutDevice              q4_lut_{};
