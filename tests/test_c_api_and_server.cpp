@@ -154,13 +154,15 @@ uint16_t read_u16_le(const uint8_t* p) noexcept {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8u);
 }
 
-uint64_t query_free_vram_bytes() {
+bool query_free_vram_bytes(uint64_t& out_free) {
+    out_free = 0ULL;
     orbiq::cuda::CudaDriver drv;
     std::string err;
-    if (drv.open(0, &err) != ORBIQ_OK) return 0ULL;
+    if (drv.open(0, &err) != ORBIQ_OK) return false;
     uint64_t free_b = 0ULL, total_b = 0ULL;
-    if (drv.mem_get_info(&free_b, &total_b) != ORBIQ_OK) return 0ULL;
-    return free_b;
+    if (drv.mem_get_info(&free_b, &total_b) != ORBIQ_OK) return false;
+    out_free = free_b;
+    return true;
 }
 
 void test_offline_c_api_and_base64() {
@@ -266,8 +268,8 @@ void test_live_c_api_and_http_server() {
               std::string("Warmup TTS failed: ") + orbiq_engine_last_error(engine));
     }
 
-    const uint64_t vram_free_before = query_free_vram_bytes();
-    CHECK(vram_free_before > 0ULL, "Failed to query free VRAM");
+    uint64_t vram_free_before = 0ULL;
+    CHECK(query_free_vram_bytes(vram_free_before), "Failed to query free VRAM via cuMemGetInfo");
     orbiq_model_info_t info_before_cancel{};
     info_before_cancel.struct_size = sizeof(orbiq_model_info_t);
     CHECK(orbiq_engine_inspect(engine, &info_before_cancel) == ORBIQ_OK, "inspect before cancel failed");
@@ -295,7 +297,8 @@ void test_live_c_api_and_http_server() {
         CHECK(cb_hits == 1, "Cancel callback should stop immediately after returning 1");
     }
 
-    const uint64_t vram_free_after_cancel = query_free_vram_bytes();
+    uint64_t vram_free_after_cancel = 0ULL;
+    CHECK(query_free_vram_bytes(vram_free_after_cancel), "Failed to query free VRAM after cancel");
     orbiq_model_info_t info_after_cancel{};
     info_after_cancel.struct_size = sizeof(orbiq_model_info_t);
     CHECK(orbiq_engine_inspect(engine, &info_after_cancel) == ORBIQ_OK, "inspect after cancel failed");
@@ -452,7 +455,8 @@ void test_live_c_api_and_http_server() {
                   std::memcmp(follow.body.data(), "RIFF", 4u) == 0,
               "Post-disconnect follow-up WAV request failed");
 
-        const uint64_t vram_free_after_http = query_free_vram_bytes();
+        uint64_t vram_free_after_http = 0ULL;
+        CHECK(query_free_vram_bytes(vram_free_after_http), "Failed to query free VRAM after HTTP cancel");
         orbiq_model_info_t info_after_http{};
         info_after_http.struct_size = sizeof(orbiq_model_info_t);
         (void)orbiq_engine_inspect(engine, &info_after_http);
