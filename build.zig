@@ -30,6 +30,16 @@ const core_srcs = [_][]const u8{
     "src/core/mmap_file.cpp",
 };
 
+const format_srcs = [_][]const u8{
+    "src/format/omoe_reader.cpp",
+    "src/format/torch_zip_reader.cpp",
+};
+
+const tokenizer_srcs = [_][]const u8{
+    "src/tokenizer/bpe_tokenizer.cpp",
+    "src/tokenizer/drama3_prompt.cpp",
+};
+
 fn addIncludeDirs(b: *std.Build, mod: *std.Build.Module) void {
     for (include_dirs) |dir| {
         mod.addIncludePath(b.path(dir));
@@ -83,6 +93,28 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib_core);
 
+    // Layer 1B: Weight container readers (`.omoe` v1 + `codec.pth` ZIP_STORED)
+    const format_mod = makeCppModule(b, target, optimize);
+    format_mod.addCSourceFiles(.{ .files = &format_srcs, .flags = &cpp_flags });
+    format_mod.linkLibrary(lib_core);
+    const lib_format = b.addLibrary(.{
+        .name = "orbiq_format",
+        .linkage = .static,
+        .root_module = format_mod,
+    });
+    b.installArtifact(lib_format);
+
+    // Layer 1C: Byte-Level BPE Tokenizer & Drama-3 Prompt Builder
+    const tok_mod = makeCppModule(b, target, optimize);
+    tok_mod.addCSourceFiles(.{ .files = &tokenizer_srcs, .flags = &cpp_flags });
+    tok_mod.linkLibrary(lib_core);
+    const lib_tokenizer = b.addLibrary(.{
+        .name = "orbiq_tokenizer",
+        .linkage = .static,
+        .root_module = tok_mod,
+    });
+    b.installArtifact(lib_tokenizer);
+
     // Install public C11 headers
     b.installDirectory(.{
         .source_dir = b.path("include/orbiq"),
@@ -111,4 +143,18 @@ pub fn build(b: *std.Build) void {
     });
     const run_test_c11 = b.addRunArtifact(exe_test_c11);
     test_core_step.dependOn(&run_test_c11.step);
+
+    // Task 2 tests: `zig build test-format` (Gate G1-FORMAT)
+    const test_format_step = b.step("test-format", "Build and run G1-FORMAT OmoeReader, TorchZipReader, and BPE tokenizer tests");
+    const fmt_test_mod = makeCppModule(b, target, optimize);
+    fmt_test_mod.addCSourceFile(.{ .file = b.path("tests/test_format_and_tok.cpp"), .flags = &cpp_flags });
+    fmt_test_mod.linkLibrary(lib_tokenizer);
+    fmt_test_mod.linkLibrary(lib_format);
+    fmt_test_mod.linkLibrary(lib_core);
+    const exe_test_fmt = b.addExecutable(.{
+        .name = "test_format_and_tok",
+        .root_module = fmt_test_mod,
+    });
+    const run_test_fmt = b.addRunArtifact(exe_test_fmt);
+    test_format_step.dependOn(&run_test_fmt.step);
 }
