@@ -1,0 +1,160 @@
+#ifndef ORBIQ_MODELS_DRAMA3_DRAMA3_PREFILL_H
+#define ORBIQ_MODELS_DRAMA3_DRAMA3_PREFILL_H
+
+#include "backend/cuda/cuda_codec_backend.h"
+#include "backend/cuda/cuda_driver.h"
+#include "backend/cuda/ops_dispatcher.h"
+#include "models/drama3/drama3_config.h"
+#include "models/drama3/drama3_loader.h"
+#include "orbiq/engine.h"
+#include "runtime/expert_lru_cache.h"
+#include "runtime/kv_gdn_pool.h"
+#include "runtime/pinned_dma.h"
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace orbiq::models::drama3 {
+
+// Pre-allocated bounded GPU + pinned-host scratch arena for zero-alloc decode & chunked prefill.
+struct Drama3Workspace {
+    uint32_t max_chunk = 0u;
+    uint32_t H         = 0u;
+    uint32_t K_topk    = 0u;
+
+    cuda::DeviceBuffer slab;
+    cuda::PinnedBuffer h_topk_ids_pinned; // [max_chunk * top_k] int32
+    cuda::PinnedBuffer h_sem_token_pinned; // [1] int32
+    cuda::PinnedBuffer h_mtp_codes_pinned; // [16] int32
+
+    // Host staging buffers (pre-sized once at load)
+    std::vector<float>    h_in_rows;      // [max_chunk * H]
+    std::vector<float>    h_unseen_rows;  // [max_chunk * H]
+    std::vector<uint16_t> h_mtp_emb_rows; // [max(16, max_chunk) * H]
+    std::vector<uint32_t> scratch_req_experts;
+
+    // Sub-allocated device pointers inside `slab` (256-byte aligned)
+    cuda::DevicePtr d_h             = 0ULL; // [max_chunk, H] f32
+    cuda::DevicePtr d_h_norm        = 0ULL; // [max_chunk, H] f32
+    cuda::DevicePtr d_h_final       = 0ULL; // [max_chunk, H] f32
+    cuda::DevicePtr d_last_h_final  = 0ULL; // [H] f32 (final row of last chunk)
+    cuda::DevicePtr d_tmp_h         = 0ULL; // [max_chunk, H] f32
+
+    cuda::DevicePtr d_qkv           = 0ULL; // [max_chunk, max_qkv_dim] f32
+    cuda::DevicePtr d_z             = 0ULL; // [max_chunk, max_y_dim] f32
+    cuda::DevicePtr d_k             = 0ULL; // [max_chunk, max_kv_dim] f32
+    cuda::DevicePtr d_v             = 0ULL; // [max_chunk, max_kv_dim] f32
+    cuda::DevicePtr d_a             = 0ULL; // [max_chunk, n_v] f32
+    cuda::DevicePtr d_b             = 0ULL; // [max_chunk, n_v] f32
+    cuda::DevicePtr d_attn_out      = 0ULL; // [max_chunk, max_y_dim] f32
+
+    cuda::DevicePtr d_router_logits = 0ULL; // [max_chunk, num_experts] f32
+    cuda::DevicePtr d_topk_ids      = 0ULL; // [max_chunk, top_k] i32
+    cuda::DevicePtr d_topk_w        = 0ULL; // [max_chunk, top_k] f32
+
+    cuda::DevicePtr d_shared_g      = 0ULL; // [max_chunk, sh_inter] f32
+    cuda::DevicePtr d_shared_u      = 0ULL; // [max_chunk, sh_inter] f32
+    cuda::DevicePtr d_shared_act    = 0ULL; // [max_chunk, sh_inter] f32
+
+    cuda::DevicePtr d_moe_x_f32     = 0ULL; // [max_chunk, H] f32 (Q4 rot / shared reuse)
+    cuda::DevicePtr d_moe_x_i8      = 0ULL; // [max_chunk, H] i8
+    cuda::DevicePtr d_moe_x_sc      = 0ULL; // [max_chunk, H/256] f32
+    cuda::DevicePtr d_moe_x_sum     = 0ULL; // [max_chunk, H/256] i32
+    cuda::DevicePtr d_moe_h_f32     = 0ULL; // [max_chunk * top_k, moe_inter] f32
+    cuda::DevicePtr d_moe_h_data    = 0ULL; // [max_chunk * top_k, moe_inter] f32 or i8
+    cuda::DevicePtr d_moe_h_sc      = 0ULL; // [max_chunk * top_k, moe_inter/256] f32
+    cuda::DevicePtr d_moe_h_sum     = 0ULL; // [max_chunk * top_k, moe_inter/256] i32
+
+    cuda::DevicePtr d_mtp_eh_cat    = 0ULL; // [max_chunk, 2 * H] f32
+    cuda::DevicePtr d_mtp_h_a       = 0ULL; // [max_chunk, H] f32
+    cuda::DevicePtr d_mtp_h_b       = 0ULL; // [max_chunk, H] f32
+    cuda::DevicePtr d_mtp_unseen    = 0ULL; // [max_chunk, H] f32
+    cuda::DevicePtr d_mtp_emb_rows  = 0ULL; // [max_chunk, H] u16
+    cuda::DevicePtr d_mtp_g         = 0ULL; // [max_chunk, mtp_inter] f32
+    cuda::DevicePtr d_mtp_u         = 0ULL; // [max_chunk, mtp_inter] f32
+    cuda::DevicePtr d_mtp_act       = 0ULL; // [max_chunk, mtp_inter] f32
+
+    cuda::DevicePtr d_sem_logits    = 0ULL; // [sem_head_rows] f32
+    cuda::DevicePtr d_mtp_logits    = 0ULL; // [res_vocab] f32
+    cuda::DevicePtr d_mtp_codes     = 0ULL; // [16] i32
+    cuda::DevicePtr d_sem_token     = 0ULL; // [1] i32
+    cuda::DevicePtr d_ras_ring      = 0ULL; // [64] i32
+    cuda::DevicePtr d_ras_hist_len  = 0ULL; // [1] i32
+    cuda::DevicePtr d_sem_rng       = 0ULL; // [1] u64
+    cuda::DevicePtr d_mtp_rng       = 0ULL; // [1] u64
+    cuda::DevicePtr d_slot_id_buf   = 0ULL; // [1] i32
+
+    cuda::CudaEvent topk_ready_ev;
+
+    orbiq_status_t init(
+        const cuda::CudaDriver& driver,
+        const Drama3Config&     cfg,
+        uint32_t                chunk_cap = 32u,
+        std::string*            err_out   = nullptr
+    );
+    void reset() noexcept;
+    size_t vram_bytes() const noexcept { return slab.size(); }
+};
+
+// Shared execution context passed into backbone & MTP helpers (non-owning references).
+struct Drama3ExecContext {
+    const Drama3Config&             cfg;
+    const Drama3Weights&            weights;
+    const cuda::CudaDriver&         driver;
+    cuda::CudaCodecBackend&         codec;
+    cuda::CudaOpsDispatcher&        ops;
+    runtime::KvGdnPool&             kv_pool;
+    runtime::PinnedExpertStore&     expert_store;
+    runtime::ExpertLruCache&        expert_cache;
+    runtime::AsyncExpertDma&        async_dma;
+    Drama3Workspace&                ws;
+    bool                            all_experts_resident = false;
+    uint32_t                        max_layers           = 0u; // 0 = all cfg.num_layers
+};
+
+// Dispatches a single linear weight (`B == 1` -> GEMV, `B > 1` -> GEMM).
+orbiq_status_t dispatch_linear(
+    cuda::CudaCodecBackend&   codec,
+    const Drama3LinearWeight& w,
+    cuda::DevicePtr           x_f32,
+    cuda::DevicePtr           y_f32,
+    uint32_t                  B,
+    cuda::StreamHandle        stream,
+    std::string*              err_out = nullptr
+);
+
+// Runs a single backbone decode step (`B = 1`) at `pos` for `slot_idx`.
+// Expects input hidden state already staged in `ws.d_h` and `kv_pool` pages + seq_len=`pos+1` ready.
+// Produces final RMS-normalized hidden state in `ws.d_last_h_final` (`[H]` f32).
+// When `ctx.all_experts_resident == true`, this entire call performs 0 host syncs (CUDA-Graph safe!).
+orbiq_status_t run_backbone_decode_step(
+    Drama3ExecContext& ctx,
+    uint32_t           slot_idx,
+    cuda::DevicePtr    d_seq_len_slot,
+    cuda::StreamHandle stream,
+    std::string*       err_out = nullptr
+);
+
+// Runs batched chunked prefill (chunk <= `ws.max_chunk`, e.g. 32) over prompt rows `[start_row, end_row)`.
+// - If `run_mtp_teacher_forcing == true`, also runs batched MTP prefill over rows that precede another row.
+// - If `force_token_by_token == true`, forces `chunk_size = 1` (used for batched-vs-sequential parity gate).
+// Writes final row's RMS-normalized hidden state into `ws.d_last_h_final`.
+orbiq_status_t run_backbone_prefill_range(
+    Drama3ExecContext& ctx,
+    uint32_t           slot_idx,
+    uint32_t           start_row,
+    uint32_t           end_row,
+    const int64_t*     pm_data,
+    uint32_t           pm_rows,
+    uint32_t           pm_cols,
+    bool               run_mtp_teacher_forcing,
+    bool               run_mtp_for_end_row,
+    bool               force_token_by_token,
+    cuda::StreamHandle stream,
+    std::string*       err_out = nullptr
+);
+
+} // namespace orbiq::models::drama3
+
+#endif // ORBIQ_MODELS_DRAMA3_DRAMA3_PREFILL_H
