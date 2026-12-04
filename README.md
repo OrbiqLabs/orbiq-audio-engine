@@ -51,6 +51,10 @@ The engine picks a tier from available VRAM.
 
 ## Quickstart
 
+### Prebuilt binaries
+
+[Releases](https://github.com/OrbiqLabs/orbiq-engine/releases) ship `orbiq-cli`, `orbiq-server`, `orbiq-bench`, the shared library and headers for Windows x64 (`.zip`) and Linux x64 (`.tar.gz`, glibc 2.28+). Unpack and run `bin/orbiq-cli` or `bin/orbiq-server`; the examples below use `./zig-out/bin/` for source builds. Weights are downloaded separately from [Hugging Face](https://huggingface.co/OrbiqProject/drama-3-OMOE).
+
 ### Python
 
 ```bash

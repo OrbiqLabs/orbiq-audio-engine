@@ -15,6 +15,11 @@ set(ORBIQ_NVRTC_DIR "" CACHE PATH "Directory containing build-time NVRTC shared 
 set(ORBIQ_PTX_ARCHES "compute_75,compute_80,compute_86,compute_89,compute_90"
     CACHE STRING "Comma-separated CUDA virtual architectures for AOT PTX")
 
+# Installed Linux executables find `liborbiq_engine.so` in `<prefix>/lib` from any working directory.
+if(UNIX AND NOT APPLE)
+    set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
+endif()
+
 if(MSVC)
     set(ORBIQ_CXX_FLAGS /O2 /W4 /WX /utf-8)
     set(ORBIQ_C11_FLAGS /O2 /W4 /WX /utf-8)

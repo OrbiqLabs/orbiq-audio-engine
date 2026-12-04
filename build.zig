@@ -150,6 +150,13 @@ fn makeCppModule(
     return mod;
 }
 
+// Let installed Linux executables find `liborbiq_engine.so` in `<prefix>/lib` from any working directory.
+fn addOriginRPath(mod: *std.Build.Module, target: std.Build.ResolvedTarget) void {
+    if (target.result.os.tag == .linux) {
+        mod.addRPathSpecial("$ORIGIN/../lib");
+    }
+}
+
 fn makeC11Module(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -367,6 +374,7 @@ pub fn build(b: *std.Build) void {
     cli_mod.addCSourceFile(.{ .file = b.path("src/apps/orbiq_cli.cpp"), .flags = &cpp_shared_use_flags });
     cli_mod.linkLibrary(lib_engine);
     cli_mod.linkLibrary(lib_core);
+    addOriginRPath(cli_mod, target);
     if (target.result.os.tag == .windows) {
         cli_mod.linkSystemLibrary("shell32", .{});
     }
@@ -381,6 +389,7 @@ pub fn build(b: *std.Build) void {
     server_mod.addCSourceFiles(.{ .files = &server_srcs, .flags = &cpp_shared_use_flags });
     server_mod.linkLibrary(lib_engine);
     server_mod.linkLibrary(lib_core);
+    addOriginRPath(server_mod, target);
     if (target.result.os.tag == .windows) {
         server_mod.linkSystemLibrary("ws2_32", .{});
         server_mod.linkSystemLibrary("shell32", .{});
@@ -397,6 +406,7 @@ pub fn build(b: *std.Build) void {
     const bench_mod = makeCppModule(b, target, optimize);
     bench_mod.addCSourceFile(.{ .file = b.path("src/apps/orbiq_bench.cpp"), .flags = &cpp_shared_use_flags });
     bench_mod.linkLibrary(lib_engine);
+    addOriginRPath(bench_mod, target);
     bench_mod.linkLibrary(lib_cuda_codecs);
     bench_mod.linkLibrary(lib_cuda_base);
     bench_mod.linkLibrary(lib_format);
