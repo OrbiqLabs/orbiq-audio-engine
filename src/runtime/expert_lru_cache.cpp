@@ -85,7 +85,7 @@ orbiq_status_t ExpertLruCache::init(
         return st;
     }
     h_table_ = static_cast<cuda::DeviceExpertSlot*>(h_table_pinned_.host_ptr());
-    std::memset(h_table_, 0, table_bytes);
+    std::memset(static_cast<void*>(h_table_), 0, table_bytes);
 
     expert_to_slot_.assign(total_experts, kInvalidSlot);
     uva_fallback_.clear();
