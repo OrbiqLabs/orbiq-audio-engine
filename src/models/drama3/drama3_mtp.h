@@ -2,6 +2,7 @@
 #define ORBIQ_MODELS_DRAMA3_DRAMA3_MTP_H
 
 #include "models/drama3/drama3_prefill.h"
+#include "runtime/cuda_graph_cache.h"
 
 #include <cstdint>
 #include <string>
@@ -39,10 +40,11 @@ orbiq_status_t run_mtp_decode_step(
     float              temperature,
     int32_t            top_k,
     float              top_p,
-    int32_t*           out_c_res,
-    const int32_t*     teacher_c_res,
-    cuda::StreamHandle stream,
-    std::string*       err_out = nullptr
+    int32_t*                 out_c_res,
+    const int32_t*           teacher_c_res,
+    cuda::StreamHandle       stream,
+    std::string*             err_out     = nullptr,
+    runtime::CudaGraphCache* graph_cache = nullptr
 );
 
 } // namespace orbiq::models::drama3

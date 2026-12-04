@@ -25,10 +25,11 @@ void rht256_quant_i8_sum_kernel(
     if (batch >= n_batch || b >= n_b256) return;
 
     const u32 lane = threadIdx.x & 31u;
-    const float* xr = x_in + (size_t)batch * k_dim + ((size_t)b << 8u) + (lane << 3u);
-    float v[8];
-    #pragma unroll
-    for (u32 i = 0u; i < 8u; ++i) v[i] = xr[i];
+    const float4* xr4 = reinterpret_cast<const float4*>(
+        x_in + (size_t)batch * k_dim + ((size_t)b << 8u) + (lane << 3u));
+    const float4 f0 = xr4[0];
+    const float4 f1 = xr4[1];
+    float v[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
 
     float rht_norm = 1.0f;
     if (rht_seed != 0ULL) {

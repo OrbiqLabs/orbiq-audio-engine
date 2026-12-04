@@ -576,7 +576,7 @@ pub fn build(b: *std.Build) void {
     test_api_step.dependOn(&run_test_api.step);
 
     // Task 10 tests: `zig build test-e2e` (Gate G4-E2E-DRAMA3 dual-bundle regression)
-    const test_e2e_step = b.step("test-e2e", "Build and run G4-E2E-DRAMA3 (q2-pro) C11 ABI E2E tests");
+    const test_e2e_step = b.step("test-e2e", "Build and run G4-E2E-DRAMA3 (OQ2_M) C11 ABI E2E tests");
     const e2e_test_mod = makeCppModule(b, target, optimize);
     e2e_test_mod.addCSourceFile(.{ .file = b.path("tests/test_e2e_drama3.cpp"), .flags = &cpp_shared_use_flags });
     e2e_test_mod.linkLibrary(lib_engine);

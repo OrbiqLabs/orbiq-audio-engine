@@ -130,7 +130,7 @@ void apply_rht_cpu(const float* in, float* out, uint32_t rows, uint32_t K,
     }
 }
 
-// CPU exact decode of rotated Q2_KWT_ALU_F12 (L16_FSH5) weight matrix [M, K] (in RHT domain!)
+// CPU exact decode of rotated Q2_IHT_F12 (L16_FSH5) weight matrix [M, K] (in RHT domain!)
 std::vector<float> dequant_rot_alu_f12_cpu(
     const uint32_t* payload, const uint16_t* scales, float gamma,
     uint32_t M, uint32_t K, uint32_t tr_mask = 0xFFFFu, uint32_t fold_sh = 5u
@@ -308,7 +308,9 @@ void test_loc_zero_all_codecs(const PtxKernelRegistry& reg) {
         "gemv_dense_alu_f12", "gemm_dense_alu_f12", "moe_gu_alu_f12_dev", "moe_dn_alu_f12_dev",
         "gemv_dense_alu_generic", "gemm_dense_alu_generic", "moe_gu_alu_generic_dev", "moe_dn_alu_generic_dev",
         "gemv_dense_kwt_q4_l16", "gemm_dense_kwt_q4_l16", "moe_gu_kwt_q4_l16_dev", "moe_dn_kwt_q4_l16_dev",
-        "embed_gather_q4_l16", "embed_gather_fp16", "gemv_dense_fp16", "gemm_dense_fp16"
+        "embed_gather_q4_l16", "embed_gather_fp16", "gemv_dense_fp16", "gemm_dense_fp16",
+        "unpack_q4_l16_to_i8_b256", "gemv_dense_i8_b256", "gemm_dense_i8_b256",
+        "unpack_q4_l16_to_u6_b256", "gemv_dense_u6_b256", "gemm_dense_u6_b256"
     };
     for (const char* name : expected) {
         const auto* ka = reg.get_attributes(name);
@@ -329,10 +331,10 @@ void test_real_q2_pro_q4_and_fp16(
     CudaCodecBackend& backend,
     StreamHandle stream
 ) {
-    std::cout << "[TEST] Real `drama-3-Orbiq-Q2-Pro\\model.omoe` (Q4_KWT_L16 + FP16 + embed_gather)\n";
+    std::cout << "[TEST] Real `drama-3-OMOE\\drama-3-OQ2_M.omoe` (Q4_KWT_L16 + FP16 + embed_gather)\n";
     OmoeReader reader;
     std::string err;
-    const std::string path = "E:\\Orbiq\\models\\drama-3-Orbiq-Q2-Pro\\model.omoe";
+    const std::string path = "E:\\Orbiq\\models\\drama-3-OMOE\\drama-3-OQ2_M.omoe";
     CHECK(reader.open(path, &err) == ORBIQ_OK, "Failed opening q2_pro model.omoe: " + err);
 
     const auto* lut_q4_tbl = reader.codec_table(OMOE_CODEC_Q4_KWT_L16);
@@ -527,6 +529,151 @@ void test_real_q2_pro_q4_and_fp16(
         CHECK(max_e <= 1e-5f, "embed_gather_q4 parity > 1e-5");
     }
 
+    // 5b. Load-time lossless GPU unpack `Q4_KWT_L16` -> `W8A8-b256` GEMV & Batched GEMM parity!
+    {
+        for (const char* tname : {
+                "layers.0.mlp.shared_expert.gate_proj",
+                "layers.0.mlp.shared_expert.down_proj",
+                "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+                "model.language_model.layers.0.linear_attn.out_proj.weight"}) {
+            const auto* tv = reader.find_tensor(tname);
+            CHECK(tv != nullptr, std::string("Missing Q4 tensor for W8A8 test: ") + tname);
+            const uint32_t M = static_cast<uint32_t>(tv->shape[0]);
+            const uint32_t K = static_cast<uint32_t>(tv->shape[1]);
+
+            DeviceBuffer d_wraw, d_sraw, d_wi8, d_wsc;
+            CHECK(d_wraw.allocate(drv, tv->payload.size) == ORBIQ_OK, "alloc wraw");
+            CHECK(d_sraw.allocate(drv, tv->scales.size) == ORBIQ_OK, "alloc sraw");
+            CHECK(d_wraw.copy_from_host(tv->payload.data, tv->payload.size) == ORBIQ_OK, "htod wraw");
+            CHECK(d_sraw.copy_from_host(tv->scales.data, tv->scales.size) == ORBIQ_OK, "htod sraw");
+            CHECK(d_wi8.allocate(drv, static_cast<size_t>(M) * K) == ORBIQ_OK, "alloc wi8");
+            CHECK(d_wsc.allocate(drv, static_cast<size_t>(M) * (K >> 8u) * sizeof(uint16_t)) == ORBIQ_OK, "alloc wsc");
+
+            CHECK(backend.unpack_q4_to_i8_b256(
+                d_wraw.ptr(), d_sraw.ptr(), lut_q4, d_wi8.ptr(), d_wsc.ptr(), M, K, stream) == ORBIQ_OK,
+                "unpack_q4_to_i8_b256 failed");
+
+            // Reference Q4 weights for cosine similarity check
+            auto tw = upload_and_repack(drv, backend, *tv, stream);
+            for (uint32_t N : {1u, 16u, 32u}) {
+                std::vector<float> h_x(static_cast<size_t>(N) * K);
+                fill_det_f32(h_x, 88800ULL + N + M);
+                DeviceBuffer d_x, d_y_q4, d_y_i8;
+                d_x.allocate(drv, h_x.size() * sizeof(float));
+                d_y_q4.allocate(drv, static_cast<size_t>(N) * M * sizeof(float));
+                d_y_i8.allocate(drv, static_cast<size_t>(N) * M * sizeof(float));
+                d_x.copy_from_host(h_x.data(), h_x.size() * sizeof(float));
+
+                if (N == 1u) {
+                    CHECK(backend.dense_gemv(OMOE_CODEC_Q4_KWT_L16, tw.w_tiles.ptr(), tw.scales.ptr(), lut_q4,
+                                             d_x.ptr(), d_y_q4.ptr(), M, K, tv->rht_seed, tv->rht_mode, stream) == ORBIQ_OK, "q4 ref gemv");
+                    CHECK(backend.dense_gemv_i8_b256(d_wi8.ptr(), d_wsc.ptr(), d_x.ptr(), d_y_i8.ptr(),
+                                                     M, K, tv->rht_seed, tv->rht_mode, stream) == ORBIQ_OK, "i8 gemv");
+                } else {
+                    CHECK(backend.dense_gemm(OMOE_CODEC_Q4_KWT_L16, tw.w_tiles.ptr(), tw.scales.ptr(), lut_q4,
+                                             d_x.ptr(), d_y_q4.ptr(), N, M, K, tv->rht_seed, tv->rht_mode, stream) == ORBIQ_OK, "q4 ref gemm");
+                    CHECK(backend.dense_gemm_i8_b256(d_wi8.ptr(), d_wsc.ptr(), d_x.ptr(), d_y_i8.ptr(),
+                                                     N, M, K, tv->rht_seed, tv->rht_mode, stream) == ORBIQ_OK, "i8 gemm");
+                }
+                CHECK(drv.stream_synchronize(stream) == ORBIQ_OK, "sync w8a8");
+
+                std::vector<float> y_q4(static_cast<size_t>(N) * M), y_i8(static_cast<size_t>(N) * M);
+                d_y_q4.copy_to_host(y_q4.data(), y_q4.size() * sizeof(float));
+                d_y_i8.copy_to_host(y_i8.data(), y_i8.size() * sizeof(float));
+
+                double dot = 0.0, n1 = 0.0, n2 = 0.0;
+                for (size_t i = 0; i < y_q4.size(); ++i) {
+                    dot += static_cast<double>(y_q4[i]) * static_cast<double>(y_i8[i]);
+                    n1  += static_cast<double>(y_q4[i]) * static_cast<double>(y_q4[i]);
+                    n2  += static_cast<double>(y_i8[i]) * static_cast<double>(y_i8[i]);
+                }
+                const double cos_sim = dot / (std::sqrt(n1) * std::sqrt(n2) + 1e-30);
+                std::cout << "  W8A8-b256 vs Q4_L16 " << tname << " [" << M << "x" << K << "] N=" << N
+                          << ": cos=" << cos_sim << "\n";
+                CHECK(cos_sim >= 0.99985, "W8A8-b256 cosine similarity < 0.99985");
+
+                if (N == 16u) {
+                    // Verify GEMM row 0 matches B=1 GEMV bit-close (`<= 1e-5`)
+                    DeviceBuffer d_y1;
+                    d_y1.allocate(drv, static_cast<size_t>(M) * sizeof(float));
+                    CHECK(backend.dense_gemv_i8_b256(d_wi8.ptr(), d_wsc.ptr(), d_x.ptr(), d_y1.ptr(),
+                                                     M, K, tv->rht_seed, tv->rht_mode, stream) == ORBIQ_OK, "i8 gemv vs gemm");
+                    CHECK(drv.stream_synchronize(stream) == ORBIQ_OK, "sync i8 gemv vs gemm");
+                    std::vector<float> y1(M), y0(y_i8.begin(), y_i8.begin() + M);
+                    d_y1.copy_to_host(y1.data(), y1.size() * sizeof(float));
+                    const float mv_err = max_abs_diff(y1, y0);
+                    std::cout << "  W8A8-b256 GEMV vs GEMM row0 max_abs=" << mv_err << "\n";
+                    CHECK(mv_err <= 1e-5f, "W8A8-b256 GEMV vs GEMM row0 mismatch > 1e-5");
+                }
+            }
+
+            // Also verify `UINT6-asym-b256` (6.125 bpw) unpack + GEMV/GEMM parity!
+            DeviceBuffer d_wu6, d_wu6sc;
+            CHECK(d_wu6.allocate(drv, static_cast<size_t>(M) * (K >> 8u) * 192u) == ORBIQ_OK, "alloc wu6");
+            CHECK(d_wu6sc.allocate(drv, static_cast<size_t>(M) * (K >> 8u) * sizeof(uint32_t)) == ORBIQ_OK, "alloc wu6sc");
+            CHECK(backend.unpack_q4_to_u6_b256(
+                d_wraw.ptr(), d_sraw.ptr(), lut_q4, d_wu6.ptr(), d_wu6sc.ptr(), M, K, stream) == ORBIQ_OK,
+                "unpack_q4_to_u6_b256 failed");
+
+            for (uint32_t N : {1u, 15u, 16u, 32u}) {
+                std::vector<float> h_x(static_cast<size_t>(N) * K);
+                fill_det_f32(h_x, 99900ULL + N + M);
+                DeviceBuffer d_x, d_y_q4, d_y_u6;
+                d_x.allocate(drv, h_x.size() * sizeof(float));
+                d_y_q4.allocate(drv, static_cast<size_t>(N) * M * sizeof(float));
+                d_y_u6.allocate(drv, static_cast<size_t>(N) * M * sizeof(float));
+                d_x.copy_from_host(h_x.data(), h_x.size() * sizeof(float));
+
+                if (N == 1u) {
+                    CHECK(backend.dense_gemv(OMOE_CODEC_Q4_KWT_L16, tw.w_tiles.ptr(), tw.scales.ptr(), lut_q4,
+                                             d_x.ptr(), d_y_q4.ptr(), M, K, tv->rht_seed, tv->rht_mode, stream) == ORBIQ_OK, "q4 ref u6 gemv");
+                    CHECK(backend.dense_gemv_u6_b256(d_wu6.ptr(), d_wu6sc.ptr(), d_x.ptr(), d_y_u6.ptr(),
+                                                     M, K, tv->rht_seed, tv->rht_mode, stream) == ORBIQ_OK, "u6 gemv");
+                } else {
+                    CHECK(backend.dense_gemm(OMOE_CODEC_Q4_KWT_L16, tw.w_tiles.ptr(), tw.scales.ptr(), lut_q4,
+                                             d_x.ptr(), d_y_q4.ptr(), N, M, K, tv->rht_seed, tv->rht_mode, stream) == ORBIQ_OK, "q4 ref u6 gemm");
+                    CHECK(backend.dense_gemm_u6_b256(d_wu6.ptr(), d_wu6sc.ptr(), d_x.ptr(), d_y_u6.ptr(),
+                                                     N, M, K, tv->rht_seed, tv->rht_mode, stream) == ORBIQ_OK, "u6 gemm");
+                }
+                CHECK(drv.stream_synchronize(stream) == ORBIQ_OK, "sync u6");
+
+                std::vector<float> y_q4(static_cast<size_t>(N) * M), y_u6(static_cast<size_t>(N) * M);
+                d_y_q4.copy_to_host(y_q4.data(), y_q4.size() * sizeof(float));
+                d_y_u6.copy_to_host(y_u6.data(), y_u6.size() * sizeof(float));
+
+                double dot = 0.0, n1 = 0.0, n2 = 0.0;
+                for (size_t i = 0; i < y_q4.size(); ++i) {
+                    dot += static_cast<double>(y_q4[i]) * static_cast<double>(y_u6[i]);
+                    n1  += static_cast<double>(y_q4[i]) * static_cast<double>(y_q4[i]);
+                    n2  += static_cast<double>(y_u6[i]) * static_cast<double>(y_u6[i]);
+                }
+                const double cos_sim = dot / (std::sqrt(n1) * std::sqrt(n2) + 1e-30);
+                std::cout << "  UINT6-b256 vs Q4_L16 " << tname << " [" << M << "x" << K << "] N=" << N
+                          << ": cos=" << cos_sim << "\n";
+                CHECK(cos_sim >= 0.9994, "UINT6-b256 cosine similarity < 0.9994");
+
+                if (N == 15u) {
+                    DeviceBuffer d_y1;
+                    d_y1.allocate(drv, static_cast<size_t>(M) * sizeof(float));
+                    float max_all_rows = 0.0f;
+                    for (uint32_t t = 0u; t < N; ++t) {
+                        CHECK(backend.dense_gemv_u6_b256(
+                            d_wu6.ptr(), d_wu6sc.ptr(),
+                            d_x.ptr() + static_cast<size_t>(t) * K * sizeof(float), d_y1.ptr(),
+                            M, K, tv->rht_seed, tv->rht_mode, stream) == ORBIQ_OK, "u6 gemv vs gemm all rows");
+                        CHECK(drv.stream_synchronize(stream) == ORBIQ_OK, "sync u6 gemv vs gemm");
+                        std::vector<float> y1(M), yt(y_u6.begin() + static_cast<size_t>(t) * M,
+                                                     y_u6.begin() + static_cast<size_t>(t + 1u) * M);
+                        d_y1.copy_to_host(y1.data(), y1.size() * sizeof(float));
+                        max_all_rows = std::max(max_all_rows, max_abs_diff(y1, yt));
+                    }
+                    std::cout << "  UINT6-b256 GEMV vs GEMM all-15-rows max_abs=" << max_all_rows << "\n";
+                    CHECK(max_all_rows <= 1e-5f, "UINT6-b256 GEMV vs GEMM all-rows mismatch > 1e-5");
+                }
+            }
+        }
+    }
+
     // 6. RAW FP16 dense GEMV, Batched GEMM & `embed_gather_fp16` on real router [256, 2048]
     {
         const auto* tr = reader.find_tensor("layers.0.mlp.gate.weight");
@@ -600,13 +747,13 @@ void test_real_q2_pro_alu_f12(
     CudaCodecBackend& backend,
     StreamHandle stream
 ) {
-    std::cout << "[TEST] Real `drama-3-Orbiq-Q2-Pro\\model.omoe` (0 B LUT Q2_KWT_ALU_F12:L16_FSH5)\n";
+    std::cout << "[TEST] Real `drama-3-OMOE\\drama-3-OQ2_M.omoe` (0 B LUT Q2_IHT_F12:L16_FSH5)\n";
     OmoeReader reader;
     std::string err;
-    const std::string path = "E:\\Orbiq\\models\\drama-3-Orbiq-Q2-Pro\\model.omoe";
-    CHECK(reader.open(path, &err) == ORBIQ_OK, "Failed opening q2_pro model.omoe: " + err);
+    const std::string path = "E:\\Orbiq\\models\\drama-3-OMOE\\drama-3-OQ2_M.omoe";
+    CHECK(reader.open(path, &err) == ORBIQ_OK, "Failed opening drama-3-OQ2_M.omoe: " + err);
 
-    const auto* lut_alu_tbl = reader.codec_table(OMOE_CODEC_Q2_KWT_ALU_F12);
+    const auto* lut_alu_tbl = reader.codec_table(OMOE_CODEC_Q2_IHT_F12);
     CHECK(lut_alu_tbl != nullptr && lut_alu_tbl->nbytes == 0ULL, "Expected 0 B ALU_F12 LUT");
     const CodecLutDevice lut_alu = CodecLutDevice::for_alu_f12(static_cast<float>(lut_alu_tbl->gamma), 16u, 5u);
 
@@ -631,9 +778,9 @@ void test_real_q2_pro_alu_f12(
             d_x.copy_from_host(h_x.data(), h_x.size() * sizeof(float));
 
             orbiq_status_t st = (N == 1u)
-                ? backend.dense_gemv(OMOE_CODEC_Q2_KWT_ALU_F12, gpu_w.w_tiles.ptr(), gpu_w.scales.ptr(),
+                ? backend.dense_gemv(OMOE_CODEC_Q2_IHT_F12, gpu_w.w_tiles.ptr(), gpu_w.scales.ptr(),
                                      lut_alu, d_x.ptr(), d_y.ptr(), M, K, tv->rht_seed, tv->rht_mode, stream)
-                : backend.dense_gemm(OMOE_CODEC_Q2_KWT_ALU_F12, gpu_w.w_tiles.ptr(), gpu_w.scales.ptr(),
+                : backend.dense_gemm(OMOE_CODEC_Q2_IHT_F12, gpu_w.w_tiles.ptr(), gpu_w.scales.ptr(),
                                      lut_alu, d_x.ptr(), d_y.ptr(), N, M, K, tv->rht_seed, tv->rht_mode, stream);
             CHECK(st == ORBIQ_OK, "ALU_F12 dense launch failed: " + backend.last_error());
             drv.stream_synchronize(stream);
@@ -727,13 +874,13 @@ void test_real_q2_pro_alu_f12(
 
         CHECK(backend.rht256_quant_i8(d_x.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(),
                                       B, hidden, seed_gu, mode_gu, stream) == ORBIQ_OK, "alu rht gu");
-        CHECK(backend.moe_gate_up_swiglu_dev(OMOE_CODEC_Q2_KWT_ALU_F12, d_tbl.ptr(), d_ids.ptr(),
+        CHECK(backend.moe_gate_up_swiglu_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl.ptr(), d_ids.ptr(),
                                              d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_h.ptr(),
                                              B, top_k, inter_stride, hidden, lut_alu, stream) == ORBIQ_OK, "alu moe gu");
-        CHECK(backend.rht_moe_down_prep_dev(OMOE_CODEC_Q2_KWT_ALU_F12, d_tbl.ptr(), d_ids.ptr(),
+        CHECK(backend.rht_moe_down_prep_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl.ptr(), d_ids.ptr(),
                                             d_h.ptr(), d_hi8.ptr(), d_hsc.ptr(), d_hsum.ptr(),
                                             B, top_k, inter_stride, seed_dn, mode_dn, stream) == ORBIQ_OK, "alu prep dn");
-        CHECK(backend.moe_down_reduce_dev(OMOE_CODEC_Q2_KWT_ALU_F12, d_tbl.ptr(), d_ids.ptr(), d_w.ptr(),
+        CHECK(backend.moe_down_reduce_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl.ptr(), d_ids.ptr(), d_w.ptr(),
                                           d_hi8.ptr(), d_hsc.ptr(), d_hsum.ptr(), d_y.ptr(),
                                           B, top_k, hidden, inter_stride, lut_alu, stream) == ORBIQ_OK, "alu moe dn");
         CHECK(drv.stream_synchronize(stream) == ORBIQ_OK, "sync alu moe");

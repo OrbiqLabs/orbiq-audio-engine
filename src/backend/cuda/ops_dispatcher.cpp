@@ -611,7 +611,7 @@ orbiq_status_t CudaOpsDispatcher::paged_gqa_decode(
         &q_stride, &attn_scale, &gmode
     };
     return driver_->launch_kernel(fn_attn_paged_dec_, cfg.n_q, batch, 1u,
-                                  128u, 1u, 1u, 0u, stream, a_dec);
+                                  256u, 1u, 1u, 0u, stream, a_dec);
 }
 
 orbiq_status_t CudaOpsDispatcher::causal_flash_attn_prefill(

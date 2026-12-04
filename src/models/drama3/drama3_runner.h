@@ -30,7 +30,7 @@
 
 namespace orbiq::models {
 
-// Concrete Layer-4 `IModelRunner` for Fish Drama-3-35B (`q2-pro`, `q4-studio`):
+// Concrete Layer-4 `IModelRunner` for Fish Drama-3-35B (`OQ2_M`, `OQ4_L`):
 //   - 40-layer Hybrid 3:1 Gated DeltaNet + Full Attention + 256-expert Sparse MoE
 //   - 13-layer Codebook-MTP (4 shared enrichment + 9 acoustic residual heads)
 //   - Strictly causal 44.1 kHz Modded-DAC Decoder + Transient RAII `DacEncoder` voice cloning
@@ -124,8 +124,14 @@ private:
 
     drama3::Drama3ExecContext make_exec_ctx() noexcept;
     void track_vram_peak() noexcept;
+    orbiq_status_t bulk_promote_hot_experts(cuda::StreamHandle stream, uint32_t max_swaps, std::string* err_out);
+    orbiq_status_t process_step_topk_and_promote(
+        cuda::StreamHandle stream, drama3::Drama3ProfileStats* prof, uint32_t* out_promoted, std::string* err_out);
 
     bool                         loaded_ = false;
+    bool                         uva_zero_sync_mode_ = false;
+    std::vector<uint32_t>        expert_freq_;
+    uint64_t                     decode_token_counter_ = 0ULL;
     orbiq_open_options_t         opts_{};
     drama3::Drama3Config         cfg_{};
     runtime::TierPlan            plan_{};

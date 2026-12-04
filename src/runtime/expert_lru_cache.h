@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -134,6 +135,41 @@ public:
     // Synchronizes entire host shadow table to device (used once after bulk Tier S/M preload).
     orbiq_status_t flush_device_table(cuda::StreamHandle stream);
 
+    // Installs universal pre-tiled UVA fallback pointers for all `num_layers * experts_per_layer`
+    // experts so every non-resident / evicted / DAC-borrowed slot stays 100% valid on device
+    // with zero per-layer host synchronization (enables Tier-H CUDA Graph capture).
+    orbiq_status_t install_uva_fallback(
+        std::span<const cuda::DeviceExpertSlot> uva_slots,
+        cuda::StreamHandle                      stream
+    );
+    bool has_uva_fallback() const noexcept { return has_uva_fallback_; }
+
+    uint32_t free_slot_count() const noexcept {
+        return (usable_slots_ > resident_count_) ? (usable_slots_ - resident_count_) : 0u;
+    }
+
+    // Records an expert access observed via device-logged top-k IDs (no per-layer host sync):
+    // touches LRU & bumps slot frequency if resident; increments miss count if served via UVA.
+    bool record_external_access(uint32_t layer_idx, uint32_t expert_idx) noexcept;
+
+    // Halves resident slot frequency counters periodically so cache adapts cleanly to new voices.
+    void decay_frequencies() noexcept;
+
+    // Frequency-gated slot acquisition (TinyLFU over LRU tail): uses a free slot if available,
+    // otherwise evicts the coldest LRU-tail slot ONLY if its frequency < `candidate_freq`.
+    // Sets `*out_acquired = false` (no thrashing) if all resident tail slots are hotter.
+    orbiq_status_t acquire_slot_for_lfu(
+        uint32_t                layer_idx,
+        uint32_t                expert_idx,
+        uint32_t                n_active,
+        uint32_t                down_padded_k,
+        uint32_t                candidate_freq,
+        cuda::StreamHandle      stream,
+        cuda::DeviceExpertSlot* out_slot,
+        bool*                   out_acquired,
+        std::string*            err_out = nullptr
+    );
+
     // Returns RAII borrow/return allocator hooks allowing transient `DacEncoder` to borrow
     // contiguous VRAM from the tail of the LRU slab at frame boundaries and restore 100% on exit.
     audio::DacTransientAllocator make_dac_borrow_allocator();
@@ -146,6 +182,7 @@ private:
         bool     occupied     = false;
         uint32_t layer_idx    = 0u;
         uint32_t expert_idx   = 0u;
+        uint32_t freq         = 0u;
         uint64_t last_epoch   = 0ULL;
         uint32_t lru_prev     = kInvalidSlot;
         uint32_t lru_next     = kInvalidSlot;
@@ -161,6 +198,7 @@ private:
     void     lru_unlink(uint32_t slot_idx) noexcept;
     void     lru_push_front(uint32_t slot_idx) noexcept;
     uint32_t pick_victim_slot() const noexcept;
+    uint32_t pick_lfu_victim_slot(uint32_t candidate_freq) const noexcept;
     void     evict_slot_internal(uint32_t slot_idx, cuda::StreamHandle stream);
     cuda::DeviceExpertSlot make_slot_ptrs(uint32_t slot_idx, uint32_t n_active,
                                           uint32_t down_padded_k) const noexcept;
@@ -178,8 +216,10 @@ private:
     cuda::PinnedBuffer      h_table_pinned_;
     cuda::DeviceExpertSlot* h_table_           = nullptr;
 
-    std::vector<uint32_t>   expert_to_slot_; // [num_layers * experts_per_layer] -> slot_idx or kInvalidSlot
-    std::vector<SlotMeta>   slots_;
+    std::vector<uint32_t>               expert_to_slot_; // [num_layers * experts_per_layer] -> slot_idx or kInvalidSlot
+    std::vector<cuda::DeviceExpertSlot> uva_fallback_;   // optional universal pre-tiled UVA fallback slots
+    bool                                has_uva_fallback_ = false;
+    std::vector<SlotMeta>               slots_;
     std::vector<uint32_t>   free_list_;
     uint32_t                lru_head_          = kInvalidSlot;
     uint32_t                lru_tail_          = kInvalidSlot;

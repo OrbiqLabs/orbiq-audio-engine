@@ -70,6 +70,13 @@ __device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
     return d;
 }
 
+__device__ __forceinline__ uint2 ld_cs_u2(const uint2* p) {
+    uint2 d;
+    asm("ld.global.cs.v2.u32 {%0, %1}, [%2];"
+        : "=r"(d.x), "=r"(d.y) : "l"(p));
+    return d;
+}
+
 __device__ __forceinline__ u16 ld_cs_u16(const u16* p) {
     u16 d;
     asm("ld.global.cs.u16 %0, [%1];" : "=h"(d) : "l"(p));
@@ -94,6 +101,14 @@ __device__ __forceinline__ float warp_reduce_max_f32(float v) {
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_reduce_min_f32(float v) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fminf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
     }
     return v;
 }
@@ -237,11 +252,15 @@ __device__ __forceinline__ void quant_warp_i8_sum(
     dst_i8x4[lane * 2u + 0u] = d0;
     dst_i8x4[lane * 2u + 1u] = d1;
 
-    i32 lsum = dp4a_u8s8(0x01010101u, d0, dp4a_u8s8(0x01010101u, d1, 0));
-    lsum = warp_reduce_sum_i32_down(lsum);
-    if (lane == 0u) {
+    if (dst_sum != nullptr) {
+        i32 lsum = dp4a_u8s8(0x01010101u, d0, dp4a_u8s8(0x01010101u, d1, 0));
+        lsum = warp_reduce_sum_i32_down(lsum);
+        if (lane == 0u) {
+            *dst_sc = x_sc;
+            *dst_sum = lsum;
+        }
+    } else if (lane == 0u) {
         *dst_sc = x_sc;
-        if (dst_sum != nullptr) *dst_sum = lsum;
     }
 }
 

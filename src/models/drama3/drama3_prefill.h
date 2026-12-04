@@ -25,6 +25,8 @@ struct Drama3Workspace {
 
     cuda::DeviceBuffer slab;
     cuda::PinnedBuffer h_topk_ids_pinned; // [max_chunk * top_k] int32
+    cuda::PinnedBuffer h_step_topk_pinned; // [num_layers * top_k] int32
+    cuda::PinnedBuffer h_prefill_topk_pinned; // [num_layers * max_chunk * top_k] int32
     cuda::PinnedBuffer h_sem_token_pinned; // [1] int32
     cuda::PinnedBuffer h_mtp_codes_pinned; // [16] int32
 
@@ -84,6 +86,8 @@ struct Drama3Workspace {
     cuda::DevicePtr d_sem_rng       = 0ULL; // [1] u64
     cuda::DevicePtr d_mtp_rng       = 0ULL; // [1] u64
     cuda::DevicePtr d_slot_id_buf   = 0ULL; // [1] i32
+    cuda::DevicePtr d_step_topk_log = 0ULL; // [num_layers * top_k] i32 (0-sync decode log)
+    cuda::DevicePtr d_prefill_topk_log = 0ULL; // [num_layers * max_chunk * top_k] i32
 
     cuda::CudaEvent topk_ready_ev;
 
@@ -95,6 +99,15 @@ struct Drama3Workspace {
     );
     void reset() noexcept;
     size_t vram_bytes() const noexcept { return slab.size(); }
+};
+
+struct Drama3ProfileStats {
+    bool     enabled            = false;
+    double   attn_gdn_ms        = 0.0;
+    double   router_sync_dma_ms = 0.0;
+    double   shared_exp_ms      = 0.0;
+    double   routed_moe_ms      = 0.0;
+    std::vector<uint32_t> expert_freq; // [num_layers * num_experts]
 };
 
 // Shared execution context passed into backbone & MTP helpers (non-owning references).
@@ -110,7 +123,10 @@ struct Drama3ExecContext {
     runtime::AsyncExpertDma&        async_dma;
     Drama3Workspace&                ws;
     bool                            all_experts_resident = false;
+    bool                            uva_zero_sync_mode   = false;
     uint32_t                        max_layers           = 0u; // 0 = all cfg.num_layers
+    Drama3ProfileStats*             prof                 = nullptr;
+    std::vector<uint32_t>*          expert_freq_acc      = nullptr; // optional [num_layers * num_experts]
 };
 
 // Dispatches a single linear weight (`B == 1` -> GEMV, `B > 1` -> GEMM).

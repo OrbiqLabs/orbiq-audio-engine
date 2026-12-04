@@ -1,6 +1,6 @@
 # Orbiq Engine — System Architecture
 
-`OrbiqLabs/orbiq-engine` is a standalone, Apache-2.0 C++20 and CUDA runtime for `.omoe` v1 quantized Sparse-MoE models (initially targeting **Fish Audio Drama-3-35B** `q2-pro` and forward-compatible `q4-studio`, with an abstract model-runner boundary ready for v1.1 MoE LLMs).
+`OrbiqLabs/orbiq-engine` is a standalone, Apache-2.0 C++20 and CUDA runtime for `.omoe` v1 quantized Sparse-MoE models (initially targeting **Fish Audio Drama-3-35B** `OQ2_M` and forward-compatible `OQ4_L`, with an abstract model-runner boundary ready for v1.1 MoE LLMs). See [`docs/RECIPES.md`](./RECIPES.md) for the full codec (`Q2_IHT_F12`, `Q2_IHT2`, `Q4_KWT_L16`), declarative recipe (`OQ<bits>_<tier>`), and multi-quant `-OMOE` repository specification.
 
 > **Scope:** This document describes the implemented architecture, data layouts, memory tiering math, and verified kernel/build invariants. Live end-to-end throughput, latency, and VRAM measurements are maintained separately in [`docs/BENCHMARKS.md`](./BENCHMARKS.md) directly from `orbiq-bench --json` and `orbiq-cli` runs.
 
@@ -9,17 +9,17 @@
 ## 1. Design Principles & Hard Invariants
 
 1. **No PyTorch or CUDA Toolkit Required at Runtime:**
-   - Native binaries (`orbiq_engine.dll` / `liborbiq_engine.so`, `orbiq-cli`, `orbiq-server`, `orbiq-bench`) open local `.omoe` v1 bundle directories (`model.omoe`, `codec.pth`, `config.json`, `tokenizer.json`) directly in C++20.
+   - Native binaries (`orbiq_engine.dll` / `liborbiq_engine.so`, `orbiq-cli`, `orbiq-server`, `orbiq-bench`) open local multi-quant `.omoe` v1 bundle directories (`drama-3-OQ2_M.omoe`, `codec.pth`, `config.json`, `tokenizer.json`) directly in C++20, resolving `<dir>:<QUANT>`, `--quant <RECIPE>`, explicit `.omoe` paths, or auto-discovered single-`.omoe` bundles.
    - All CUDA `.cu` modules under `cuda/` are self-contained and header-free (no `<cuda_fp16.h>` or CUDA Toolkit SDK headers — only inline PTX and `cuda/common.cuh`).
    - Build-time `ptxgen` compiles every `.cu` module ahead of time with `fast_math = false` across 5 virtual architectures (`compute_75`, `compute_80`, `compute_86`, `compute_89`, `compute_90`) and embeds them directly into `orbiq_engine`. At runtime, `CudaDriver` loads `nvcuda.dll` / `libcuda.so.1` dynamically and lets the NVIDIA display driver JIT-compile the highest compatible PTX forward-compatibly to `sm_75..sm_120+`.
 2. **Mandatory Zero Register Spills (`CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0`):**
    - `PtxKernelRegistry::load_all()` queries `cuFuncGetAttribute(CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES)` on every loaded kernel at startup and fails (`ORBIQ_ERR_CUDA`) if any kernel spills even 1 byte to local memory.
 3. **Eliminating All Six Legacy Orchestration Bottlenecks (`P1–P6`):**
-   - **`P1` (Batched Prefill):** Multi-column `Q2`/`Q4`/`FP16` batched GEMM (`dense_gemm`), Chunk-64 WY Gated DeltaNet prefill, causal FlashAttention prefill, and batched 13-layer Codebook-MTP KV prefill (`[0, pm.rows - 1)`).
-   - **`P2` (Device-Driven MoE & CUDA Graphs):** Device-resident 56-byte `DeviceExpertSlot` table (`d_expert_ptrs[L][256]`) read directly by GPU MoE and intermediate-RHT kernels, enabling full-token CUDA Graph capture on `Tier S` and `Tier M`.
-   - **`P3` (Saturated `sm_75+` Codecs & Lossless Zero-Skip):** Release codecs (`Q2_KWT_ALU_F12` lookup-free 0 B LUT and `Q4_KWT_L16`) plus `RAW FP16`, deterministic SplitMix64 `RHT-256`/`RHT-Full`, and direct execution over compacted active rows `n_active` / `down_padded_k` without runtime expansion.
-   - **`P4` (Async Audio Pipeline):** GPU-side semantic and codebook sampling with device-resident repetition-penalty and RAS history ring buffer, feeding a strictly causal stateful 44.1 kHz `DacDecoder` (`DacStreamState`) overlapped on dedicated `dac_stream` with pinned async PCM DMA (no overlap-add or crossfade).
-   - **`P5` (Continuous Batching):** `KvGdnPool` (paged FP16 KV blocks `16` tok/page + per-slot FP32 DeltaNet SSM/conv state) + `ContinuousBatchScheduler` alternating bounded chunked prefill (`32–64` tok) with batched decode (`B in {1, 2, 4, 8}`).
+   - **`P1` (Batched Prefill):** Multi-column `Q2`/`Q4`/`UINT6-b256`/`FP16` batched GEMM (`dense_gemm`), Chunk-64 WY Gated DeltaNet prefill, causal FlashAttention prefill, and batched 13-layer Codebook-MTP KV prefill (`[0, pm.rows - 1)`).
+   - **`P2` (Device-Driven MoE & Dual CUDA Graphs):** Device-resident 56-byte `DeviceExpertSlot` table (`d_expert_ptrs[L][256]`) read directly by GPU MoE and intermediate-RHT kernels. Full-step CUDA Graph capture runs on `Tier S` / `Tier M`, and **Tier H Hybrid UVA** captures two persistent CUDA Graphs (40-layer backbone + 13-layer MTP) directly over VRAM-pinned LFU hot experts + pre-tiled PCIe UVA cold experts with zero per-layer host synchronization.
+   - **`P3` (Saturated `sm_75+` Codecs, Load-Time Fast Slabs & Lossless Zero-Skip):** Release codecs (`Q2_IHT_F12` / `Q2_IHT2` lookup-free 0 B LUT and `Q4_KWT_L16`) plus `RAW FP16`, deterministic SplitMix64 `RHT-256`/`RHT-Full`, load-time conversion of dense/shared `Q4_KWT_L16` projections into `UINT6-asym-b256` (`dp4a.u32.s32`, ~50% fewer memory reads than FP16 and zero trellis decode ALU) and `W8A8-b256` where profitable, plus direct execution over compacted active rows `n_active` / `down_padded_k` without runtime expansion.
+   - **`P4` (Async Audio Pipeline):** GPU-side semantic and codebook sampling with SMEM-cached device-resident repetition-penalty and RAS history ring buffer, feeding a strictly causal stateful 44.1 kHz `DacDecoder` (`DacStreamState`) overlapped on dedicated `dac_stream` with pinned async PCM DMA (no overlap-add or crossfade).
+   - **`P5` (Continuous Batching):** `KvGdnPool` (paged FP16 KV blocks `16` tok/page + per-slot FP32 DeltaNet SSM/conv state, read by an 8-warp `uint4`-vectorized Flash-Decode kernel) + `ContinuousBatchScheduler` alternating bounded chunked prefill (`32–64` tok) with batched decode (`B in {1, 2, 4, 8}`).
    - **`P6` (Static Decode Hot Path):** Pre-allocated activation and workspace arenas, GPU-side `Q4_KWT_L16` and `FP16` embedding gather, and a 64-slot pinned step-scalar ring buffer for async graph launches without per-step host allocations.
 4. **Clean Open/Private Boundary:**
    - This public repository contains inference and runtime code only — no packer, Viterbi trellis search, FWHT quantization, or Weyl-EM training code.
@@ -46,7 +46,7 @@ Dependencies are strictly acyclic (`Layer N` may only depend on `Layer < N`), en
 │   MemoryPlanner (Tier S/M/H) | ExpertLruCache (+ DacTransientAllocator)      │
 │   PinnedExpertStore & AsyncExpertDma | KvGdnPool | CudaGraphCache | Scheduler│
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ Layer 2: Compute Backends & Embedded AOT-PTX Kernels (83 Kernels, loc = 0 B) │
+│ Layer 2: Compute Backends & Embedded AOT-PTX Kernels (89 Kernels, loc = 0 B) │
 │   CudaDriver (nvcuda dynamic loader + RAII) | PtxKernelRegistry              │
 │   ICodecBackend -> CudaCodecBackend | CudaOpsDispatcher | cuda/*.cu          │
 ├──────────────────────────────────────────────────────────────────────────────┤
@@ -87,26 +87,26 @@ Dependencies are strictly acyclic (`Layer N` may only depend on `Layer < N`), en
 
 ---
 
-## 4. Layer 2 — Header-Free AOT-PTX Build & 83-Kernel Catalog
+## 4. Layer 2 — Header-Free AOT-PTX Build & 89-Kernel Catalog
 
 ### 4.1 Build Pipeline (`src/apps/ptxgen.cpp`, `src/backend/cuda/{cuda_driver,ptx_registry}.{h,cpp}`)
 1. At build time, `ptxgen` dynamically loads `nvrtc64_120_0.dll` / `libnvrtc.so` (via `--nvrtc-dir` or `ORBIQ_NVRTC_DIR`) and compiles all 8 header-free `.cu` modules under `cuda/` against `cuda/common.cuh` for `compute_75, compute_80, compute_86, compute_89, compute_90` with `--use_fast_math` disabled (`fast_math = false`), emitting `orbiq_aot_ptx.inc` (`40` embedded PTX blobs).
 2. At runtime, `CudaDriver` loads `nvcuda.dll` / `libcuda.so.1` dynamically and exposes RAII wrappers (`DeviceBuffer`, `PinnedBuffer`, `CudaStream`, `CudaEvent`, `CudaGraph`, `CudaGraphExec`) plus optional NVML GPU SM clock and temperature queries.
-3. `PtxKernelRegistry::load_all()` selects the highest embedded architecture `<= device_cc` (requiring `sm_75+`), loads all 8 modules via `cuModuleLoadDataEx`, resolves all **83** kernel symbols, and enforces `local_bytes == 0` on every kernel.
+3. `PtxKernelRegistry::load_all()` selects the highest embedded architecture `<= device_cc` (requiring `sm_75+`), loads all 8 modules via `cuModuleLoadDataEx`, resolves all **89** kernel symbols, and enforces `local_bytes == 0` on every kernel.
 
-### 4.2 Complete 83-Kernel AOT-PTX Catalog (All `loc = 0 B`, `fast_math = false`)
+### 4.2 Complete 89-Kernel AOT-PTX Catalog (All `loc = 0 B`, `fast_math = false`)
 
 | Module (`cuda/*.cu`) | Kernels | Role & Highlights |
 |---|---:|---|
 | `rht.cu` | **15** | External SplitMix64 `RHT-256` & `RHT-Full` (`K = 512/1024/2048/4096` + general multi-stage FWHT), fused `rht256_quant_i8_sum_kernel` (zero-safe degenerate blocks), and device-indexed `rht_moe_down_prep_{q2,f32}_{512,gen}` reading per-expert `down_padded_k` directly from `DeviceExpertSlot` |
 | `repack.cu` | **3** | Row-major `.omoe` payload -> 32-row coalesced `uint4` warp-tile layout (`repack_q2_tiles_u32`: `[mt, n_b256, 4, 32] uint4`; `repack_q4_tiles_u32`: `[mt, n_b256, 8, 32] uint4`; `repack_q4_scales_u16`: `[mt, n_b256, 32] fp16`) |
-| `codec_alu_f12.cu` | **11** | Lookup-free `0 B` SMEM LUT `Q2_KWT_ALU_F12` (`L16_FSH5`), `ALU_IH2`, and generic ALU dense GEMV, batched prefill GEMM, and device-driven fused MoE |
-| `codec_q4_l16.cu` | **8** | `Q4_KWT_L16` (`V1_L16_WEYL_EM` 4 KiB LUT) dense GEMV, batched FP32-accumulated GEMM, device-driven fused MoE, GPU `embed_gather_q4_l16` (+ inverse RHT), plus `RAW FP16` `embed_gather_fp16`, `gemv_dense_fp16`, `gemm_dense_fp16` |
-| `ops_norm_rope_sample.cu` | **9** | `ZeroCenteredRMS` & fused `axpy_rmsnorm`, `axpy`, `silu_mul`, `shared_gate_add`, `mtp_unfolded_eh_cat`, `partial_rope` (accepting device `pos_dev` for CUDA Graphs), `router_softmax_topk`, and GPU semantic/codebook sampler with rep-penalty + RAS ring buffer |
+| `codec_alu_f12.cu` | **11** | Lookup-free `0 B` SMEM LUT `Q2_IHT_F12` (`L16_FSH5`), `Q2_IHT2`, and generic Irwin-Hall ALU dense GEMV, batched prefill GEMM, and device-driven fused MoE |
+| `codec_q4_l16.cu` | **14** | `Q4_KWT_L16` (`V1_L16_WEYL_EM` 4 KiB LUT) dense GEMV, batched FP32-accumulated GEMM, device-driven fused MoE, GPU `embed_gather_q4_l16` (+ inverse RHT), load-time `UINT6-asym-b256` & `W8A8-b256` fast `dp4a` dense GEMV/GEMM kernels, plus `RAW FP16` `embed_gather_fp16`, `gemv_dense_fp16`, `gemm_dense_fp16` |
+| `ops_norm_rope_sample.cu` | **9** | `ZeroCenteredRMS` & fused `axpy_rmsnorm`, `axpy`, `silu_mul`, `shared_gate_add`, `mtp_unfolded_eh_cat`, `partial_rope` (accepting device `pos_dev` for CUDA Graphs), `router_softmax_topk`, and SMEM-cached GPU semantic/codebook sampler with rep-penalty + RAS ring buffer |
 | `ops_deltanet.cu` | **6** | Causal `conv1d` (`k=4`) step & prefill, fused Gated DeltaNet recurrent step (`16 K -> 32 V` heads, FP32 state), Chunk-64 WY batched prefill (`orbiq_gdn_prep_ab_qkv_prefill_f32` + `orbiq_gdn_chunk64_wy_f32`), and batched `RMSNormGated` |
-| `ops_attention.cu` | **3** | Fused QK-norm + partial RoPE + paged KV append, paged GQA decode (`16 Q / 2 KV`, `head_dim = 256`, `page_size = 16`, `attn_output_gate`), and causal FlashAttention prefill |
+| `ops_attention.cu` | **3** | Fused QK-norm + partial RoPE + paged KV append, 8-warp `uint4`-vectorized paged GQA Flash-Decode (`16 Q / 2 KV`, `head_dim = 256`, `page_size = 16`, `attn_output_gate`), and causal FlashAttention prefill |
 | `ops_dac.cu` | **28** | Strictly causal 44.1 kHz Modded-DAC decoder (18 kernels: RVQ lookup, 8-layer sliding-window Transformer post-net with RoPE ring cache, Snake activation, transposed-conv upsampling, ResUnits, final `conv96 + tanh`) and transient voice-clone encoder (10 kernels: `OIK->OKI` repack, causal Conv1d/GEMM blocks, 10-codebook RVQ projection + argmin) |
-| **Total** | **83** | **100% verified `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0`** |
+| **Total** | **89** | **100% verified `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0`** |
 
 ### 4.3 Warp-Tile & Device-Driven MoE Layout
 - Every routed expert slot is described on device by `cuda::DeviceExpertSlot` (`static_assert(sizeof == 56)`):
@@ -124,18 +124,19 @@ Per-slot runtime state is computed directly from model geometry via `MemoryPlann
 
 | Tier | Target Hardware | MoE Residency | `embed_tokens` | `max_batch_size` | CUDA Graphs |
 |---|---|---|---|---|---|
-| **`Tier S`** | `>= 24 GB` VRAM (e.g. RTX 4090 / A100) | **100% Full Resident** (all `10,240` experts, including `Q4-Studio`) | GPU (`Q4`/`FP16` gather) | Up to `8` (`B in {1,2,4,8}`) | **ON** (full-step) |
-| **`Tier M`** | `12–16 GB` VRAM (`q2-pro`) | **100% Full Resident** (prioritizes preserving full CUDA Graphs) | GPU (or pinned host if needed for `B=4`) | Capped dynamically (`1..4`) | **ON** (full-step) |
-| **`Tier H`** | `6–10 GB` VRAM (e.g. RTX 2060 6 GB WDDM `<= 4,900 MiB`) or `Q4-Studio` on 12–16 GB | **Pinned Core + GPU Expert LRU Slab** (on 6 GB `q2-pro`: `~2,911` LRU slots ≈ `28.4%` of all `10,240` experts simultaneously in VRAM, peak `4,408–4,466 MiB <= 4,900 MiB`) | Pinned Host RAM (`+250 MiB` freed -> `+324` cached experts) | `1` | OFF (dynamic DMA per layer) |
+| **`Tier S`** | `>= 24 GB` VRAM (e.g. RTX 4090 / A100) | **100% Full Resident** (all `10,240` experts, including `OQ4_L`) | GPU (`Q4`/`FP16` gather) | Up to `8` (`B in {1,2,4,8}`) | **ON** (full-step) |
+| **`Tier M`** | `12–16 GB` VRAM (`OQ2_M`) | **100% Full Resident** (prioritizes preserving full CUDA Graphs) | GPU (or pinned host if needed for `B=4`) | Capped dynamically (`1..4`) | **ON** (full-step) |
+| **`Tier H`** | `6–10 GB` VRAM (e.g. RTX 2060 6 GB WDDM `<= 4,900 MiB`) or `OQ4_L` on 12–16 GB | **Hybrid GPU-LFU Slab + Pre-Tiled PCIe UVA Zero-Copy** (on 6 GB `OQ2_M`: `~1,757` LFU slots pinned in VRAM + pre-tiled pinned host UVA for cold misses, peak `<= 4,900 MiB`) | Pinned Host RAM (`+250 MiB` freed -> extra GPU hot-expert slots) | `1` | **ON** (Dual Graphs: 40L backbone + 13L MTP over hybrid VRAM/UVA table) |
 
 ### 5.2 `ExpertLruCache`, `PinnedExpertStore`, `AsyncExpertDma` & `DacTransientAllocator`
 - **`ExpertLruCache` (`src/runtime/expert_lru_cache.{h,cpp}`):**
-  - Single contiguous 256-byte-aligned GPU slab (`capacity_slots * slot_bytes`) with an O(1) intrusive doubly-linked LRU list (zero heap allocations in the decode hot path) and device-resident `d_table_` (`DeviceExpertSlot[L * 256]`).
+  - Single contiguous 256-byte-aligned GPU slab (`capacity_slots * slot_bytes`) with an O(1) intrusive doubly-linked list (zero heap allocations in the decode hot path) and device-resident `d_table_` (`DeviceExpertSlot[L * 256]`).
+  - **Hybrid GPU-LFU + UVA Zero-Copy (Default on `Tier H`):** Tracks per-expert access frequencies across utterances, promotes the hottest experts directly into GPU VRAM slots (`d_table_` points straight to VRAM for hits and directly to pre-tiled pinned host UVA pointers for misses), and replays captured backbone + MTP CUDA Graphs with **zero per-layer host synchronization** and **zero per-miss staging DMA stalls**.
   - **Generation-Tagged Epoch Protection:** `begin_layer_epoch()` advances `current_epoch_`. `pick_victim_slot()` strictly refuses to evict any slot with `last_epoch >= current_epoch_` (returning `kInvalidSlot` -> `ORBIQ_ERR_OOM` rather than corrupting an expert active in the current layer).
   - **`make_dac_borrow_allocator()` (`DacTransientAllocator`):** Allows transient `DacEncoder` voice-cloning to borrow contiguous VRAM from the tail of the LRU slab at frame boundaries (`on_begin_fn` synchronizes device; `alloc_fn` evicts only tail slots `[new_usable .. usable_slots_)`; `free_fn` recomputes `borrow_tail_end_` from remaining active slab borrows and restores `usable_slots_` so repeated allocations inside one borrow scope reuse the same tail address; `on_end_fn` frees any direct-CUDA fallback allocations and rebuilds `free_list_` cleanly with 0 leaked bytes even on error paths).
 - **`PinnedExpertStore` & `AsyncExpertDma` (`src/runtime/pinned_dma.{h,cpp}`):**
-  - **Staging DMA Mode (default):** Bounded pinned host staging ring + GPU `repack_scratch_` on dedicated `copy_stream`. Overlaps cache-miss expert H2D + GPU tile repack (`copy_stream`) with `shared_expert` + cache-hit expert execution (`compute_stream`), synchronized via `compute_ready_ev_` and `copy_done_ev_` without stalling the CPU on `compute_stream`.
-  - **UVA Zero-Copy Mode (`--uva-zero-copy`):** `PinnedExpertStore::materialize_pinned_uva()` validates tensor bounds, allocates atomically into mapped portable pinned host memory (`cuMemHostAlloc` with `DEVICEMAP`), and **CPU-repacks** Q2/Q4 weights and scales via UB-free `std::memcpy` into the exact 32-row warp-tile layout matching `cuda/repack.cu` bit-for-bit (`ExpertHostDesc::is_tiled = true`). On cache miss, the kernel reads pre-tiled pinned host memory directly over PCIe UVA; if promoted to an LRU slot via DMA, `transfer_expert_to_slot_async()` sees `desc.is_tiled == true` and copies directly without double-repacking.
+  - **Hybrid UVA Zero-Copy Mode (default on `Tier H`):** `PinnedExpertStore::materialize_pinned_uva()` validates tensor bounds, allocates atomically into mapped portable pinned host memory (`cuMemHostAlloc` with `DEVICEMAP`), and **CPU-repacks** Q2/Q4 weights and scales via UB-free `std::memcpy` into the exact 32-row warp-tile layout matching `cuda/repack.cu` bit-for-bit (`ExpertHostDesc::is_tiled = true`). On cache miss, the GPU kernel streams pre-tiled pinned host memory directly over PCIe UVA inside the captured CUDA Graph; hot experts promoted to VRAM are served from GDDR6 with zero PCIe traffic.
+  - **Staging DMA Fallback Mode (`--no-uva`):** Bounded pinned host staging ring + GPU `repack_scratch_` on dedicated `copy_stream`, overlapping cache-miss expert H2D + GPU tile repack (`copy_stream`) with `shared_expert` + cache-hit expert execution (`compute_stream`).
 
 ### 5.3 `KvGdnPool` & `ContinuousBatchScheduler` (`src/runtime/{kv_gdn_pool,scheduler}.{h,cpp}`)
 - **`KvGdnPool`:** Exact byte-level match to `ops_attention.cu` and `ops_deltanet.cu`:
@@ -173,11 +174,11 @@ Implements `IModelRunner` for Fish Audio Drama-3-35B (`FishOmniModel`):
 - **Layer 5 (`include/orbiq/engine.h`, `src/api/{engine_impl,c_api}.cpp`):**
   - Exports a strict C11 binary-stable ABI (`ORBIQ_ABI_VERSION = 1`, `struct_size` forward-compatibility checks, thread-local `orbiq_last_error()`, serialized GPU execution across sessions, offline zero-GPU `orbiq_inspect_path` / `orbiq_verify_path`).
 - **Layer 6 Native Binaries (`src/apps/`):**
-  - `orbiq-cli`: Local `--inspect`, `--verify [--full-sha256]`, and `--tts` (Win32 UTF-8 argv support, optional `--voice-ref` + `--ref-text`, `--json` telemetry).
+  - `orbiq-cli`: Local `--inspect`, `--verify [--full-sha256]`, and `--tts` (Win32 UTF-8 argv support, multi-quant `--quant <RECIPE>` / `<dir>:<QUANT>`, optional `--voice-ref` + `--ref-text`, `--json` telemetry).
   - `orbiq-server`: Embedded zero-dependency HTTP/1.1 server (`ws2_32` on Windows, POSIX sockets on Linux) exposing `GET /health`, `GET /v1/models`, `POST /v1/audio/speech` (`wav`, chunked 16-bit LE `pcm`, and chunked float32 `pcm_f32`, inline `voice_ref_base64`), and `/v1/chat/completions` (v1.1 LLM hook).
   - `orbiq-bench`: L2-cold codec micro-benchmark + live bundle E2E TTFA / tok/s / RTF / VRAM / cache-hit / NVML clock & temperature JSON reporter.
 - **Layer 6 Python SDK (`python/orbiq_engine/`):**
-  - Pure `ctypes` binding to `orbiq_engine.dll` / `liborbiq_engine.so` (`_abi.py`) without importing PyTorch (`"torch" not in sys.modules`), paired with `OrbiqEngine.from_pretrained("OrbiqProject/drama-3-Orbiq-Q2-Pro")` (`hub.py`) using `huggingface_hub.snapshot_download` to resolve HF repos to local cache folders before opening the native engine.
+  - Pure `ctypes` binding to `orbiq_engine.dll` / `liborbiq_engine.so` (`_abi.py`) without importing PyTorch (`"torch" not in sys.modules`), paired with `OrbiqEngine.from_pretrained("OrbiqProject/drama-3-OMOE", quant="OQ2_M")` or `"OrbiqProject/drama-3-OMOE:OQ2_M"` (`hub.py`) using selective `huggingface_hub.snapshot_download` (`allow_patterns`) to fetch only the chosen `.omoe` binary plus shared companions before opening the native engine.
 
 ---
 

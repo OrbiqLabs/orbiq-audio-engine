@@ -782,6 +782,8 @@ orbiq_status_t CudaDriver::launch_kernel(
 
 orbiq_status_t CudaDriver::stream_begin_capture(StreamHandle stream, int32_t mode) const {
     if (!is_open() || !stream) return ORBIQ_ERR_INVALID_ARG;
+    const orbiq_status_t cst = ensure_current();
+    if (cst != ORBIQ_OK) return cst;
     return record_err(impl_->cuStreamBeginCapture(stream, mode), "cuStreamBeginCapture");
 }
 
@@ -792,6 +794,8 @@ orbiq_status_t CudaDriver::stream_end_capture(StreamHandle stream, GraphHandle* 
 
 orbiq_status_t CudaDriver::graph_instantiate(GraphExecHandle* out_exec, GraphHandle graph, uint64_t flags) const {
     if (!is_open() || !out_exec || !graph) return ORBIQ_ERR_INVALID_ARG;
+    const orbiq_status_t cst = ensure_current();
+    if (cst != ORBIQ_OK) return cst;
     if (impl_->cuGraphInstantiateWithFlags) {
         return record_err(impl_->cuGraphInstantiateWithFlags(out_exec, graph, flags), "cuGraphInstantiateWithFlags");
     }

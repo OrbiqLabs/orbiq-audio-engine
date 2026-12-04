@@ -2,6 +2,8 @@
 
 #include "core/json_reader.h"
 
+#include <algorithm>
+#include <cctype>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -14,6 +16,38 @@ namespace fs = std::filesystem;
 
 void set_err(std::string* err, const std::string& msg) {
     if (err) *err = msg;
+}
+
+std::string to_lower_ascii(std::string_view s) {
+    std::string out(s.size(), '\0');
+    for (size_t i = 0u; i < s.size(); ++i) {
+        out[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(s[i])));
+    }
+    return out;
+}
+
+bool ends_with_ci(std::string_view s, std::string_view suffix) {
+    if (suffix.size() > s.size()) return false;
+    return to_lower_ascii(s.substr(s.size() - suffix.size())) == to_lower_ascii(suffix);
+}
+
+// Splits optional `<dir>:<quant>` suffix (ignoring Windows drive colons like `E:\...`).
+void split_quant_spec(const std::string& raw, std::string& out_base, std::string& out_quant) {
+    out_base  = raw;
+    out_quant.clear();
+    const size_t colon = raw.rfind(':');
+    if (colon == std::string::npos || colon <= 1u) return;
+    const std::string tail = raw.substr(colon + 1u);
+    if (tail.empty()) return;
+    if (tail.find('/') != std::string::npos || tail.find('\\') != std::string::npos) return;
+    out_base  = raw.substr(0u, colon);
+    out_quant = tail;
+}
+
+std::string canonicalize_recipe_name(std::string_view raw) {
+    if (raw == "q2-pro")    return "OQ2_M";
+    if (raw == "q4-studio") return "OQ4_L";
+    return std::string(raw);
 }
 
 bool read_file_text(const std::string& path, std::string& out) {
@@ -37,21 +71,69 @@ orbiq_status_t Drama3Config::resolve_paths(
         return ORBIQ_ERR_INVALID_ARG;
     }
 
+    std::string base_path;
+    std::string quant_tag;
+    split_quant_spec(bundle_or_omoe_path, base_path, quant_tag);
+
     std::error_code ec;
-    const fs::path p(bundle_or_omoe_path);
+    const fs::path p(base_path);
     if (!fs::exists(p, ec)) {
-        set_err(err_out, "Drama3Config: path does not exist: " + bundle_or_omoe_path);
+        set_err(err_out, "Drama3Config: path does not exist: " + base_path);
         return ORBIQ_ERR_NOT_FOUND;
     }
 
     fs::path dir;
     fs::path omoe;
     if (fs::is_directory(p, ec)) {
-        dir  = p;
-        omoe = dir / "model.omoe";
-        if (!fs::is_regular_file(omoe, ec)) {
-            set_err(err_out, "Drama3Config: model.omoe not found inside bundle directory: " + dir.string());
-            return ORBIQ_ERR_NOT_FOUND;
+        dir = p;
+        std::vector<fs::path> omoe_files;
+        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+            if (entry.is_regular_file(ec) && ends_with_ci(entry.path().filename().string(), ".omoe")) {
+                omoe_files.push_back(entry.path());
+            }
+        }
+        std::sort(omoe_files.begin(), omoe_files.end());
+
+        if (!quant_tag.empty()) {
+            const std::string q_low = to_lower_ascii(quant_tag);
+            for (const auto& cand : omoe_files) {
+                const std::string fname = to_lower_ascii(cand.filename().string());
+                const std::string stem  = to_lower_ascii(cand.stem().string());
+                if (fname == q_low || stem == q_low ||
+                    ends_with_ci(stem, "-" + q_low) || ends_with_ci(stem, "_" + q_low)) {
+                    omoe = cand;
+                    break;
+                }
+            }
+            if (omoe.empty()) {
+                std::string avail;
+                for (size_t i = 0u; i < omoe_files.size(); ++i) {
+                    if (i > 0u) avail += ", ";
+                    avail += omoe_files[i].filename().string();
+                }
+                set_err(err_out, "Drama3Config: quant '" + quant_tag + "' not found in " + dir.string() +
+                                 (avail.empty() ? " (no .omoe files)" : (" (available: " + avail + ")")));
+                return ORBIQ_ERR_NOT_FOUND;
+            }
+        } else {
+            const fs::path legacy = dir / "model.omoe";
+            if (fs::is_regular_file(legacy, ec)) {
+                omoe = legacy;
+            } else if (omoe_files.size() == 1u) {
+                omoe = omoe_files[0];
+            } else if (omoe_files.empty()) {
+                set_err(err_out, "Drama3Config: no .omoe file found inside bundle directory: " + dir.string());
+                return ORBIQ_ERR_NOT_FOUND;
+            } else {
+                std::string avail;
+                for (size_t i = 0u; i < omoe_files.size(); ++i) {
+                    if (i > 0u) avail += ", ";
+                    avail += omoe_files[i].filename().string();
+                }
+                set_err(err_out, "Drama3Config: multiple .omoe quants found in " + dir.string() +
+                                 " (" + avail + "); pass an explicit .omoe path or <dir>:<QUANT>");
+                return ORBIQ_ERR_INVALID_ARG;
+            }
         }
     } else if (fs::is_regular_file(p, ec)) {
         omoe = p;
@@ -172,19 +254,23 @@ orbiq_status_t Drama3Config::load_from_bundle(
         }
     }
 
-    // 2. Overlay authoritative metadata from `.omoe` v1 header (release profile, codecs, dims).
+    // 2. Overlay authoritative metadata from `.omoe` v1 header (recipe, codecs, dims).
     if (reader.is_open()) {
         const auto& hdr = reader.header();
-        out.default_moe_codec   = hdr.default_moe_codec;
-        out.shared_expert_codec = hdr.shared_expert_codec;
         out.moe_codec_id        = format::parse_omoe_codec_id(hdr.default_moe_codec);
         out.shared_codec_id     = format::parse_omoe_codec_id(hdr.shared_expert_codec);
+        out.default_moe_codec   = (out.moe_codec_id != OMOE_CODEC_UNKNOWN)
+            ? std::string(format::codec_id_to_string(out.moe_codec_id)) : hdr.default_moe_codec;
+        out.shared_expert_codec = (out.shared_codec_id != OMOE_CODEC_UNKNOWN)
+            ? std::string(format::codec_id_to_string(out.shared_codec_id)) : hdr.shared_expert_codec;
 
         const auto& meta = hdr.model_metadata;
         if (const auto* v = meta.find("architecture"); v && v->is_string())           out.architecture = v->as_string();
-        if (const auto* v = meta.find("release_profile"); v && v->is_string())        out.release_profile = v->as_string();
-        else if (out.moe_codec_id == OMOE_CODEC_Q2_KWT_ALU_F12)                       out.release_profile = "q2-pro";
-        else if (out.moe_codec_id == OMOE_CODEC_Q4_KWT_L16)                           out.release_profile = "q4-studio";
+        if (const auto* v = meta.find("recipe"); v && v->is_string())                 out.recipe = canonicalize_recipe_name(v->as_string());
+        else if (const auto* v2 = meta.find("release_profile"); v2 && v2->is_string()) out.recipe = canonicalize_recipe_name(v2->as_string());
+        else if (out.moe_codec_id == OMOE_CODEC_Q2_IHT_F12)                           out.recipe = "OQ2_M";
+        else if (out.moe_codec_id == OMOE_CODEC_Q2_IHT2)                              out.recipe = "OQ2_S";
+        else if (out.moe_codec_id == OMOE_CODEC_Q4_KWT_L16)                           out.recipe = "OQ4_L";
 
         if (const auto* v = meta.find("num_layers"))                     out.num_layers                 = static_cast<uint32_t>(v->as_uint64(out.num_layers));
         if (const auto* v = meta.find("hidden_size"))                    out.hidden_size                = static_cast<uint32_t>(v->as_uint64(out.hidden_size));

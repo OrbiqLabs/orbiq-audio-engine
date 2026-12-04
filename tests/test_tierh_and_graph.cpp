@@ -32,7 +32,7 @@ void check(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) check(static_cast<bool>(expr), #expr, __LINE__)
 
-constexpr const char* kQ2ProOmoe = "E:/Orbiq/models/drama-3-Orbiq-Q2-Pro/model.omoe";
+constexpr const char* kDrama3Omoe = "E:/Orbiq/models/drama-3-OMOE/drama-3-OQ2_M.omoe";
 
 orbiq_open_options_t make_default_opts() {
     orbiq_open_options_t o{};
@@ -133,11 +133,11 @@ void test_memory_planner_profiles() {
     check_arena_covers_pool(p24_q4, q4_fp);
     std::printf("[PLAN] 24GB q4-studio: %s\n", p24_q4.summary.c_str());
 
-    // 6. Real `q2-pro\model.omoe` footprint analysis on simulated 6 GB RTX 2060
-    if (std::filesystem::exists(kQ2ProOmoe)) {
+    // 6. Real `drama-3-OQ2_M.omoe` footprint analysis on simulated 6 GB RTX 2060
+    if (std::filesystem::exists(kDrama3Omoe)) {
         orbiq::format::OmoeReader reader;
         std::string err;
-        CHECK(reader.open(kQ2ProOmoe, &err) == ORBIQ_OK);
+        CHECK(reader.open(kDrama3Omoe, &err) == ORBIQ_OK);
         const auto real_fp = ModelMemoryFootprint::analyze(reader, 480ULL * kMiB);
         const TierPlan real_p6 = MemoryPlanner::plan_from_footprint(
             real_fp, 5600ULL * kMiB, opts, 6ULL * kGiB, true);
@@ -145,7 +145,7 @@ void test_memory_planner_profiles() {
         CHECK(real_p6.estimated_peak_vram_bytes + 64ULL * kMiB <= 4900ULL * kMiB);
         CHECK(real_p6.lru_slot_count >= 1800u);
         check_arena_covers_pool(real_p6, real_fp);
-        std::printf("[PLAN] Real q2-pro on 6GB: %s\n", real_p6.summary.c_str());
+        std::printf("[PLAN] Real OQ2_M on 6GB: %s\n", real_p6.summary.c_str());
     }
 }
 
@@ -663,15 +663,15 @@ void test_gpu_tierh_real_q2pro_codec_parity(
 ) {
     using namespace orbiq::cuda;
     using namespace orbiq::runtime;
-    CHECK(std::filesystem::exists(kQ2ProOmoe));
-    if (!std::filesystem::exists(kQ2ProOmoe)) return;
+    CHECK(std::filesystem::exists(kDrama3Omoe));
+    if (!std::filesystem::exists(kDrama3Omoe)) return;
 
     orbiq::format::OmoeReader reader;
     std::string err;
-    CHECK(reader.open(kQ2ProOmoe, &err) == ORBIQ_OK);
+    CHECK(reader.open(kDrama3Omoe, &err) == ORBIQ_OK);
     if (!reader.is_open()) return;
 
-    // Load Layer 0 experts 0..15 (real compacted Q2_KWT_ALU_F12 0 B LUT experts with mixed n_active & down_padded_k!)
+    // Load Layer 0 experts 0..15 (real compacted Q2_IHT_F12 0 B LUT experts with mixed n_active & down_padded_k!)
     constexpr uint32_t kNumExp = 16u;
     constexpr uint32_t kTopK   = 4u;
     constexpr uint32_t kHidden = 2048u;
@@ -680,7 +680,7 @@ void test_gpu_tierh_real_q2pro_codec_parity(
     PinnedExpertStore store;
     CHECK(store.init_from_omoe(reader, 1u, kNumExp, &err) == ORBIQ_OK);
 
-    const auto* lut_tbl = reader.codec_table(OMOE_CODEC_Q2_KWT_ALU_F12, "L16_FSH5");
+    const auto* lut_tbl = reader.codec_table(OMOE_CODEC_Q2_IHT_F12, "L16_FSH5");
     CHECK(lut_tbl != nullptr && lut_tbl->nbytes == 0u);
     const CodecLutDevice lut = CodecLutDevice::for_alu_f12(
         static_cast<float>(lut_tbl->gamma), 16u, 5u);
@@ -743,15 +743,15 @@ void test_gpu_tierh_real_q2pro_codec_parity(
 
     auto run_moe = [&](DevicePtr d_table, DevicePtr y_out) {
         CHECK(codec.moe_gate_up_swiglu_dev(
-                  OMOE_CODEC_Q2_KWT_ALU_F12, d_table, d_ids.ptr(),
+                  OMOE_CODEC_Q2_IHT_F12, d_table, d_ids.ptr(),
                   d_xq.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_h.ptr(),
                   1u, kTopK, kInter, kHidden, lut, compute_stream.handle()) == ORBIQ_OK);
         CHECK(codec.rht_moe_down_prep_dev(
-                  OMOE_CODEC_Q2_KWT_ALU_F12, d_table, d_ids.ptr(),
+                  OMOE_CODEC_Q2_IHT_F12, d_table, d_ids.ptr(),
                   d_h.ptr(), d_hq.ptr(), d_hsc.ptr(), d_hsum.ptr(),
                   1u, kTopK, kInter, seed_dn, OMOE_RHT_FULL, compute_stream.handle()) == ORBIQ_OK);
         CHECK(codec.moe_down_reduce_dev(
-                  OMOE_CODEC_Q2_KWT_ALU_F12, d_table, d_ids.ptr(), d_w.ptr(),
+                  OMOE_CODEC_Q2_IHT_F12, d_table, d_ids.ptr(), d_w.ptr(),
                   d_hq.ptr(), d_hsc.ptr(), d_hsum.ptr(), y_out,
                   1u, kTopK, kHidden, kInter, lut, compute_stream.handle()) == ORBIQ_OK);
     };
@@ -793,11 +793,11 @@ void test_gpu_tierh_real_q2pro_codec_parity(
     }
     CHECK(worst_abs == 0.0f);
     CHECK(tierh_cache.stats().evictions > 0u);
-    std::printf("[TIERH-Q2PRO] Real L0 compacted Q2_KWT_ALU_F12 MoE Tier-H vs Resident parity max_abs=%.3e (evictions=%llu)\n",
+    std::printf("[TIERH-OQ2M] Real L0 compacted Q2_IHT_F12 MoE Tier-H vs Resident parity max_abs=%.3e (evictions=%llu)\n",
                 static_cast<double>(worst_abs),
                 static_cast<unsigned long long>(tierh_cache.stats().evictions));
 
-    // Real L0 compacted Q2_KWT_ALU_F12 MoE with `--uva-zero-copy` (CPU-repacked warp tiles + zero-padded tails)
+    // Real L0 compacted Q2_IHT_F12 MoE with `--uva-zero-copy` (CPU-repacked warp tiles + zero-padded tails)
     // AND staged DMA from already-tiled store (`is_tiled == true`, skipping GPU repack)!
     CHECK(store.materialize_pinned_uva(driver, &err) == ORBIQ_OK);
     CHECK(store.has_pinned_uva());
@@ -862,7 +862,7 @@ void test_gpu_tierh_real_q2pro_codec_parity(
     }
     CHECK(uva_worst == 0.0f);
     CHECK(tiled_dma_worst == 0.0f);
-    std::printf("[TIERH-Q2PRO-UVA] Real L0 compacted Q2_KWT_ALU_F12 MoE UVA zero-copy max_abs=%.3e, pre-tiled DMA max_abs=%.3e\n",
+    std::printf("[TIERH-OQ2M-UVA] Real L0 compacted Q2_IHT_F12 MoE UVA zero-copy max_abs=%.3e, pre-tiled DMA max_abs=%.3e\n",
                 static_cast<double>(uva_worst), static_cast<double>(tiled_dma_worst));
 }
 

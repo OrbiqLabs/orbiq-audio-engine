@@ -192,16 +192,66 @@ const char* tier_name(uint32_t tier) noexcept {
 
 std::string resolve_omoe_file(const std::string& path_utf8, bool& has_codec_pth) {
     namespace fs = std::filesystem;
-    const auto* u8 = reinterpret_cast<const char8_t*>(path_utf8.data());
-    const fs::path p(std::u8string_view(u8, path_utf8.size()));
+    std::string base_path = path_utf8;
+    std::string quant_hint;
+    const size_t colon = path_utf8.rfind(':');
+    if (colon != std::string::npos && colon > 1u) {
+        const std::string tail = path_utf8.substr(colon + 1u);
+        if (!tail.empty() && tail.find('/') == std::string::npos && tail.find('\\') == std::string::npos) {
+            base_path = path_utf8.substr(0u, colon);
+            quant_hint = tail;
+        }
+    }
+
+    const auto* u8 = reinterpret_cast<const char8_t*>(base_path.data());
+    const fs::path p(std::u8string_view(u8, base_path.size()));
     std::error_code ec;
     if (fs::is_directory(p, ec)) {
         has_codec_pth = fs::is_regular_file(p / "codec.pth", ec);
-        const auto u8m = (p / "model.omoe").u8string();
-        return std::string(reinterpret_cast<const char*>(u8m.data()), u8m.size());
+        std::vector<fs::path> omoe_files;
+        for (const auto& entry : fs::directory_iterator(p, ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            const auto ext = entry.path().extension().string();
+            if (ext == ".omoe" || ext == ".OMOE") {
+                omoe_files.push_back(entry.path());
+            }
+        }
+        std::sort(omoe_files.begin(), omoe_files.end());
+
+        auto to_utf8 = [](const fs::path& fp) -> std::string {
+            const auto s = fp.u8string();
+            return std::string(reinterpret_cast<const char*>(s.data()), s.size());
+        };
+        auto to_upper = [](std::string_view sv) -> std::string {
+            std::string out;
+            out.reserve(sv.size());
+            for (unsigned char c : sv) out.push_back(static_cast<char>(std::toupper(c)));
+            return out;
+        };
+
+        if (!quant_hint.empty()) {
+            std::string q = to_upper(quant_hint);
+            std::replace(q.begin(), q.end(), '-', '_');
+            if (q == "Q2_PRO") q = "OQ2_M";
+            else if (q == "Q4_STUDIO") q = "OQ4_L";
+            for (const auto& fp : omoe_files) {
+                std::string stem = to_upper(to_utf8(fp.stem()));
+                std::replace(stem.begin(), stem.end(), '-', '_');
+                if (stem == q || stem.find("_" + q) != std::string::npos || stem.find(q) != std::string::npos) {
+                    return to_utf8(fp);
+                }
+            }
+        }
+        if (fs::is_regular_file(p / "model.omoe", ec) && quant_hint.empty() && omoe_files.size() <= 1u) {
+            return to_utf8(p / "model.omoe");
+        }
+        if (!omoe_files.empty()) {
+            return to_utf8(omoe_files.front());
+        }
+        return to_utf8(p / "model.omoe");
     }
     has_codec_pth = fs::is_regular_file(p.parent_path() / "codec.pth", ec);
-    return path_utf8;
+    return base_path;
 }
 
 struct MicroBenchResult {
@@ -256,11 +306,11 @@ orbiq_status_t run_tensor_family_microbench(
 
     DeviceBuffer lut_dev;
     CodecLutDevice lut{};
-    if (t0->codec_id == OMOE_CODEC_Q2_KWT_ALU_F12) {
+    if (t0->codec_id == OMOE_CODEC_Q2_IHT_F12 || t0->codec_id == OMOE_CODEC_Q2_IHT2) {
         lut = CodecLutDevice::for_alu_f12(
             static_cast<float>(t0->gamma),
             t0->metadata.trellis_l ? t0->metadata.trellis_l : 16u,
-            t0->metadata.fold_sh ? t0->metadata.fold_sh : 5u);
+            t0->metadata.fold_sh ? t0->metadata.fold_sh : (t0->codec_id == OMOE_CODEC_Q2_IHT_F12 ? 5u : 0u));
     } else if (t0->codec_id == OMOE_CODEC_Q4_KWT_L16) {
         const OmoeCodecTableView* tbl = reader.codec_table(t0->codec_id, t0->variant);
         if (!tbl || tbl->data.empty()) {
@@ -447,6 +497,7 @@ int main(int argc, char** argv) {
     const std::vector<std::string> args = get_utf8_args(argc, argv);
 
     std::string model_path;
+    std::string quant_recipe;
     std::string mode = "auto";
     std::string prompt = "Hello! Welcome to Orbiq Engine running quantized Mixture of Experts on CUDA.";
     std::string voice_ref;
@@ -492,6 +543,8 @@ int main(int argc, char** argv) {
             return 0;
         } else if (a == "--model" || a == "-m") {
             model_path = require_val(i, a);
+        } else if (a == "--quant" || a == "--recipe" || a == "-q") {
+            quant_recipe = require_val(i, a);
         } else if (a == "--mode") {
             mode = require_val(i, a);
         } else if (a == "--prompt" || a == "-p") {
@@ -559,6 +612,9 @@ int main(int argc, char** argv) {
         std::cerr << "Error: missing required --model <local_dir_or_omoe>\n";
         print_usage();
         return 2;
+    }
+    if (!quant_recipe.empty()) {
+        model_path += ":" + quant_recipe;
     }
 
     bool has_codec_pth = false;
@@ -634,7 +690,8 @@ int main(int argc, char** argv) {
             if (t.role != OMOE_ROLE_ROUTED_EXPERT_GATE) continue;
             if (t.metadata.zero_skip || t.shape.size() != 2u) continue;
             if (t.shape[0] < 512 || t.shape[1] < 2048) continue;
-            if (t.codec_id != OMOE_CODEC_Q2_KWT_ALU_F12 &&
+            if (t.codec_id != OMOE_CODEC_Q2_IHT_F12 &&
+                t.codec_id != OMOE_CODEC_Q2_IHT2 &&
                 t.codec_id != OMOE_CODEC_Q4_KWT_L16) continue;
             if (moe_tensors.empty()) {
                 moe_m = t.shape[0];
@@ -821,7 +878,7 @@ int main(int argc, char** argv) {
         std::cout << std::fixed << std::setprecision(3)
                   << "{"
                   << "\"model\":\"" << json_escape(model_path) << "\""
-                  << ",\"release_profile\":\"" << json_escape(inspect_info.release_profile) << "\""
+                  << ",\"recipe\":\"" << json_escape(inspect_info.recipe) << "\""
                   << ",\"default_moe_codec\":\"" << json_escape(inspect_info.default_moe_codec) << "\""
                   << ",\"tensor_count\":" << inspect_info.tensor_count
                   << ",\"gpu\":{"
@@ -890,7 +947,7 @@ int main(int argc, char** argv) {
         std::cout << "}\n";
     } else {
         std::cout << "=== Orbiq Engine Benchmark (ADR-001 Verbatim) ===\n"
-                  << "Model: " << model_path << " (" << inspect_info.release_profile
+                  << "Model: " << model_path << " (" << inspect_info.recipe
                   << ", " << inspect_info.default_moe_codec << ", " << inspect_info.tensor_count << " tensors)\n"
                   << "GPU:   " << gpu_info.name << " (sm_" << gpu_info.cc_major << gpu_info.cc_minor
                   << ", " << std::fixed << std::setprecision(0)

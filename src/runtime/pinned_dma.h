@@ -20,7 +20,7 @@ namespace orbiq::runtime {
 struct ExpertHostDesc {
     uint32_t        layer_idx     = 0u;
     uint32_t        expert_idx    = 0u;
-    omoe_codec_id_t codec_id      = OMOE_CODEC_Q2_KWT_ALU_F12;
+    omoe_codec_id_t codec_id      = OMOE_CODEC_Q2_IHT_F12;
     uint32_t        m_inter       = 0u;
     uint32_t        k_hidden      = 0u;
     uint32_t        n_active      = 0u;
@@ -46,6 +46,10 @@ struct ExpertHostDesc {
 
     // Optional pre-tiled UVA device pointers (populated when UVA zero-copy is enabled).
     cuda::DeviceExpertSlot uva_slot{};
+    // When materialized with an `ExpertSlotLayout`, points to the contiguous `slot_bytes`
+    // pinned host block matching the GPU LRU slot layout byte-for-byte (1-shot H2D DMA!).
+    const uint8_t*  uva_slot_host_ptr = nullptr;
+    size_t          uva_slot_bytes    = 0u;
 
     bool is_empty_expert() const noexcept { return n_active == 0u; }
     size_t total_bytes() const noexcept {
@@ -82,10 +86,16 @@ public:
 
     // Optionally copies experts into pinned host memory (`cuMemHostAlloc` with `Devicemap`)
     // for maximum PCIe DMA bandwidth and optional UVA zero-copy reads.
+    // When `slot_layout` is provided, every non-empty expert is laid out identically to a
+    // GPU LRU slot (`slot_layout->slot_bytes`) for single-DMA promotion with zero repack.
     orbiq_status_t materialize_pinned_uva(
         const cuda::CudaDriver& driver,
-        std::string*            err_out = nullptr
+        std::string*            err_out     = nullptr,
+        const ExpertSlotLayout* slot_layout = nullptr
     );
+
+    // Collects all `num_layers * experts_per_layer` UVA fallback `DeviceExpertSlot` entries.
+    std::vector<cuda::DeviceExpertSlot> collect_uva_slots() const;
 
     void clear() noexcept;
 
@@ -140,6 +150,17 @@ public:
         ExpertLruCache&       cache,
         cuda::StreamHandle    stream,
         std::string*          err_out = nullptr
+    );
+
+    // Frequency-gated async promotion from pre-tiled UVA host slot into GPU LRU slab
+    // (1 single `cuMemcpyHtoDAsync` when `desc.uva_slot_host_ptr` is slot-aligned, 0 host sync).
+    orbiq_status_t promote_expert_lfu_async(
+        const ExpertHostDesc& desc,
+        ExpertLruCache&       cache,
+        uint32_t              candidate_freq,
+        cuda::StreamHandle    stream,
+        bool*                 out_promoted = nullptr,
+        std::string*          err_out      = nullptr
     );
 
     // Split `requested_experts` into hits vs misses, immediately launch async H2D + optional

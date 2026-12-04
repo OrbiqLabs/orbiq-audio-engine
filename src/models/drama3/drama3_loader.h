@@ -18,18 +18,27 @@
 
 namespace orbiq::models::drama3 {
 
-// GPU-resident dense or quantized linear projection weight (warp-tiled when Q2/Q4).
+enum class DenseUnpackMode : uint8_t {
+    None    = 0,
+    I8_b256 = 1, // Lossless W8A8-b256 (8.06 bpw, 43.15 dB SQNR)
+    U6_b256 = 2, // Compact UINT6-asym-b256 (6.125 bpw, 31.75 dB SQNR, saves 25% DRAM + 546 MiB VRAM)
+};
+
+// GPU-resident dense or quantized linear projection weight (warp-tiled when Q2/Q4, or unpacked U6/I8).
 struct Drama3LinearWeight {
-    omoe_codec_id_t      codec_id = OMOE_CODEC_RAW;
-    omoe_rht_mode_t      rht_mode = OMOE_RHT_NONE;
-    uint64_t             rht_seed = 0ULL;
-    uint32_t             M        = 0u;
-    uint32_t             K        = 0u;
-    cuda::DevicePtr      w_tiles  = 0ULL;
-    cuda::DevicePtr      scales   = 0ULL;
+    omoe_codec_id_t      codec_id    = OMOE_CODEC_RAW;
+    omoe_rht_mode_t      rht_mode    = OMOE_RHT_NONE;
+    uint64_t             rht_seed    = 0ULL;
+    uint32_t             M           = 0u;
+    uint32_t             K           = 0u;
+    cuda::DevicePtr      w_tiles     = 0ULL;
+    cuda::DevicePtr      scales      = 0ULL;
     cuda::CodecLutDevice lut{};
+    DenseUnpackMode      unpack_mode = DenseUnpackMode::None;
 
     bool valid() const noexcept { return w_tiles != 0ULL && M > 0u && K > 0u; }
+    bool is_i8_b256() const noexcept { return unpack_mode == DenseUnpackMode::I8_b256; }
+    bool is_u6_b256() const noexcept { return unpack_mode == DenseUnpackMode::U6_b256; }
 };
 
 // GPU-resident 1D auxiliary tensor (RMSNorm weights, conv1d weights, A_log, dt_bias, shared_gate).
@@ -76,7 +85,7 @@ struct Drama3BackboneLayer {
     Drama3LinearWeight   moe_shared_w2;
 
     bool                 has_routed_moe   = false;
-    omoe_codec_id_t      routed_codec     = OMOE_CODEC_Q2_KWT_ALU_F12;
+    omoe_codec_id_t      routed_codec     = OMOE_CODEC_Q2_IHT_F12;
     omoe_rht_mode_t      routed_rht_mode  = OMOE_RHT_FULL;
     uint64_t             routed_in_seed   = 0ULL;
     uint64_t             routed_down_seed = 0ULL;
@@ -113,7 +122,7 @@ struct Drama3MtpLayer {
 };
 
 // Owns all pinned-core GPU weights, codec LUTs, host mmap embedding views, and
-// routed-expert slot layout for Fish Drama-3 (q2-pro and q4-studio).
+// routed-expert slot layout for Fish Drama-3 (`OQ2_M`, `OQ2_S`, `OQ4_M`, `OQ4_L`).
 class Drama3Weights {
 public:
     Drama3Weights() = default;
@@ -129,14 +138,18 @@ public:
         cuda::CudaCodecBackend&      codec_backend,
         bool                         upload_embed_to_gpu,
         runtime::PinnedExpertStore&  out_expert_store,
-        cuda::StreamHandle           stream  = nullptr,
-        std::string*                 err_out = nullptr
+        cuda::StreamHandle           stream                      = nullptr,
+        std::string*                 err_out                     = nullptr,
+        size_t                       i8_dense_extra_budget_bytes = 0u,
+        DenseUnpackMode              dense_unpack_mode           = DenseUnpackMode::I8_b256
     );
 
     void reset() noexcept;
 
     bool   is_loaded() const noexcept { return loaded_; }
     size_t core_vram_bytes() const noexcept { return core_vram_bytes_; }
+    size_t i8_unpacked_count() const noexcept { return i8_unpacked_count_; }
+    size_t i8_extra_vram_bytes() const noexcept { return i8_extra_vram_bytes_; }
 
     const Drama3AuxVec&                    final_norm() const noexcept { return final_norm_; }
     const Drama3LinearWeight&              semantic_head() const noexcept { return sem_head_; }
@@ -209,7 +222,10 @@ private:
         cuda::DeviceBuffer&       staging_raw,
         Drama3LinearWeight&       out,
         cuda::StreamHandle        stream,
-        std::string*              err_out
+        std::string*              err_out,
+        bool                      allow_i8_unpack = false,
+        size_t*                   i8_budget_rem   = nullptr,
+        DenseUnpackMode           unpack_target   = DenseUnpackMode::None
     );
 
     orbiq_status_t build_semantic_head(
@@ -219,11 +235,13 @@ private:
         std::string*              err_out
     );
 
-    const cuda::CudaDriver*           driver_            = nullptr;
-    bool                              loaded_            = false;
+    const cuda::CudaDriver*           driver_              = nullptr;
+    bool                              loaded_              = false;
     std::vector<cuda::DeviceBuffer>   slabs_;
-    size_t                            slab_cursor_       = 0u;
-    size_t                            core_vram_bytes_   = 0u;
+    size_t                            slab_cursor_         = 0u;
+    size_t                            core_vram_bytes_     = 0u;
+    size_t                            i8_unpacked_count_   = 0u;
+    size_t                            i8_extra_vram_bytes_ = 0u;
 
     cuda::DeviceBuffer                d_lut_q4_;
     const uint16_t*                   h_lut_q4_          = nullptr;

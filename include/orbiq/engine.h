@@ -94,7 +94,7 @@ typedef struct orbiq_model_info {
     uint64_t vram_used_bytes;
     uint64_t vram_budget_bytes;
     char     architecture[64];
-    char     release_profile[64];
+    char     recipe[64];
     char     default_moe_codec[64];
     char     shared_expert_codec[64];
 } orbiq_model_info_t;

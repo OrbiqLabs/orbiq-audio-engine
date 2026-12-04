@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <thread>
 
 namespace orbiq::runtime {
 namespace {
@@ -11,8 +12,8 @@ uint64_t align_up_256(uint64_t v) noexcept {
 }
 
 bool is_q2_codec(omoe_codec_id_t c) noexcept {
-    return c == OMOE_CODEC_Q2_KWT_ALU_F12 ||
-           c == OMOE_CODEC_Q2_KWT_ALU_IH2;
+    return c == OMOE_CODEC_Q2_IHT_F12 ||
+           c == OMOE_CODEC_Q2_IHT2;
 }
 
 size_t compute_tiled_w_bytes(omoe_codec_id_t codec, uint32_t M, uint32_t K, size_t raw_bytes) noexcept {
@@ -231,14 +232,20 @@ orbiq_status_t PinnedExpertStore::set_expert(const ExpertHostDesc& desc) {
 
 orbiq_status_t PinnedExpertStore::materialize_pinned_uva(
     const cuda::CudaDriver& driver,
-    std::string*            err_out
+    std::string*            err_out,
+    const ExpertSlotLayout* slot_layout
 ) {
     if (!driver.is_open() || experts_.empty()) {
         if (err_out) *err_out = "PinnedExpertStore::materialize_pinned_uva invalid state";
         return ORBIQ_ERR_INVALID_ARG;
     }
+
+    const bool use_slot_layout = (slot_layout != nullptr && slot_layout->slot_bytes > 0ULL);
+    std::vector<size_t> expert_base_off(experts_.size(), 0u);
     size_t total_bytes = 0u;
-    for (const auto& e : experts_) {
+
+    for (size_t idx = 0u; idx < experts_.size(); ++idx) {
+        const auto& e = experts_[idx];
         if (e.is_empty_expert()) continue;
         if (!validate_raw_repack_bounds(e.codec_id, e.is_tiled, e.gw_ptr, e.gw_bytes,
                                         e.gs_ptr, e.gs_bytes, e.n_active, e.k_hidden) ||
@@ -255,9 +262,24 @@ orbiq_status_t PinnedExpertStore::materialize_pinned_uva(
         const size_t us_sz = e.is_tiled ? e.us_bytes : compute_tiled_s_bytes(e.codec_id, e.n_active, e.k_hidden, e.us_bytes);
         const size_t dw_sz = e.is_tiled ? e.dw_bytes : compute_tiled_w_bytes(e.codec_id, e.k_hidden, e.down_padded_k, e.dw_bytes);
         const size_t ds_sz = e.is_tiled ? e.ds_bytes : compute_tiled_s_bytes(e.codec_id, e.k_hidden, e.down_padded_k, e.ds_bytes);
-        total_bytes += static_cast<size_t>(align_up_256(gw_sz) + align_up_256(gs_sz) +
-                                           align_up_256(uw_sz) + align_up_256(us_sz) +
-                                           align_up_256(dw_sz) + align_up_256(ds_sz));
+
+        expert_base_off[idx] = total_bytes;
+        if (use_slot_layout) {
+            if (slot_layout->gw_offset + gw_sz > slot_layout->slot_bytes ||
+                slot_layout->gs_offset + gs_sz > slot_layout->slot_bytes ||
+                slot_layout->uw_offset + uw_sz > slot_layout->slot_bytes ||
+                slot_layout->us_offset + us_sz > slot_layout->slot_bytes ||
+                slot_layout->dw_offset + dw_sz > slot_layout->slot_bytes ||
+                slot_layout->ds_offset + ds_sz > slot_layout->slot_bytes) {
+                if (err_out) *err_out = "PinnedExpertStore: expert exceeds ExpertSlotLayout bounds";
+                return ORBIQ_ERR_INVALID_ARG;
+            }
+            total_bytes += static_cast<size_t>(slot_layout->slot_bytes);
+        } else {
+            total_bytes += static_cast<size_t>(align_up_256(gw_sz) + align_up_256(gs_sz) +
+                                               align_up_256(uw_sz) + align_up_256(us_sz) +
+                                               align_up_256(dw_sz) + align_up_256(ds_sz));
+        }
     }
     if (total_bytes == 0u) return ORBIQ_OK;
 
@@ -274,75 +296,114 @@ orbiq_status_t PinnedExpertStore::materialize_pinned_uva(
 
     uint8_t* h_base = static_cast<uint8_t*>(new_backing.host_ptr());
     const cuda::DevicePtr d_base = new_backing.device_ptr();
-    size_t off = 0u;
 
-    auto emit_weights = [&](omoe_codec_id_t codec, bool already_tiled,
-                            const uint8_t*& src, size_t& nbytes,
-                            uint32_t M, uint32_t K, uint64_t& dev_out) {
-        if (!src || nbytes == 0u || M == 0u) {
-            dev_out = 0ULL;
-            return;
+    auto process_range = [&](size_t idx_begin, size_t idx_end) {
+        for (size_t idx = idx_begin; idx < idx_end; ++idx) {
+            auto& e = experts_[idx];
+            cuda::DeviceExpertSlot us{};
+            if (!e.is_empty_expert()) {
+                const bool already_tiled = e.is_tiled;
+                size_t cur_off = expert_base_off[idx];
+
+                auto emit_w = [&](const uint8_t*& src, size_t& nbytes, uint32_t M, uint32_t K,
+                                  uint64_t fixed_sub_off, uint64_t& dev_out) {
+                    if (!src || nbytes == 0u || M == 0u) { dev_out = 0ULL; return; }
+                    const size_t dst_sz = already_tiled ? nbytes : compute_tiled_w_bytes(e.codec_id, M, K, nbytes);
+                    const size_t off = use_slot_layout ? (expert_base_off[idx] + static_cast<size_t>(fixed_sub_off)) : cur_off;
+                    uint8_t* dst = h_base + off;
+                    if (already_tiled || e.codec_id == OMOE_CODEC_RAW) {
+                        std::memcpy(dst, src, dst_sz);
+                    } else if (is_q2_codec(e.codec_id)) {
+                        cpu_repack_q2_tiles(src, dst, M, K);
+                    } else if (e.codec_id == OMOE_CODEC_Q4_KWT_L16) {
+                        cpu_repack_q4_tiles(src, dst, M, K);
+                    } else {
+                        std::memcpy(dst, src, dst_sz);
+                    }
+                    src     = dst;
+                    nbytes  = dst_sz;
+                    dev_out = d_base + off;
+                    if (!use_slot_layout) cur_off += static_cast<size_t>(align_up_256(dst_sz));
+                };
+
+                auto emit_s = [&](const uint8_t*& src, size_t& nbytes, uint32_t M, uint32_t K,
+                                  uint64_t fixed_sub_off, uint64_t& dev_out) {
+                    if (!src || nbytes == 0u || M == 0u) { dev_out = 0ULL; return; }
+                    const size_t dst_sz = already_tiled ? nbytes : compute_tiled_s_bytes(e.codec_id, M, K, nbytes);
+                    const size_t off = use_slot_layout ? (expert_base_off[idx] + static_cast<size_t>(fixed_sub_off)) : cur_off;
+                    uint8_t* dst = h_base + off;
+                    if (already_tiled || e.codec_id == OMOE_CODEC_RAW) {
+                        std::memcpy(dst, src, dst_sz);
+                    } else if (e.codec_id == OMOE_CODEC_Q4_KWT_L16) {
+                        cpu_repack_q4_scales(src, dst, M, K);
+                    } else if (is_q2_codec(e.codec_id)) {
+                        std::memset(dst, 0, dst_sz);
+                        std::memcpy(dst, src, std::min(nbytes, dst_sz));
+                    } else {
+                        std::memcpy(dst, src, dst_sz);
+                    }
+                    src     = dst;
+                    nbytes  = dst_sz;
+                    dev_out = d_base + off;
+                    if (!use_slot_layout) cur_off += static_cast<size_t>(align_up_256(dst_sz));
+                };
+
+                const uint64_t go = use_slot_layout ? slot_layout->gw_offset : 0ULL;
+                const uint64_t gso = use_slot_layout ? slot_layout->gs_offset : 0ULL;
+                const uint64_t uo = use_slot_layout ? slot_layout->uw_offset : 0ULL;
+                const uint64_t uso = use_slot_layout ? slot_layout->us_offset : 0ULL;
+                const uint64_t doff = use_slot_layout ? slot_layout->dw_offset : 0ULL;
+                const uint64_t dso = use_slot_layout ? slot_layout->ds_offset : 0ULL;
+
+                emit_w(e.gw_ptr, e.gw_bytes, e.n_active, e.k_hidden,      go,   us.gw);
+                emit_s(e.gs_ptr, e.gs_bytes, e.n_active, e.k_hidden,      gso,  us.gs);
+                emit_w(e.uw_ptr, e.uw_bytes, e.n_active, e.k_hidden,      uo,   us.uw);
+                emit_s(e.us_ptr, e.us_bytes, e.n_active, e.k_hidden,      uso,  us.us);
+                emit_w(e.dw_ptr, e.dw_bytes, e.k_hidden, e.down_padded_k, doff, us.dw);
+                emit_s(e.ds_ptr, e.ds_bytes, e.k_hidden, e.down_padded_k, dso,  us.ds);
+                if (e.codec_id != OMOE_CODEC_RAW) e.is_tiled = true;
+
+                if (use_slot_layout) {
+                    e.uva_slot_host_ptr = h_base + expert_base_off[idx];
+                    e.uva_slot_bytes    = static_cast<size_t>(slot_layout->slot_bytes);
+                } else {
+                    e.uva_slot_host_ptr = nullptr;
+                    e.uva_slot_bytes    = 0u;
+                }
+            }
+            us.n_active      = e.n_active;
+            us.down_padded_k = e.down_padded_k;
+            e.uva_slot       = us;
         }
-        const size_t dst_sz = already_tiled ? nbytes : compute_tiled_w_bytes(codec, M, K, nbytes);
-        uint8_t* dst = h_base + off;
-        if (already_tiled || codec == OMOE_CODEC_RAW) {
-            std::memcpy(dst, src, dst_sz);
-        } else if (is_q2_codec(codec)) {
-            cpu_repack_q2_tiles(src, dst, M, K);
-        } else if (codec == OMOE_CODEC_Q4_KWT_L16) {
-            cpu_repack_q4_tiles(src, dst, M, K);
-        } else {
-            std::memcpy(dst, src, dst_sz);
-        }
-        src     = dst;
-        nbytes  = dst_sz;
-        dev_out = d_base + off;
-        off    += static_cast<size_t>(align_up_256(dst_sz));
     };
 
-    auto emit_scales = [&](omoe_codec_id_t codec, bool already_tiled,
-                           const uint8_t*& src, size_t& nbytes,
-                           uint32_t M, uint32_t K, uint64_t& dev_out) {
-        if (!src || nbytes == 0u || M == 0u) {
-            dev_out = 0ULL;
-            return;
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t n_threads = (experts_.size() >= 64u && hw > 1u)
+        ? std::min<size_t>(static_cast<size_t>(hw), 8u)
+        : 1u;
+    if (n_threads <= 1u) {
+        process_range(0u, experts_.size());
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(n_threads);
+        const size_t chunk = (experts_.size() + n_threads - 1u) / n_threads;
+        for (size_t t = 0u; t < n_threads; ++t) {
+            const size_t b = t * chunk;
+            const size_t e = std::min(experts_.size(), b + chunk);
+            if (b < e) workers.emplace_back(process_range, b, e);
         }
-        const size_t dst_sz = already_tiled ? nbytes : compute_tiled_s_bytes(codec, M, K, nbytes);
-        uint8_t* dst = h_base + off;
-        if (already_tiled || codec == OMOE_CODEC_RAW) {
-            std::memcpy(dst, src, dst_sz);
-        } else if (codec == OMOE_CODEC_Q4_KWT_L16) {
-            cpu_repack_q4_scales(src, dst, M, K);
-        } else if (is_q2_codec(codec)) {
-            std::memset(dst, 0, dst_sz);
-            std::memcpy(dst, src, std::min(nbytes, dst_sz));
-        } else {
-            std::memcpy(dst, src, dst_sz);
-        }
-        src     = dst;
-        nbytes  = dst_sz;
-        dev_out = d_base + off;
-        off    += static_cast<size_t>(align_up_256(dst_sz));
-    };
-
-    for (auto& e : experts_) {
-        cuda::DeviceExpertSlot us{};
-        if (!e.is_empty_expert()) {
-            const bool t = e.is_tiled;
-            emit_weights(e.codec_id, t, e.gw_ptr, e.gw_bytes, e.n_active, e.k_hidden, us.gw);
-            emit_scales (e.codec_id, t, e.gs_ptr, e.gs_bytes, e.n_active, e.k_hidden, us.gs);
-            emit_weights(e.codec_id, t, e.uw_ptr, e.uw_bytes, e.n_active, e.k_hidden, us.uw);
-            emit_scales (e.codec_id, t, e.us_ptr, e.us_bytes, e.n_active, e.k_hidden, us.us);
-            emit_weights(e.codec_id, t, e.dw_ptr, e.dw_bytes, e.k_hidden, e.down_padded_k, us.dw);
-            emit_scales (e.codec_id, t, e.ds_ptr, e.ds_bytes, e.k_hidden, e.down_padded_k, us.ds);
-            if (e.codec_id != OMOE_CODEC_RAW) e.is_tiled = true;
-        }
-        us.n_active      = e.n_active;
-        us.down_padded_k = e.down_padded_k;
-        e.uva_slot       = us;
+        for (auto& w : workers) w.join();
     }
+
     pinned_backing_ = std::move(new_backing);
     return ORBIQ_OK;
+}
+
+std::vector<cuda::DeviceExpertSlot> PinnedExpertStore::collect_uva_slots() const {
+    std::vector<cuda::DeviceExpertSlot> out;
+    out.reserve(experts_.size());
+    for (const auto& e : experts_) out.push_back(e.uva_slot);
+    return out;
 }
 
 void PinnedExpertStore::clear() noexcept {
@@ -453,6 +514,22 @@ orbiq_status_t AsyncExpertDma::transfer_expert_to_slot_async(
 ) {
     if (desc.is_empty_expert() || desc.total_bytes() == 0u) return ORBIQ_OK;
 
+    // Fast 1-shot DMA path: expert is already pre-tiled in pinned host RAM in exact
+    // `ExpertSlotLayout` byte layout -> 1 single `cuMemcpyHtoDAsync`, 0 CPU memcpy, 0 repack!
+    if (desc.is_tiled && desc.uva_slot_host_ptr != nullptr && desc.uva_slot_bytes == layout_.slot_bytes &&
+        dst_slot.gw >= layout_.gw_offset) {
+        const cuda::DevicePtr dst_base = dst_slot.gw - layout_.gw_offset;
+        const orbiq_status_t st = driver_->memcpy_htod_async(
+            dst_base, desc.uva_slot_host_ptr, static_cast<size_t>(layout_.slot_bytes), stream);
+        if (st != ORBIQ_OK) {
+            if (err_out) *err_out = "AsyncExpertDma: 1-shot slot H2D failed: " + driver_->last_error();
+            return st;
+        }
+        ++total_dma_experts_;
+        total_dma_bytes_ += static_cast<size_t>(layout_.slot_bytes);
+        return ORBIQ_OK;
+    }
+
     const size_t stage_off =
         static_cast<size_t>(stage_idx % max_inflight_) * static_cast<size_t>(layout_.slot_bytes);
     uint8_t* stage_base = static_cast<uint8_t*>(staging_pinned_.host_ptr()) + stage_off;
@@ -535,6 +612,34 @@ orbiq_status_t AsyncExpertDma::upload_expert_sync(
     st = transfer_expert_to_slot_async(desc, dst_slot, 0u, stream, err_out);
     if (st != ORBIQ_OK) return st;
     return stream ? driver_->stream_synchronize(stream) : driver_->ctx_synchronize();
+}
+
+orbiq_status_t AsyncExpertDma::promote_expert_lfu_async(
+    const ExpertHostDesc& desc,
+    ExpertLruCache&       cache,
+    uint32_t              candidate_freq,
+    cuda::StreamHandle    stream,
+    bool*                 out_promoted,
+    std::string*          err_out
+) {
+    if (out_promoted) *out_promoted = false;
+    if (!initialized_) {
+        if (err_out) *err_out = "AsyncExpertDma not initialized";
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+    if (desc.is_empty_expert() || desc.total_bytes() == 0u) return ORBIQ_OK;
+
+    cuda::DeviceExpertSlot dst_slot{};
+    bool acquired = false;
+    orbiq_status_t st = cache.acquire_slot_for_lfu(
+        desc.layer_idx, desc.expert_idx, desc.n_active, desc.down_padded_k,
+        candidate_freq, stream, &dst_slot, &acquired, err_out);
+    if (st != ORBIQ_OK || !acquired) return st;
+
+    st = transfer_expert_to_slot_async(desc, dst_slot, 0u, stream, err_out);
+    if (st != ORBIQ_OK) return st;
+    if (out_promoted) *out_promoted = true;
+    return ORBIQ_OK;
 }
 
 orbiq_status_t AsyncExpertDma::prepare_layer_misses_async(

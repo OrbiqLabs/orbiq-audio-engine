@@ -349,7 +349,7 @@ int main() {
     // TEST 1: Load real codec.pth via TorchZipReader (< 550 MiB decoder-only FP16)
     // -------------------------------------------------------------------------
     std::printf("\n--- [TEST 1] DacDecoder Load from Real codec.pth (< 550 MiB VRAM) ---\n");
-    const std::string codec_path = "E:\\Orbiq\\models\\drama-3-Orbiq-Q2-Pro\\codec.pth";
+    const std::string codec_path = "E:\\Orbiq\\models\\drama-3-OMOE\\codec.pth";
     TorchZipReader zip;
     if (zip.open(codec_path, &err) != ORBIQ_OK) {
         check(false, "TorchZipReader::open(codec.pth)", err);

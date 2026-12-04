@@ -14,7 +14,7 @@ namespace orbiq::cuda {
 //   - External SplitMix64 RHT-256 / RHT-Full & fused INT8 activation quantization
 //   - Zero-sync device-indexed MoE down-prep (`down_padded_k` compaction)
 //   - Warp-tile GPU repacking for Q2/Q4 payloads & Q4 scales
-//   - Release codecs (`Q2_KWT_ALU_F12` + `ALU_IH2`, `Q4_KWT_L16`) & `RAW FP16`
+//   - Release codecs (`Q2_IHT_F12` + `Q2_IHT2`, `Q4_KWT_L16`) & `RAW FP16`
 //   - B=1 GEMV, multi-column batched prefill GEMM (`N >= 1`), GPU Q4/FP16 embed gather,
 //     and zero-sync device-indexed MoE (`d_layer_table[256]`, CUDA-Graph safe).
 class CudaCodecBackend final : public ICodecBackend {
@@ -205,6 +205,130 @@ public:
         uint32_t              M,
         uint32_t              K,
         StreamHandle          stream
+    );
+
+    // Load-time lossless GPU unpack (`Q4_KWT_L16` row-major -> `W8A8-b256` int8 + FP16 amax)
+    // and zero-LUT `dp4a.s32.s32` dense GEMV/GEMM dispatch.
+    orbiq_status_t unpack_q4_to_i8_b256(
+        DevicePtr             row_major_w_u32,
+        DevicePtr             row_major_s_fp16,
+        const CodecLutDevice& lut,
+        DevicePtr             out_w_i8,
+        DevicePtr             out_w_sc_fp16,
+        uint32_t              M,
+        uint32_t              K,
+        StreamHandle          stream
+    );
+
+    orbiq_status_t dense_gemv_prerot_i8(
+        DevicePtr    w_i8,
+        DevicePtr    w_sc_fp16,
+        DevicePtr    x_i8,
+        DevicePtr    x_sc_f32,
+        DevicePtr    y_f32,
+        uint32_t     M,
+        uint32_t     K,
+        StreamHandle stream
+    );
+
+    orbiq_status_t dense_gemm_prerot_i8(
+        DevicePtr    w_i8,
+        DevicePtr    w_sc_fp16,
+        DevicePtr    X_i8,
+        DevicePtr    X_sc_f32,
+        DevicePtr    Y_batch_f32,
+        uint32_t     N_tokens,
+        uint32_t     M,
+        uint32_t     K,
+        StreamHandle stream
+    );
+
+    orbiq_status_t dense_gemv_i8_b256(
+        DevicePtr       w_i8,
+        DevicePtr       w_sc_fp16,
+        DevicePtr       x_f32,
+        DevicePtr       y_f32,
+        uint32_t        M,
+        uint32_t        K,
+        uint64_t        rht_seed,
+        omoe_rht_mode_t rht_mode,
+        StreamHandle    stream
+    );
+
+    orbiq_status_t dense_gemm_i8_b256(
+        DevicePtr       w_i8,
+        DevicePtr       w_sc_fp16,
+        DevicePtr       X_batch_f32,
+        DevicePtr       Y_batch_f32,
+        uint32_t        N_tokens,
+        uint32_t        M,
+        uint32_t        K,
+        uint64_t        rht_seed,
+        omoe_rht_mode_t rht_mode,
+        StreamHandle    stream
+    );
+
+    // Load-time GPU unpack (`Q4_KWT_L16` -> `UINT6-asym-b256`, 6.125 bpw, 31.75 dB SQNR)
+    // and zero-LUT `dp4a.u32.s32` dense GEMV/GEMM dispatch (saves 25% DRAM + 546 MiB VRAM vs W8A8).
+    orbiq_status_t unpack_q4_to_u6_b256(
+        DevicePtr             row_major_w_u32,
+        DevicePtr             row_major_s_fp16,
+        const CodecLutDevice& lut,
+        DevicePtr             out_w_u6,
+        DevicePtr             out_w_sc_u32,
+        uint32_t              M,
+        uint32_t              K,
+        StreamHandle          stream
+    );
+
+    orbiq_status_t dense_gemv_prerot_u6(
+        DevicePtr    w_u6,
+        DevicePtr    w_sc_u32,
+        DevicePtr    x_i8,
+        DevicePtr    x_sc_f32,
+        DevicePtr    x_sum_i32,
+        DevicePtr    y_f32,
+        uint32_t     M,
+        uint32_t     K,
+        StreamHandle stream
+    );
+
+    orbiq_status_t dense_gemm_prerot_u6(
+        DevicePtr    w_u6,
+        DevicePtr    w_sc_u32,
+        DevicePtr    X_i8,
+        DevicePtr    X_sc_f32,
+        DevicePtr    X_sum_i32,
+        DevicePtr    Y_batch_f32,
+        uint32_t     N_tokens,
+        uint32_t     M,
+        uint32_t     K,
+        StreamHandle stream
+    );
+
+    orbiq_status_t dense_gemv_u6_b256(
+        DevicePtr       w_u6,
+        DevicePtr       w_sc_u32,
+        DevicePtr       x_f32,
+        DevicePtr       y_f32,
+        uint32_t        M,
+        uint32_t        K,
+        uint64_t        rht_seed,
+        omoe_rht_mode_t rht_mode,
+        StreamHandle    stream
+    );
+
+    orbiq_status_t dense_gemm_u6_b256(
+        DevicePtr       w_u6,
+        DevicePtr       w_sc_u32,
+        DevicePtr       X_batch_f32,
+        DevicePtr       Y_batch_f32,
+        uint32_t        N_tokens,
+        uint32_t        M,
+        uint32_t        K,
+        uint64_t        rht_seed,
+        omoe_rht_mode_t rht_mode,
+        StreamHandle    stream
     );
 
 private:

@@ -27,9 +27,9 @@ void check(bool cond, const char* expr, int line) {
 
 #define CHECK(expr) check(static_cast<bool>(expr), #expr, __LINE__)
 
-constexpr const char* kQ2ProOmoe  = "E:/Orbiq/models/drama-3-Orbiq-Q2-Pro/model.omoe";
-constexpr const char* kCodecPth   = "E:/Orbiq/models/drama-3-Orbiq-Q2-Pro/codec.pth";
-constexpr const char* kTokJson    = "E:/Orbiq/models/drama-3-Orbiq-Q2-Pro/tokenizer.json";
+constexpr const char* kDrama3Omoe = "E:/Orbiq/models/drama-3-OMOE/drama-3-OQ2_M.omoe";
+constexpr const char* kCodecPth   = "E:/Orbiq/models/drama-3-OMOE/codec.pth";
+constexpr const char* kTokJson    = "E:/Orbiq/models/drama-3-OMOE/tokenizer.json";
 
 void write_bytes_file(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
@@ -86,20 +86,20 @@ std::vector<uint8_t> build_synthetic_valid_omoe(std::vector<uint8_t> payload_byt
 void test_real_omoe_q2_pro() {
     using orbiq::format::OmoeReader;
 
-    // Real q2-pro bundle (31,525 tensors, Q2_KWT_ALU_F12 0 B LUT + Q4_KWT_L16 4096 B LUT, L0 zero_skip=true)
+    // Real OQ2_M bundle (31,525 tensors, Q2_IHT_F12 0 B LUT + Q4_KWT_L16 4096 B LUT, L0 zero_skip=true)
     OmoeReader pro;
     std::string err;
-    CHECK(pro.open(kQ2ProOmoe, &err) == ORBIQ_OK);
+    CHECK(pro.open(kDrama3Omoe, &err) == ORBIQ_OK);
     CHECK(pro.is_open());
     CHECK(pro.tensor_count() == 31525u);
     CHECK(pro.header().format_version == 1u);
     CHECK((pro.header().flags & OMOE_FLAG_HAS_ZERO_MASK) != 0u);
-    CHECK(pro.header().default_moe_codec == "Q2_KWT_ALU_F12");
+    CHECK(pro.header().default_moe_codec == "Q2_IHT_F12");
     CHECK(pro.header().shared_expert_codec == "Q4_KWT_L16");
     CHECK(pro.verify_header(&err) == ORBIQ_OK);
     CHECK(pro.verify_codec_tables_sha256(&err) == ORBIQ_OK);
 
-    const auto* alu_lut = pro.codec_table(OMOE_CODEC_Q2_KWT_ALU_F12, "L16_FSH5");
+    const auto* alu_lut = pro.codec_table(OMOE_CODEC_Q2_IHT_F12, "L16_FSH5");
     const auto* q4_lut  = pro.codec_table(OMOE_CODEC_Q4_KWT_L16, "V1_L16_WEYL_EM");
     CHECK(alu_lut != nullptr && alu_lut->nbytes == 0u && alu_lut->data.empty());
     CHECK(q4_lut != nullptr && q4_lut->nbytes == 4096u && q4_lut->data.size == 4096u);
@@ -107,7 +107,7 @@ void test_real_omoe_q2_pro() {
     const auto* pro_l0e0 = pro.find_tensor("layers.0.mlp.experts.0.gate_proj");
     CHECK(pro_l0e0 != nullptr);
     if (pro_l0e0) {
-        CHECK(pro_l0e0->codec_id == OMOE_CODEC_Q2_KWT_ALU_F12);
+        CHECK(pro_l0e0->codec_id == OMOE_CODEC_Q2_IHT_F12);
         CHECK(pro_l0e0->metadata.zero_skip == true);
         CHECK(pro_l0e0->metadata.n_active == 232u);
         CHECK(pro_l0e0->metadata.down_padded_k == 256u);
@@ -591,6 +591,6 @@ int main() {
         std::fprintf(stderr, "FAILED: %d assertions failed in test_format_and_tok\n", g_failures);
         return 1;
     }
-    std::printf("PASS: test_format_and_tok (G1-FORMAT green: q2-pro, codec.pth, HF BPE parity)\n");
+    std::printf("PASS: test_format_and_tok (G1-FORMAT green: drama-3-OQ2_M, codec.pth, HF BPE parity)\n");
     return 0;
 }

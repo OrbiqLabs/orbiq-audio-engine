@@ -74,7 +74,7 @@ class OrbiqModelInfo(ctypes.Structure):
         ("vram_used_bytes", ctypes.c_uint64),
         ("vram_budget_bytes", ctypes.c_uint64),
         ("architecture", ctypes.c_char * 64),
-        ("release_profile", ctypes.c_char * 64),
+        ("recipe", ctypes.c_char * 64),
         ("default_moe_codec", ctypes.c_char * 64),
         ("shared_expert_codec", ctypes.c_char * 64),
     ]

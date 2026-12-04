@@ -2,7 +2,7 @@
 
 Example:
     >>> from orbiq_engine import OrbiqEngine
-    >>> with OrbiqEngine.from_pretrained("OrbiqProject/drama-3-Orbiq-Q2-Pro") as eng:
+    >>> with OrbiqEngine.from_pretrained("OrbiqProject/drama-3-OMOE", quant="OQ2_M") as eng:
     ...     wav_bytes, telemetry = eng.synthesize_wav("Hello from Orbiq Engine!")
 """
 
@@ -102,7 +102,7 @@ class ModelInfo:
     vram_used_bytes: int
     vram_budget_bytes: int
     architecture: str
-    release_profile: str
+    recipe: str
     default_moe_codec: str
     shared_expert_codec: str
 
@@ -127,7 +127,7 @@ class ModelInfo:
             vram_used_bytes=int(c.vram_used_bytes),
             vram_budget_bytes=int(c.vram_budget_bytes),
             architecture=c.architecture.decode("utf-8", errors="replace"),
-            release_profile=c.release_profile.decode("utf-8", errors="replace"),
+            recipe=c.recipe.decode("utf-8", errors="replace"),
             default_moe_codec=c.default_moe_codec.decode("utf-8", errors="replace"),
             shared_expert_codec=c.shared_expert_codec.decode("utf-8", errors="replace"),
         )
@@ -278,15 +278,21 @@ class OrbiqEngine:
         cls,
         repo_id: str,
         *,
+        quant: Optional[str] = None,
         revision: Optional[str] = None,
         cache_dir: Optional[str | os.PathLike[str]] = None,
         token: Optional[str] = None,
         local_files_only: bool = False,
         **kwargs,
     ) -> "OrbiqEngine":
-        """Download a HuggingFace `.omoe` bundle via `huggingface_hub` and open natively."""
+        """Download a HuggingFace `.omoe` bundle via `huggingface_hub` and open natively.
+
+        Supports `from_pretrained("OrbiqProject/drama-3-OMOE", quant="OQ2_M")`
+        or shorthand `from_pretrained("OrbiqProject/drama-3-OMOE:OQ2_M")`.
+        """
         local_bundle = resolve_hf_bundle(
             repo_id,
+            quant=quant,
             revision=revision,
             cache_dir=cache_dir,
             token=token,

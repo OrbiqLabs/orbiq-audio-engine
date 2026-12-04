@@ -200,9 +200,11 @@ void orbiq_attn_qknorm_rope_paged_append_f32(
 
 // =============================================================================
 // 2. Paged GQA Decode + Fused Sigmoid Output Gate
-//    Grid: (n_q, batch), Block: 128 (4 warps). Device-scalar seq_lens -> CUDA Graph safe!
+//    Grid: (n_q, batch), Block: 256 (8 warps). Device-scalar seq_lens -> CUDA Graph safe!
+//    Fast head_dim==256 path keeps Q/O 100% in registers + vectorized `__ldg(uint4)` KV loads
+//    (zero SMEM inside token loop, 87.5% L2 cache reuse across 8:1 GQA heads).
 // =============================================================================
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(256, 4)
 void orbiq_paged_gqa_decode_f32(
     const float* __restrict__ q_rot,
     const float* __restrict__ q_and_gate,
@@ -230,27 +232,13 @@ void orbiq_paged_gqa_decode_f32(
     const u32 hk   = hq / (n_q / n_kv);
     const i32 total_len = seq_lens[b];
 
-    __shared__ float s_q[256];
-    __shared__ float s_warp_o[4][256];
-    __shared__ float s_m[4];
-    __shared__ float s_l[4];
+    __shared__ float s_warp_o[8][256];
+    __shared__ float s_m[8];
+    __shared__ float s_l[8];
 
     const unsigned long long qo_off = ((unsigned long long)b * n_q + hq) * head_dim;
-    for (u32 d = tid; d < head_dim; d += 128u) {
-        s_q[d] = q_rot[qo_off + d];
-        s_warp_o[0][d] = 0.0f;
-        s_warp_o[1][d] = 0.0f;
-        s_warp_o[2][d] = 0.0f;
-        s_warp_o[3][d] = 0.0f;
-    }
-    if (tid < 4u) {
-        s_m[tid] = -1e38f;
-        s_l[tid] = 0.0f;
-    }
-    __syncthreads();
-
     if (total_len <= 0) {
-        for (u32 d = tid; d < head_dim; d += 128u) out_f32[qo_off + d] = 0.0f;
+        if (tid < head_dim) out_f32[qo_off + tid] = 0.0f;
         return;
     }
 
@@ -258,30 +246,92 @@ void orbiq_paged_gqa_decode_f32(
     float m_w = -1e38f;
     float l_w = 0.0f;
 
-    for (u32 t = wid; t < (u32)total_len; t += 4u) {
-        const u32 lp = t / page_size;
-        const u32 sp = t - lp * page_size;
-        const u32 pp = (u32)bt_row[lp];
+    if (head_dim == 256u) {
+        // Pure register Q (8 floats/lane) + O (8 floats/lane) + coalesced uint4 KV loads!
+        const float4* q4 = reinterpret_cast<const float4*>(q_rot + qo_off);
+        const float4 qa = __ldg(q4 + lane * 2u + 0u);
+        const float4 qb = __ldg(q4 + lane * 2u + 1u);
+        const float q0 = qa.x, q1 = qa.y, q2 = qa.z, q3 = qa.w;
+        const float q4v = qb.x, q5 = qb.y, q6 = qb.z, q7 = qb.w;
+        float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+        float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
 
-        const unsigned long long k_off =
-            ((((unsigned long long)pp * 2u + 0u) * n_kv + hk) * page_size + sp) * head_dim;
-        const unsigned long long v_off =
-            ((((unsigned long long)pp * 2u + 1u) * n_kv + hk) * page_size + sp) * head_dim;
+        const u32 kv_page_stride_u4 = (u32)((unsigned long long)n_kv * page_size * 32u);
+        const u32 kv_head_off_u4    = hk * page_size * 32u;
+        const uint4* kv_u4 = reinterpret_cast<const uint4*>(kv_pages);
 
-        float dot = 0.0f;
-        for (u32 d = lane; d < head_dim; d += 32u) {
-            dot = fmaf(s_q[d], attn_fp16_to_f32(kv_pages[k_off + d]), dot);
+        for (u32 t = wid; t < (u32)total_len; t += 8u) {
+            const u32 lp = t / page_size;
+            const u32 sp = t - lp * page_size;
+            const u32 pp = (u32)bt_row[lp];
+
+            const unsigned long long k_u4_off =
+                ((unsigned long long)pp * 2u + 0u) * kv_page_stride_u4 + kv_head_off_u4 + sp * 32u + lane;
+            const unsigned long long v_u4_off =
+                ((unsigned long long)pp * 2u + 1u) * kv_page_stride_u4 + kv_head_off_u4 + sp * 32u + lane;
+
+            const uint4 kv = __ldg(kv_u4 + k_u4_off);
+            float dot = fmaf(q0, attn_fp16_to_f32((u16)(kv.x & 0xFFFFu)), 0.0f);
+            dot = fmaf(q1, attn_fp16_to_f32((u16)(kv.x >> 16u)),    dot);
+            dot = fmaf(q2, attn_fp16_to_f32((u16)(kv.y & 0xFFFFu)), dot);
+            dot = fmaf(q3, attn_fp16_to_f32((u16)(kv.y >> 16u)),    dot);
+            dot = fmaf(q4v,attn_fp16_to_f32((u16)(kv.z & 0xFFFFu)), dot);
+            dot = fmaf(q5, attn_fp16_to_f32((u16)(kv.z >> 16u)),    dot);
+            dot = fmaf(q6, attn_fp16_to_f32((u16)(kv.w & 0xFFFFu)), dot);
+            dot = fmaf(q7, attn_fp16_to_f32((u16)(kv.w >> 16u)),    dot);
+            dot = attn_warp_reduce_sum(dot) * attn_scale;
+
+            const uint4 vv = __ldg(kv_u4 + v_u4_off);
+            const float m_new   = fmaxf(m_w, dot);
+            const float exp_old = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+            const float p       = expf(dot - m_new);
+            o0 = fmaf(o0, exp_old, p * attn_fp16_to_f32((u16)(vv.x & 0xFFFFu)));
+            o1 = fmaf(o1, exp_old, p * attn_fp16_to_f32((u16)(vv.x >> 16u)));
+            o2 = fmaf(o2, exp_old, p * attn_fp16_to_f32((u16)(vv.y & 0xFFFFu)));
+            o3 = fmaf(o3, exp_old, p * attn_fp16_to_f32((u16)(vv.y >> 16u)));
+            o4 = fmaf(o4, exp_old, p * attn_fp16_to_f32((u16)(vv.z & 0xFFFFu)));
+            o5 = fmaf(o5, exp_old, p * attn_fp16_to_f32((u16)(vv.z >> 16u)));
+            o6 = fmaf(o6, exp_old, p * attn_fp16_to_f32((u16)(vv.w & 0xFFFFu)));
+            o7 = fmaf(o7, exp_old, p * attn_fp16_to_f32((u16)(vv.w >> 16u)));
+            m_w = m_new;
+            l_w = fmaf(l_w, exp_old, p);
         }
-        dot = attn_warp_reduce_sum(dot) * attn_scale;
 
-        const float m_new   = fmaxf(m_w, dot);
-        const float exp_old = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
-        const float p       = expf(dot - m_new);
-        for (u32 d = lane; d < head_dim; d += 32u) {
-            s_warp_o[wid][d] = fmaf(s_warp_o[wid][d], exp_old, p * attn_fp16_to_f32(kv_pages[v_off + d]));
+        const u32 d0 = lane << 3u;
+        s_warp_o[wid][d0 + 0u] = o0; s_warp_o[wid][d0 + 1u] = o1;
+        s_warp_o[wid][d0 + 2u] = o2; s_warp_o[wid][d0 + 3u] = o3;
+        s_warp_o[wid][d0 + 4u] = o4; s_warp_o[wid][d0 + 5u] = o5;
+        s_warp_o[wid][d0 + 6u] = o6; s_warp_o[wid][d0 + 7u] = o7;
+    } else {
+        for (u32 w = 0u; w < 8u; ++w) {
+            if (tid < head_dim) s_warp_o[w][tid] = 0.0f;
         }
-        m_w = m_new;
-        l_w = fmaf(l_w, exp_old, p);
+        __syncthreads();
+        for (u32 t = wid; t < (u32)total_len; t += 8u) {
+            const u32 lp = t / page_size;
+            const u32 sp = t - lp * page_size;
+            const u32 pp = (u32)bt_row[lp];
+
+            const unsigned long long k_off =
+                ((((unsigned long long)pp * 2u + 0u) * n_kv + hk) * page_size + sp) * head_dim;
+            const unsigned long long v_off =
+                ((((unsigned long long)pp * 2u + 1u) * n_kv + hk) * page_size + sp) * head_dim;
+
+            float dot = 0.0f;
+            for (u32 d = lane; d < head_dim; d += 32u) {
+                dot = fmaf(__ldg(q_rot + qo_off + d), attn_fp16_to_f32(__ldg(kv_pages + k_off + d)), dot);
+            }
+            dot = attn_warp_reduce_sum(dot) * attn_scale;
+
+            const float m_new   = fmaxf(m_w, dot);
+            const float exp_old = (l_w > 0.0f) ? expf(m_w - m_new) : 0.0f;
+            const float p       = expf(dot - m_new);
+            for (u32 d = lane; d < head_dim; d += 32u) {
+                s_warp_o[wid][d] = fmaf(s_warp_o[wid][d], exp_old, p * attn_fp16_to_f32(__ldg(kv_pages + v_off + d)));
+            }
+            m_w = m_new;
+            l_w = fmaf(l_w, exp_old, p);
+        }
     }
 
     if (lane == 0u) {
@@ -290,22 +340,31 @@ void orbiq_paged_gqa_decode_f32(
     }
     __syncthreads();
 
-    const float m_all = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
+    float m_all = fmaxf(fmaxf(s_m[0], s_m[1]), fmaxf(s_m[2], s_m[3]));
+    m_all = fmaxf(m_all, fmaxf(fmaxf(s_m[4], s_m[5]), fmaxf(s_m[6], s_m[7])));
     const float a0 = (s_l[0] > 0.0f) ? expf(s_m[0] - m_all) : 0.0f;
     const float a1 = (s_l[1] > 0.0f) ? expf(s_m[1] - m_all) : 0.0f;
     const float a2 = (s_l[2] > 0.0f) ? expf(s_m[2] - m_all) : 0.0f;
     const float a3 = (s_l[3] > 0.0f) ? expf(s_m[3] - m_all) : 0.0f;
-    const float l_all = (s_l[0] * a0 + s_l[1] * a1) + (s_l[2] * a2 + s_l[3] * a3);
+    const float a4 = (s_l[4] > 0.0f) ? expf(s_m[4] - m_all) : 0.0f;
+    const float a5 = (s_l[5] > 0.0f) ? expf(s_m[5] - m_all) : 0.0f;
+    const float a6 = (s_l[6] > 0.0f) ? expf(s_m[6] - m_all) : 0.0f;
+    const float a7 = (s_l[7] > 0.0f) ? expf(s_m[7] - m_all) : 0.0f;
+    const float l_all = ((s_l[0] * a0 + s_l[1] * a1) + (s_l[2] * a2 + s_l[3] * a3))
+                      + ((s_l[4] * a4 + s_l[5] * a5) + (s_l[6] * a6 + s_l[7] * a7));
     const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
 
-    for (u32 d = tid; d < head_dim; d += 128u) {
-        float val = ((s_warp_o[0][d] * a0 + s_warp_o[1][d] * a1) +
-                     (s_warp_o[2][d] * a2 + s_warp_o[3][d] * a3)) * inv_l;
+    if (tid < head_dim) {
+        const float sum_lo = (s_warp_o[0][tid] * a0 + s_warp_o[1][tid] * a1)
+                           + (s_warp_o[2][tid] * a2 + s_warp_o[3][tid] * a3);
+        const float sum_hi = (s_warp_o[4][tid] * a4 + s_warp_o[5][tid] * a5)
+                           + (s_warp_o[6][tid] * a6 + s_warp_o[7][tid] * a7);
+        float val = (sum_lo + sum_hi) * inv_l;
         if (gate_mode != 0) {
-            const float g_in = attn_read_gate(q_and_gate, b, hq, d, n_q, head_dim, q_row_stride, gate_mode);
+            const float g_in = attn_read_gate(q_and_gate, b, hq, tid, n_q, head_dim, q_row_stride, gate_mode);
             val *= 1.0f / (1.0f + expf(-g_in));
         }
-        out_f32[qo_off + d] = val;
+        out_f32[qo_off + tid] = val;
     }
 }
 

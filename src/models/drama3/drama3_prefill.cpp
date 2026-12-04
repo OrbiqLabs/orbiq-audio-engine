@@ -3,6 +3,7 @@
 #include "models/drama3/drama3_mtp.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace orbiq::models::drama3 {
@@ -72,7 +73,14 @@ orbiq_status_t run_moe_block(
     const float    eps   = cfg.rms_norm_eps;
     const bool     zc    = cfg.zero_centered_rmsnorm;
 
+    const bool prof_on = (ctx.prof != nullptr && ctx.prof->enabled && B == 1u);
+    auto prof_ts = [&]() -> std::chrono::steady_clock::time_point {
+        if (prof_on) (void)ctx.driver.stream_synchronize(stream);
+        return std::chrono::steady_clock::now();
+    };
+
     // 1. Post-attention RMSNorm + Router GEMV/GEMM + Top-K softmax
+    const auto tp0 = prof_ts();
     orbiq_status_t st = ctx.ops.zero_centered_rmsnorm(
         ws.d_h, ly.post_norm.ptr, ws.d_h_norm, B, H, eps, stream, zc, ly.post_norm.is_f32);
     if (st != ORBIQ_OK) return st;
@@ -85,40 +93,117 @@ orbiq_status_t run_moe_block(
         }
     }
 
-    // 2. On Tier H: read tiny `B * K` top-k IDs and immediately fire async miss DMA on `copy_stream`
-    //    BEFORE launching `shared_expert` + input RHT on `compute_stream` so they overlap!
+    // 2. On Tier H:
+    //    - In `uva_zero_sync_mode`: all 10,240 entries of `d_layer_table` are pre-bound
+    //      (hot experts -> VRAM slab, cold experts -> pre-tiled UVA). Zero per-layer host sync!
+    //      We simply append `d_topk_ids` to a tiny device log (`d_step_topk_log` / `d_prefill_topk_log`),
+    //      making the entire 40-layer backbone 100% CUDA-Graph capturable even on 6 GB GPUs!
+    //    - In Staging DMA fallback mode: read `B * K` top-k IDs and overlap async H2D + repack
+    //      on `copy_stream` behind `shared_expert` + input RHT on `compute_stream`.
     runtime::LayerMissPlan miss_plan{};
     if (ly.has_routed_moe && !ctx.all_experts_resident) {
-        int32_t* h_ids = static_cast<int32_t*>(ws.h_topk_ids_pinned.host_ptr());
-        const size_t ids_bytes = static_cast<size_t>(B) * K * sizeof(int32_t);
-        if ((st = ctx.driver.memcpy_dtoh_async(h_ids, ws.d_topk_ids, ids_bytes, stream)) != ORBIQ_OK ||
-            (st = ws.topk_ready_ev.record(stream)) != ORBIQ_OK ||
-            (st = ws.topk_ready_ev.synchronize()) != ORBIQ_OK) {
-            return st;
-        }
-        ws.scratch_req_experts.clear();
-        ws.scratch_req_experts.reserve(static_cast<size_t>(B) * K);
-        for (size_t i = 0u; i < static_cast<size_t>(B) * K; ++i) {
-            const int32_t eid = h_ids[i];
-            if (eid >= 0 && static_cast<uint32_t>(eid) < E) {
-                ws.scratch_req_experts.push_back(static_cast<uint32_t>(eid));
+        if (ctx.uva_zero_sync_mode) {
+            const size_t ids_bytes = static_cast<size_t>(B) * K * sizeof(int32_t);
+            const cuda::DevicePtr log_dst = (B == 1u)
+                ? (ws.d_step_topk_log + static_cast<size_t>(L) * K * sizeof(int32_t))
+                : (ws.d_prefill_topk_log + static_cast<size_t>(L) * B * K * sizeof(int32_t));
+            st = ctx.driver.memcpy_dtod_async(log_dst, ws.d_topk_ids, ids_bytes, stream);
+            if (st != ORBIQ_OK) return st;
+        } else {
+            int32_t* h_ids = static_cast<int32_t*>(ws.h_topk_ids_pinned.host_ptr());
+            const size_t ids_bytes = static_cast<size_t>(B) * K * sizeof(int32_t);
+            if ((st = ctx.driver.memcpy_dtoh_async(h_ids, ws.d_topk_ids, ids_bytes, stream)) != ORBIQ_OK ||
+                (st = ws.topk_ready_ev.record(stream)) != ORBIQ_OK ||
+                (st = ws.topk_ready_ev.synchronize()) != ORBIQ_OK) {
+                return st;
             }
+            ws.scratch_req_experts.clear();
+            ws.scratch_req_experts.reserve(static_cast<size_t>(B) * K);
+            for (size_t i = 0u; i < static_cast<size_t>(B) * K; ++i) {
+                const int32_t eid = h_ids[i];
+                if (eid >= 0 && static_cast<uint32_t>(eid) < E) {
+                    ws.scratch_req_experts.push_back(static_cast<uint32_t>(eid));
+                    if (prof_on && !ctx.prof->expert_freq.empty()) {
+                        ++ctx.prof->expert_freq[static_cast<size_t>(L) * E + static_cast<uint32_t>(eid)];
+                    }
+                }
+            }
+            ctx.expert_cache.begin_layer_epoch();
+            st = ctx.async_dma.prepare_layer_misses_async(
+                L, ws.scratch_req_experts, ctx.expert_store, ctx.expert_cache, stream, miss_plan, err_out);
+            if (st != ORBIQ_OK) return st;
         }
-        ctx.expert_cache.begin_layer_epoch();
-        st = ctx.async_dma.prepare_layer_misses_async(
-            L, ws.scratch_req_experts, ctx.expert_store, ctx.expert_cache, stream, miss_plan, err_out);
-        if (st != ORBIQ_OK) return st;
     }
+    const auto tp1 = prof_ts();
+    if (prof_on) ctx.prof->router_sync_dma_ms += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
     // 3. Shared Expert (overlapped with Tier H miss DMA on `copy_stream`!)
+    const bool share_u6_rot =
+        (ly.moe_shared_w1.is_u6_b256() && ly.moe_shared_w3.is_u6_b256() &&
+         ly.moe_shared_w1.rht_seed == ly.moe_shared_w3.rht_seed &&
+         ly.moe_shared_w1.rht_mode == ly.moe_shared_w3.rht_mode);
+
+    const bool share_i8_rot =
+        (ly.moe_shared_w1.is_i8_b256() && ly.moe_shared_w3.is_i8_b256() &&
+         ly.moe_shared_w1.rht_seed == ly.moe_shared_w3.rht_seed &&
+         ly.moe_shared_w1.rht_mode == ly.moe_shared_w3.rht_mode);
+
     const bool share_q4_rot =
-        (ly.moe_shared_w1.codec_id == OMOE_CODEC_Q4_KWT_L16 &&
+        (ly.moe_shared_w1.unpack_mode == DenseUnpackMode::None &&
+         ly.moe_shared_w3.unpack_mode == DenseUnpackMode::None &&
+         ly.moe_shared_w1.codec_id == OMOE_CODEC_Q4_KWT_L16 &&
          ly.moe_shared_w3.codec_id == OMOE_CODEC_Q4_KWT_L16 &&
          ly.moe_shared_w1.rht_seed == ly.moe_shared_w3.rht_seed &&
          ly.moe_shared_w1.rht_mode == ly.moe_shared_w3.rht_mode &&
          ly.moe_shared_w1.rht_mode != OMOE_RHT_NONE && ly.moe_shared_w1.rht_seed != 0ULL);
 
-    if (share_q4_rot) {
+    if (share_u6_rot) {
+        st = ctx.codec.rht256_quant_i8(ws.d_h_norm, ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum,
+                                       B, H, ly.moe_shared_w1.rht_seed, ly.moe_shared_w1.rht_mode, stream);
+        if (st != ORBIQ_OK) return st;
+        if (B == 1u) {
+            if ((st = ctx.codec.dense_gemv_prerot_u6(ly.moe_shared_w1.w_tiles, ly.moe_shared_w1.scales,
+                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum, ws.d_shared_g,
+                                                     ly.moe_shared_w1.M, H, stream)) != ORBIQ_OK ||
+                (st = ctx.codec.dense_gemv_prerot_u6(ly.moe_shared_w3.w_tiles, ly.moe_shared_w3.scales,
+                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum, ws.d_shared_u,
+                                                     ly.moe_shared_w3.M, H, stream)) != ORBIQ_OK) {
+                return st;
+            }
+        } else {
+            if ((st = ctx.codec.dense_gemm_prerot_u6(ly.moe_shared_w1.w_tiles, ly.moe_shared_w1.scales,
+                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum, ws.d_shared_g,
+                                                     B, ly.moe_shared_w1.M, H, stream)) != ORBIQ_OK ||
+                (st = ctx.codec.dense_gemm_prerot_u6(ly.moe_shared_w3.w_tiles, ly.moe_shared_w3.scales,
+                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum, ws.d_shared_u,
+                                                     B, ly.moe_shared_w3.M, H, stream)) != ORBIQ_OK) {
+                return st;
+            }
+        }
+    } else if (share_i8_rot) {
+        st = ctx.codec.rht256_quant_i8(ws.d_h_norm, ws.d_moe_x_i8, ws.d_moe_x_sc, 0ULL,
+                                       B, H, ly.moe_shared_w1.rht_seed, ly.moe_shared_w1.rht_mode, stream);
+        if (st != ORBIQ_OK) return st;
+        if (B == 1u) {
+            if ((st = ctx.codec.dense_gemv_prerot_i8(ly.moe_shared_w1.w_tiles, ly.moe_shared_w1.scales,
+                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_shared_g,
+                                                     ly.moe_shared_w1.M, H, stream)) != ORBIQ_OK ||
+                (st = ctx.codec.dense_gemv_prerot_i8(ly.moe_shared_w3.w_tiles, ly.moe_shared_w3.scales,
+                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_shared_u,
+                                                     ly.moe_shared_w3.M, H, stream)) != ORBIQ_OK) {
+                return st;
+            }
+        } else {
+            if ((st = ctx.codec.dense_gemm_prerot_i8(ly.moe_shared_w1.w_tiles, ly.moe_shared_w1.scales,
+                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_shared_g,
+                                                     B, ly.moe_shared_w1.M, H, stream)) != ORBIQ_OK ||
+                (st = ctx.codec.dense_gemm_prerot_i8(ly.moe_shared_w3.w_tiles, ly.moe_shared_w3.scales,
+                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_shared_u,
+                                                     B, ly.moe_shared_w3.M, H, stream)) != ORBIQ_OK) {
+                return st;
+            }
+        }
+    } else if (share_q4_rot) {
         st = ctx.codec.rht_forward(ws.d_h_norm, ws.d_moe_x_f32, B, H,
                                    ly.moe_shared_w1.rht_seed, ly.moe_shared_w1.rht_mode, stream);
         if (st != ORBIQ_OK) return st;
@@ -180,6 +265,9 @@ orbiq_status_t run_moe_block(
         x_sum  = ws.d_moe_x_sum;
     }
 
+    const auto tp2 = prof_ts();
+    if (prof_on) ctx.prof->shared_exp_ms += std::chrono::duration<double, std::milli>(tp2 - tp1).count();
+
     // 5. GPU-side event fence on Tier H miss DMA (zero host stall)
     if (miss_plan.dma_launched) {
         st = ctx.async_dma.wait_misses_on_compute_stream(stream);
@@ -203,6 +291,8 @@ orbiq_status_t run_moe_block(
         if (err_out && err_out->empty()) *err_out = ctx.codec.last_error();
         return st;
     }
+    const auto tp3 = prof_ts();
+    if (prof_on) ctx.prof->routed_moe_ms += std::chrono::duration<double, std::milli>(tp3 - tp2).count();
 
     return ORBIQ_OK;
 }
@@ -216,6 +306,8 @@ orbiq_status_t run_moe_block(
 void Drama3Workspace::reset() noexcept {
     topk_ready_ev.destroy();
     h_topk_ids_pinned.free();
+    h_step_topk_pinned.free();
+    h_prefill_topk_pinned.free();
     h_sem_token_pinned.free();
     h_mtp_codes_pinned.free();
     slab.free();
@@ -323,6 +415,10 @@ orbiq_status_t Drama3Workspace::init(
     const size_t off_sem_rng    = add_sz(8u);
     const size_t off_mtp_rng    = add_sz(8u);
     const size_t off_slot_id    = add_sz(4u);
+    const size_t step_log_elems    = static_cast<size_t>(std::max<uint32_t>(cfg.num_layers, 1u)) * K_topk;
+    const size_t prefill_log_elems = step_log_elems * B;
+    const size_t off_step_topk     = add_sz(step_log_elems * sizeof(int32_t));
+    const size_t off_prefill_topk  = add_sz(prefill_log_elems * sizeof(int32_t));
 
     orbiq_status_t st = slab.allocate(driver, total);
     if (st != ORBIQ_OK) {
@@ -378,11 +474,15 @@ orbiq_status_t Drama3Workspace::init(
     d_sem_token     = base + off_sem_tok;
     d_ras_ring      = base + off_ras_ring;
     d_ras_hist_len  = base + off_ras_len;
-    d_sem_rng       = base + off_sem_rng;
-    d_mtp_rng       = base + off_mtp_rng;
-    d_slot_id_buf   = base + off_slot_id;
+    d_sem_rng          = base + off_sem_rng;
+    d_mtp_rng          = base + off_mtp_rng;
+    d_slot_id_buf      = base + off_slot_id;
+    d_step_topk_log    = base + off_step_topk;
+    d_prefill_topk_log = base + off_prefill_topk;
 
     if ((st = h_topk_ids_pinned.allocate(driver, BK * sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
+        (st = h_step_topk_pinned.allocate(driver, step_log_elems * sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
+        (st = h_prefill_topk_pinned.allocate(driver, prefill_log_elems * sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
         (st = h_sem_token_pinned.allocate(driver, sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
         (st = h_mtp_codes_pinned.allocate(driver, 16u * sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
         (st = topk_ready_ev.create(driver, cuda::kCuEventDisableTiming)) != ORBIQ_OK) {
@@ -412,9 +512,20 @@ orbiq_status_t dispatch_linear(
     std::string*              err_out
 ) {
     if (!w.valid() || B == 0u) return ORBIQ_ERR_INVALID_ARG;
-    const orbiq_status_t st = (B == 1u)
-        ? codec.dense_gemv(w.codec_id, w.w_tiles, w.scales, w.lut, x_f32, y_f32, w.M, w.K, w.rht_seed, w.rht_mode, stream)
-        : codec.dense_gemm(w.codec_id, w.w_tiles, w.scales, w.lut, x_f32, y_f32, B, w.M, w.K, w.rht_seed, w.rht_mode, stream);
+    orbiq_status_t st = ORBIQ_OK;
+    if (w.is_u6_b256()) {
+        st = (B == 1u)
+            ? codec.dense_gemv_u6_b256(w.w_tiles, w.scales, x_f32, y_f32, w.M, w.K, w.rht_seed, w.rht_mode, stream)
+            : codec.dense_gemm_u6_b256(w.w_tiles, w.scales, x_f32, y_f32, B, w.M, w.K, w.rht_seed, w.rht_mode, stream);
+    } else if (w.is_i8_b256()) {
+        st = (B == 1u)
+            ? codec.dense_gemv_i8_b256(w.w_tiles, w.scales, x_f32, y_f32, w.M, w.K, w.rht_seed, w.rht_mode, stream)
+            : codec.dense_gemm_i8_b256(w.w_tiles, w.scales, x_f32, y_f32, B, w.M, w.K, w.rht_seed, w.rht_mode, stream);
+    } else {
+        st = (B == 1u)
+            ? codec.dense_gemv(w.codec_id, w.w_tiles, w.scales, w.lut, x_f32, y_f32, w.M, w.K, w.rht_seed, w.rht_mode, stream)
+            : codec.dense_gemm(w.codec_id, w.w_tiles, w.scales, w.lut, x_f32, y_f32, B, w.M, w.K, w.rht_seed, w.rht_mode, stream);
+    }
     if (st != ORBIQ_OK && err_out && err_out->empty()) *err_out = codec.last_error();
     return st;
 }
@@ -438,8 +549,11 @@ orbiq_status_t run_backbone_decode_step(
 
     const uint32_t n_layers = (ctx.max_layers > 0u && ctx.max_layers < cfg.num_layers)
         ? ctx.max_layers : cfg.num_layers;
+    const bool prof_on = (ctx.prof != nullptr && ctx.prof->enabled);
     for (uint32_t L = 0u; L < n_layers; ++L) {
         const Drama3BackboneLayer& ly = w.layers()[L];
+        if (prof_on) (void)ctx.driver.stream_synchronize(stream);
+        const auto ta0 = std::chrono::steady_clock::now();
         orbiq_status_t st = ctx.ops.zero_centered_rmsnorm(
             ws.d_h, ly.input_norm.ptr, ws.d_h_norm, 1u, H, eps, stream, zc, ly.input_norm.is_f32);
         if (st != ORBIQ_OK) return st;
@@ -475,6 +589,10 @@ orbiq_status_t run_backbone_decode_step(
                 (st = ctx.ops.axpy(ws.d_h, ws.d_tmp_h, 1.0f, H, stream)) != ORBIQ_OK) {
                 return st;
             }
+        }
+        if (prof_on) {
+            (void)ctx.driver.stream_synchronize(stream);
+            ctx.prof->attn_gdn_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
         }
 
         if ((st = run_moe_block(ctx, L, 1u, stream, err_out)) != ORBIQ_OK) return st;
@@ -608,8 +726,37 @@ orbiq_status_t run_backbone_prefill_range(
             }
         }
 
-        // Synchronize stream before next chunk overwrites `ws.h_in_rows` on CPU
-        if (chunk_start + B < end_row) {
+        // In `uva_zero_sync_mode`, read back this prefill chunk's device-logged top-k IDs
+        // ONCE per chunk (zero per-layer sync!) to populate frequency counts & cache stats.
+        const bool collect_prefill_freq =
+            (ctx.uva_zero_sync_mode && !ctx.all_experts_resident && ctx.expert_freq_acc != nullptr);
+        if (collect_prefill_freq) {
+            const uint32_t n_layers = (ctx.max_layers > 0u && ctx.max_layers < cfg.num_layers)
+                ? ctx.max_layers : cfg.num_layers;
+            const size_t n_ids = static_cast<size_t>(n_layers) * B * cfg.top_k;
+            const cuda::DevicePtr src_log = (B == 1u) ? ws.d_step_topk_log : ws.d_prefill_topk_log;
+            void* dst_h = (B == 1u) ? ws.h_step_topk_pinned.host_ptr() : ws.h_prefill_topk_pinned.host_ptr();
+            if ((st = ctx.driver.memcpy_dtoh_async(dst_h, src_log, n_ids * sizeof(int32_t), stream)) != ORBIQ_OK ||
+                (st = ctx.driver.stream_synchronize(stream)) != ORBIQ_OK) {
+                return st;
+            }
+            const int32_t* ids = static_cast<const int32_t*>(dst_h);
+            const uint32_t E = cfg.num_experts;
+            const uint32_t K = cfg.top_k;
+            for (uint32_t L = 0u; L < n_layers; ++L) {
+                if (!w.layers()[L].has_routed_moe) continue;
+                const size_t base = static_cast<size_t>(L) * B * K;
+                for (size_t j = 0u; j < static_cast<size_t>(B) * K; ++j) {
+                    const int32_t eid = ids[base + j];
+                    if (eid >= 0 && static_cast<uint32_t>(eid) < E) {
+                        const size_t fi = static_cast<size_t>(L) * E + static_cast<uint32_t>(eid);
+                        if (fi < ctx.expert_freq_acc->size()) ++(*ctx.expert_freq_acc)[fi];
+                        (void)ctx.expert_cache.record_external_access(L, static_cast<uint32_t>(eid));
+                    }
+                }
+            }
+        } else if (chunk_start + B < end_row) {
+            // Synchronize stream before next chunk overwrites `ws.h_in_rows` on CPU
             if ((st = ctx.driver.stream_synchronize(stream)) != ORBIQ_OK) return st;
         }
         chunk_start += B;

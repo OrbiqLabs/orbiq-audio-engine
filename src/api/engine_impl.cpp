@@ -38,16 +38,6 @@ bool has_remote_scheme(std::string_view p) noexcept {
            p.rfind("hf://", 0) == 0;
 }
 
-std::filesystem::path path_from_utf8(const std::string& utf8) {
-    const auto* u8 = reinterpret_cast<const char8_t*>(utf8.data());
-    return std::filesystem::path(std::u8string_view(u8, utf8.size()));
-}
-
-std::string path_to_utf8(const std::filesystem::path& p) {
-    const std::u8string u8 = p.u8string();
-    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
-}
-
 } // namespace
 
 void set_thread_last_error(std::string msg) {
@@ -78,26 +68,14 @@ orbiq_status_t resolve_local_omoe_path(
         return ORBIQ_ERR_INVALID_ARG;
     }
 
-    namespace fs = std::filesystem;
-    std::error_code ec;
-    const fs::path p = path_from_utf8(bundle_or_omoe_path);
-    if (fs::is_directory(p, ec)) {
-        const fs::path model_p = p / "model.omoe";
-        if (!fs::is_regular_file(model_p, ec)) {
-            if (err_out) *err_out = "Bundle directory missing model.omoe: " + bundle_or_omoe_path;
-            return ORBIQ_ERR_IO;
-        }
-        out_omoe_path = path_to_utf8(model_p);
-        out_has_codec_pth = fs::is_regular_file(p / "codec.pth", ec);
-        return ORBIQ_OK;
+    models::drama3::Drama3Config cfg{};
+    const orbiq_status_t rp = models::drama3::Drama3Config::resolve_paths(bundle_or_omoe_path, cfg, err_out);
+    if (rp != ORBIQ_OK) {
+        return (rp == ORBIQ_ERR_NOT_FOUND) ? ORBIQ_ERR_IO : rp;
     }
-    if (fs::is_regular_file(p, ec)) {
-        out_omoe_path = bundle_or_omoe_path;
-        out_has_codec_pth = fs::is_regular_file(p.parent_path() / "codec.pth", ec);
-        return ORBIQ_OK;
-    }
-    if (err_out) *err_out = "Model path does not exist: " + bundle_or_omoe_path;
-    return ORBIQ_ERR_IO;
+    out_omoe_path     = cfg.omoe_path;
+    out_has_codec_pth = cfg.has_audio_codec;
+    return ORBIQ_OK;
 }
 
 orbiq_status_t inspect_local_path(
@@ -142,7 +120,8 @@ orbiq_status_t inspect_local_path(
         if (const auto* v = mm.find("num_experts"))           out_info->num_experts = static_cast<uint32_t>(v->as_uint64());
         if (const auto* v = mm.find("top_k"))                 out_info->top_k = static_cast<uint32_t>(v->as_uint64());
         if (const auto* v = mm.find("architecture"))          copy_cstr(out_info->architecture, sizeof(out_info->architecture), v->as_string());
-        if (const auto* v = mm.find("release_profile"))       copy_cstr(out_info->release_profile, sizeof(out_info->release_profile), v->as_string());
+        if (const auto* v = mm.find("recipe"))                copy_cstr(out_info->recipe, sizeof(out_info->recipe), v->as_string());
+        else if (const auto* v2 = mm.find("release_profile")) copy_cstr(out_info->recipe, sizeof(out_info->recipe), v2->as_string());
     }
     if (out_info->vocab_size == 0u) {
         if (const auto* emb = reader.find_tensor("model.language_model.embed_tokens.weight")) {
@@ -151,8 +130,12 @@ orbiq_status_t inspect_local_path(
             }
         }
     }
-    copy_cstr(out_info->default_moe_codec, sizeof(out_info->default_moe_codec), reader.header().default_moe_codec);
-    copy_cstr(out_info->shared_expert_codec, sizeof(out_info->shared_expert_codec), reader.header().shared_expert_codec);
+    const omoe_codec_id_t moe_cid = format::parse_omoe_codec_id(reader.header().default_moe_codec);
+    const omoe_codec_id_t sh_cid  = format::parse_omoe_codec_id(reader.header().shared_expert_codec);
+    copy_cstr(out_info->default_moe_codec, sizeof(out_info->default_moe_codec),
+              (moe_cid != OMOE_CODEC_UNKNOWN) ? format::codec_id_to_string(moe_cid) : std::string_view(reader.header().default_moe_codec));
+    copy_cstr(out_info->shared_expert_codec, sizeof(out_info->shared_expert_codec),
+              (sh_cid != OMOE_CODEC_UNKNOWN) ? format::codec_id_to_string(sh_cid) : std::string_view(reader.header().shared_expert_codec));
     return ORBIQ_OK;
 }
 

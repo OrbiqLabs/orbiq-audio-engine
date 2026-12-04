@@ -40,12 +40,12 @@ struct Drama3Config {
     std::string codec_path;
     bool        has_audio_codec = false;
 
-    // Model identity & quantization profile
+    // Model identity & quantization recipe
     std::string     architecture        = "FishOmniModel";
-    std::string     release_profile     = "q2-pro";
-    std::string     default_moe_codec   = "Q2_KWT_ALU_F12";
+    std::string     recipe              = "OQ2_M";
+    std::string     default_moe_codec   = "Q2_IHT_F12";
     std::string     shared_expert_codec = "Q4_KWT_L16";
-    omoe_codec_id_t moe_codec_id        = OMOE_CODEC_Q2_KWT_ALU_F12;
+    omoe_codec_id_t moe_codec_id        = OMOE_CODEC_Q2_IHT_F12;
     omoe_codec_id_t shared_codec_id     = OMOE_CODEC_Q4_KWT_L16;
 
     // Backbone dimensions (defaults match Fish Drama-3-35B)

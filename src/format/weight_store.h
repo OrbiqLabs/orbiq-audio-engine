@@ -41,21 +41,21 @@ public:
 
 // Shared canonical string <-> enum helpers for `.omoe` v1 and `codec.pth`.
 inline omoe_codec_id_t parse_omoe_codec_id(std::string_view s) noexcept {
-    if (s == "RAW")             return OMOE_CODEC_RAW;
-    if (s == "Q2_KWT_ALU_F12")  return OMOE_CODEC_Q2_KWT_ALU_F12;
-    if (s == "Q4_KWT_L16")      return OMOE_CODEC_Q4_KWT_L16;
-    if (s == "Q2_KWT_ALU_IH2")  return OMOE_CODEC_Q2_KWT_ALU_IH2;
+    if (s == "RAW")                                    return OMOE_CODEC_RAW;
+    if (s == "Q2_IHT_F12" || s == "Q2_KWT_ALU_F12")    return OMOE_CODEC_Q2_IHT_F12;
+    if (s == "Q4_KWT_L16")                             return OMOE_CODEC_Q4_KWT_L16;
+    if (s == "Q2_IHT2"    || s == "Q2_KWT_ALU_IH2")    return OMOE_CODEC_Q2_IHT2;
     return OMOE_CODEC_UNKNOWN;
 }
 
 inline std::string_view codec_id_to_string(omoe_codec_id_t id) noexcept {
     switch (id) {
-        case OMOE_CODEC_RAW:            return "RAW";
-        case OMOE_CODEC_Q2_KWT_ALU_F12: return "Q2_KWT_ALU_F12";
-        case OMOE_CODEC_Q4_KWT_L16:     return "Q4_KWT_L16";
-        case OMOE_CODEC_Q2_KWT_ALU_IH2: return "Q2_KWT_ALU_IH2";
+        case OMOE_CODEC_RAW:        return "RAW";
+        case OMOE_CODEC_Q2_IHT_F12: return "Q2_IHT_F12";
+        case OMOE_CODEC_Q4_KWT_L16: return "Q4_KWT_L16";
+        case OMOE_CODEC_Q2_IHT2:    return "Q2_IHT2";
         case OMOE_CODEC_UNKNOWN:
-        default:                        return "UNKNOWN";
+        default:                    return "UNKNOWN";
     }
 }
 

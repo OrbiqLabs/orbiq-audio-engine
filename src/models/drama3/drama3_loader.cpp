@@ -165,8 +165,10 @@ const format::OmoeTensorView* find_any(
 
 void Drama3Weights::reset() noexcept {
     slabs_.clear();
-    slab_cursor_       = 0u;
-    core_vram_bytes_   = 0u;
+    slab_cursor_         = 0u;
+    core_vram_bytes_     = 0u;
+    i8_unpacked_count_   = 0u;
+    i8_extra_vram_bytes_ = 0u;
     d_lut_q4_.free();
     h_lut_q4_          = nullptr;
     q4_lut_            = cuda::CodecLutDevice{};
@@ -416,7 +418,10 @@ orbiq_status_t Drama3Weights::upload_linear_weight(
     cuda::DeviceBuffer&       staging_raw,
     Drama3LinearWeight&       out,
     cuda::StreamHandle        stream,
-    std::string*              err_out
+    std::string*              err_out,
+    bool                      allow_i8_unpack,
+    size_t*                   i8_budget_rem,
+    DenseUnpackMode           unpack_target
 ) {
     out = Drama3LinearWeight{};
     const auto* tv = find_any(reader, name, fallback_name);
@@ -467,14 +472,14 @@ orbiq_status_t Drama3Weights::upload_linear_weight(
         return ORBIQ_ERR_UNSUPPORTED;
     }
 
-    // Quantized Q4_KWT_L16 / Q2_KWT_ALU_F12: upload raw & GPU warp-tile repack.
+    // Quantized Q4_KWT_L16 / Q2_IHT_F12 / Q2_IHT2: upload raw & GPU warp-tile repack.
     if (tv->codec_id == OMOE_CODEC_Q4_KWT_L16) {
         out.lut = q4_lut_;
         out.lut.gamma = tv->gamma;
-    } else if (tv->codec_id == OMOE_CODEC_Q2_KWT_ALU_F12) {
+    } else if (tv->codec_id == OMOE_CODEC_Q2_IHT_F12 || tv->codec_id == OMOE_CODEC_Q2_IHT2) {
         out.lut = cuda::CodecLutDevice::for_alu_f12(
             tv->gamma, tv->metadata.trellis_l ? tv->metadata.trellis_l : 16u,
-            tv->metadata.fold_sh ? tv->metadata.fold_sh : 5u);
+            tv->metadata.fold_sh ? tv->metadata.fold_sh : (tv->codec_id == OMOE_CODEC_Q2_IHT_F12 ? 5u : 0u));
     } else {
         set_err(err_out, "Drama3Weights: unsupported linear codec for " + name);
         return ORBIQ_ERR_UNSUPPORTED;
@@ -484,6 +489,68 @@ orbiq_status_t Drama3Weights::upload_linear_weight(
         compute_tiled_payload_bytes(tv->codec_id, out.M, out.K, tv->payload.size));
     const size_t tiled_s_bytes = static_cast<size_t>(
         compute_tiled_scales_bytes(tv->codec_id, out.M, out.K, tv->scales.size));
+
+    // Optional load-time GPU unpack: `Q4_KWT_L16` -> `UINT6-asym-b256` (6.125 bpw) or `W8A8-b256` (8.06 bpw).
+    // Eliminates random SMEM bank conflicts on Turing `sm_75` for ~3.5-4.5x faster dense GEMV.
+    if (allow_i8_unpack && i8_budget_rem != nullptr && unpack_target != DenseUnpackMode::None &&
+        tv->codec_id == OMOE_CODEC_Q4_KWT_L16 &&
+        out.K >= 256u && (out.K % 256u) == 0u &&
+        tv->scales.data && tv->scales.size > 0u) {
+        const size_t n_b256 = static_cast<size_t>(out.K >> 8u);
+        const bool want_u6  = (unpack_target == DenseUnpackMode::U6_b256);
+        const size_t u_w_bytes = want_u6
+            ? (static_cast<size_t>(out.M) * n_b256 * 192u)
+            : (static_cast<size_t>(out.M) * static_cast<size_t>(out.K));
+        const size_t u_s_bytes = want_u6
+            ? (static_cast<size_t>(out.M) * n_b256 * sizeof(uint32_t))
+            : (static_cast<size_t>(out.M) * n_b256 * sizeof(uint16_t));
+        const size_t q4_total = tiled_w_bytes + tiled_s_bytes;
+        const size_t u_total  = u_w_bytes + u_s_bytes;
+        const size_t extra    = (u_total > q4_total) ? (u_total - q4_total) : 0u;
+        if (*i8_budget_rem >= extra) {
+            const size_t s_off = align_up_256(tv->payload.size);
+            const size_t need_stage = s_off + tv->scales.size;
+            if (staging_raw.size() < need_stage) {
+                if (stream) (void)driver_->stream_synchronize(stream);
+                const orbiq_status_t ast = staging_raw.allocate(*driver_, align_up_256(need_stage));
+                if (ast != ORBIQ_OK) {
+                    set_err(err_out, "Drama3Weights: staging VRAM OOM for dense unpack " + name);
+                    return ast;
+                }
+            }
+            out.w_tiles = alloc_slab(u_w_bytes);
+            out.scales  = alloc_slab(u_s_bytes);
+            if (!out.w_tiles || !out.scales) {
+                set_err(err_out, "Drama3Weights: VRAM OOM for dense unpacked " + name);
+                return ORBIQ_ERR_OOM;
+            }
+            orbiq_status_t st = stream
+                ? driver_->memcpy_htod_async(staging_raw.ptr(), tv->payload.data, tv->payload.size, stream)
+                : driver_->memcpy_htod(staging_raw.ptr(), tv->payload.data, tv->payload.size);
+            if (st != ORBIQ_OK) return st;
+            st = stream
+                ? driver_->memcpy_htod_async(staging_raw.ptr() + s_off, tv->scales.data, tv->scales.size, stream)
+                : driver_->memcpy_htod(staging_raw.ptr() + s_off, tv->scales.data, tv->scales.size);
+            if (st != ORBIQ_OK) return st;
+
+            st = want_u6
+                ? codec_backend.unpack_q4_to_u6_b256(
+                    staging_raw.ptr(), staging_raw.ptr() + s_off, out.lut,
+                    out.w_tiles, out.scales, out.M, out.K, stream)
+                : codec_backend.unpack_q4_to_i8_b256(
+                    staging_raw.ptr(), staging_raw.ptr() + s_off, out.lut,
+                    out.w_tiles, out.scales, out.M, out.K, stream);
+            if (st != ORBIQ_OK) {
+                set_err(err_out, "Drama3Weights: dense unpack failed for " + name + ": " + codec_backend.last_error());
+                return st;
+            }
+            out.unpack_mode = unpack_target;
+            *i8_budget_rem -= extra;
+            ++i8_unpacked_count_;
+            i8_extra_vram_bytes_ += extra;
+            return ORBIQ_OK;
+        }
+    }
 
     const size_t need_stage = std::max(tv->payload.size, tv->scales.size);
     if (staging_raw.size() < need_stage) {
@@ -597,7 +664,9 @@ orbiq_status_t Drama3Weights::load(
     bool                         upload_embed_to_gpu,
     runtime::PinnedExpertStore&  out_expert_store,
     cuda::StreamHandle           stream,
-    std::string*                 err_out
+    std::string*                 err_out,
+    size_t                       i8_dense_extra_budget_bytes,
+    DenseUnpackMode              dense_unpack_mode
 ) {
     reset();
     if (!reader.is_open() || !driver.is_open()) {
@@ -605,6 +674,8 @@ orbiq_status_t Drama3Weights::load(
         return ORBIQ_ERR_INVALID_ARG;
     }
     driver_ = &driver;
+    size_t i8_budget_rem = i8_dense_extra_budget_bytes;
+    const DenseUnpackMode umode = (i8_dense_extra_budget_bytes > 0u) ? dense_unpack_mode : DenseUnpackMode::None;
 
     // 1. Upload universal codec LUT tables from `.omoe`
     for (const auto& ct : reader.codec_tables()) {
@@ -669,15 +740,15 @@ orbiq_status_t Drama3Weights::load(
 
         if (!ly.is_full_attn) {
             if ((st = upload_linear_weight(reader, lm_pfx + "linear_attn.in_proj_qkv.weight", "", true,
-                                           codec_backend, staging_raw, ly.gdn_in_qkv, stream, err_out)) != ORBIQ_OK ||
+                                           codec_backend, staging_raw, ly.gdn_in_qkv, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
                 (st = upload_linear_weight(reader, lm_pfx + "linear_attn.in_proj_z.weight", "", true,
-                                           codec_backend, staging_raw, ly.gdn_in_z, stream, err_out)) != ORBIQ_OK ||
+                                           codec_backend, staging_raw, ly.gdn_in_z, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
                 (st = upload_linear_weight(reader, lm_pfx + "linear_attn.in_proj_a.weight", "", true,
-                                           codec_backend, staging_raw, ly.gdn_in_a, stream, err_out)) != ORBIQ_OK ||
+                                           codec_backend, staging_raw, ly.gdn_in_a, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
                 (st = upload_linear_weight(reader, lm_pfx + "linear_attn.in_proj_b.weight", "", true,
-                                           codec_backend, staging_raw, ly.gdn_in_b, stream, err_out)) != ORBIQ_OK ||
+                                           codec_backend, staging_raw, ly.gdn_in_b, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
                 (st = upload_linear_weight(reader, lm_pfx + "linear_attn.out_proj.weight", "", true,
-                                           codec_backend, staging_raw, ly.gdn_out, stream, err_out)) != ORBIQ_OK ||
+                                           codec_backend, staging_raw, ly.gdn_out, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
                 (st = upload_aux_vec(reader, lm_pfx + "linear_attn.conv1d.weight", "", true, false,
                                      ly.gdn_conv_w, stream, err_out)) != ORBIQ_OK ||
                 (st = upload_aux_vec(reader, lm_pfx + "linear_attn.A_log", "", true, false,
@@ -691,13 +762,13 @@ orbiq_status_t Drama3Weights::load(
             }
         } else {
             if ((st = upload_linear_weight(reader, lm_pfx + "self_attn.q_proj.weight", "", true,
-                                           codec_backend, staging_raw, ly.attn_q, stream, err_out)) != ORBIQ_OK ||
+                                           codec_backend, staging_raw, ly.attn_q, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
                 (st = upload_linear_weight(reader, lm_pfx + "self_attn.k_proj.weight", "", true,
-                                           codec_backend, staging_raw, ly.attn_k, stream, err_out)) != ORBIQ_OK ||
+                                           codec_backend, staging_raw, ly.attn_k, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
                 (st = upload_linear_weight(reader, lm_pfx + "self_attn.v_proj.weight", "", true,
-                                           codec_backend, staging_raw, ly.attn_v, stream, err_out)) != ORBIQ_OK ||
+                                           codec_backend, staging_raw, ly.attn_v, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
                 (st = upload_linear_weight(reader, lm_pfx + "self_attn.o_proj.weight", "", true,
-                                           codec_backend, staging_raw, ly.attn_o, stream, err_out)) != ORBIQ_OK ||
+                                           codec_backend, staging_raw, ly.attn_o, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
                 (st = upload_aux_vec(reader, lm_pfx + "self_attn.q_norm.weight", "", false, false,
                                      ly.attn_q_norm, stream, err_out)) != ORBIQ_OK ||
                 (st = upload_aux_vec(reader, lm_pfx + "self_attn.k_norm.weight", "", false, false,
@@ -715,13 +786,13 @@ orbiq_status_t Drama3Weights::load(
                                  false, true, ly.moe_shared_gate, stream, err_out)) != ORBIQ_OK ||
             (st = upload_linear_weight(reader, mlp_pfx + "mlp.shared_expert.gate_proj",
                                        lm_pfx + "mlp.shared_expert.gate_proj.weight", true,
-                                       codec_backend, staging_raw, ly.moe_shared_w1, stream, err_out)) != ORBIQ_OK ||
+                                       codec_backend, staging_raw, ly.moe_shared_w1, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
             (st = upload_linear_weight(reader, mlp_pfx + "mlp.shared_expert.up_proj",
                                        lm_pfx + "mlp.shared_expert.up_proj.weight", true,
-                                       codec_backend, staging_raw, ly.moe_shared_w3, stream, err_out)) != ORBIQ_OK ||
+                                       codec_backend, staging_raw, ly.moe_shared_w3, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
             (st = upload_linear_weight(reader, mlp_pfx + "mlp.shared_expert.down_proj",
                                        lm_pfx + "mlp.shared_expert.down_proj.weight", true,
-                                       codec_backend, staging_raw, ly.moe_shared_w2, stream, err_out)) != ORBIQ_OK) {
+                                       codec_backend, staging_raw, ly.moe_shared_w2, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK) {
             reset();
             return st;
         }
@@ -735,7 +806,7 @@ orbiq_status_t Drama3Weights::load(
             ly.routed_rht_mode  = e0_g->rht_mode;
             ly.routed_in_seed   = e0_g->rht_seed;
             ly.routed_down_seed = e0_d->rht_seed;
-            if (ly.routed_codec == OMOE_CODEC_Q2_KWT_ALU_F12) {
+            if (ly.routed_codec == OMOE_CODEC_Q2_IHT_F12 || ly.routed_codec == OMOE_CODEC_Q2_IHT2) {
                 ly.routed_lut = cuda::CodecLutDevice::for_alu_f12(
                     e0_g->gamma,
                     e0_g->metadata.trellis_l ? e0_g->metadata.trellis_l : 16u,
@@ -809,12 +880,12 @@ orbiq_status_t Drama3Weights::load(
                 (st = upload_aux_vec(reader, pfx + "transformer_layer.ffn_norm.weight", "", true, false, ml.ffn_norm, stream, err_out)) != ORBIQ_OK ||
                 (st = upload_aux_vec(reader, pfx + "transformer_layer.attention.q_norm.weight", "", false, false, ml.q_norm, stream, err_out)) != ORBIQ_OK ||
                 (st = upload_aux_vec(reader, pfx + "transformer_layer.attention.k_norm.weight", "", false, false, ml.k_norm, stream, err_out)) != ORBIQ_OK ||
-                (st = upload_linear_weight(reader, pfx + "eh_proj.weight", "", true, codec_backend, staging_raw, ml.eh_proj, stream, err_out)) != ORBIQ_OK ||
-                (st = upload_linear_weight(reader, pfx + "transformer_layer.attention.wqkv.weight", "", true, codec_backend, staging_raw, ml.wqkv, stream, err_out)) != ORBIQ_OK ||
-                (st = upload_linear_weight(reader, pfx + "transformer_layer.attention.wo.weight", "", true, codec_backend, staging_raw, ml.wo, stream, err_out)) != ORBIQ_OK ||
-                (st = upload_linear_weight(reader, pfx + "transformer_layer.feed_forward.w1.weight", "", true, codec_backend, staging_raw, ml.w1, stream, err_out)) != ORBIQ_OK ||
-                (st = upload_linear_weight(reader, pfx + "transformer_layer.feed_forward.w2.weight", "", true, codec_backend, staging_raw, ml.w2, stream, err_out)) != ORBIQ_OK ||
-                (st = upload_linear_weight(reader, pfx + "transformer_layer.feed_forward.w3.weight", "", true, codec_backend, staging_raw, ml.w3, stream, err_out)) != ORBIQ_OK) {
+                (st = upload_linear_weight(reader, pfx + "eh_proj.weight", "", true, codec_backend, staging_raw, ml.eh_proj, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
+                (st = upload_linear_weight(reader, pfx + "transformer_layer.attention.wqkv.weight", "", true, codec_backend, staging_raw, ml.wqkv, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
+                (st = upload_linear_weight(reader, pfx + "transformer_layer.attention.wo.weight", "", true, codec_backend, staging_raw, ml.wo, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
+                (st = upload_linear_weight(reader, pfx + "transformer_layer.feed_forward.w1.weight", "", true, codec_backend, staging_raw, ml.w1, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
+                (st = upload_linear_weight(reader, pfx + "transformer_layer.feed_forward.w2.weight", "", true, codec_backend, staging_raw, ml.w2, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK ||
+                (st = upload_linear_weight(reader, pfx + "transformer_layer.feed_forward.w3.weight", "", true, codec_backend, staging_raw, ml.w3, stream, err_out, true, &i8_budget_rem, umode)) != ORBIQ_OK) {
                 reset();
                 return st;
             }

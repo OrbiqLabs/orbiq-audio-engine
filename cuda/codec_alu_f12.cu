@@ -1,8 +1,8 @@
-// Orbiq Engine — `Q2_KWT_ALU_F12` & `Q2_KWT_ALU_IH2` 0-SMEM LUT Codecs (`cuda/codec_alu_f12.cu`)
+// Orbiq Engine — `Q2_IHT_F12` & `Q2_IHT2` 0-SMEM Irwin-Hall Trellis Codecs (`cuda/codec_alu_f12.cu`)
 //
 // Zero shared-memory LUT, coprime XOR-fold F12 + 1-MAD-shr13 SWAR ALU (`dp4a.u32.s32`
 // with exact per-block `sum_x` delayed-bias cancellation):
-//   - Fast specialized `Q2_KWT_ALU_F12:L16_FSH5` (`q2-pro`, bias=30) & `Q2_KWT_ALU_IH2` (bias=63)
+//   - Fast specialized `Q2_IHT_F12:L16_FSH5` (`OQ2_M`, bias=30) & `Q2_IHT2` (`OQ2_S`, bias=63)
 //   - Parameterized generic ALU kernels for L=14/15 or alternate coprime fold shifts
 //   - Multi-column batched prefill GEMM (128 rows x 8 tokens/CTA, 8x weight reuse)
 //   - Zero-sync device-indexed MoE (`d_layer_table`, compacted L0 `n_active`, safe `n_active==0`)
@@ -17,9 +17,10 @@ __device__ __forceinline__ i32 compute_block_sum_warp(i32 v0, i32 v1) {
 }
 
 __device__ __forceinline__ u32 decode_alu_f12_w4(u32 lo, u32 hi, u32 bi0, u32 bi1) {
-    const u32 t0 = ext16(lo, hi, bi0), t1 = ext16(lo, hi, bi1);
-    const u32 f0 = (t0 ^ ((t0 >> 5u) & 0xFF8u)) & 4095u;
-    const u32 f1 = (t1 ^ ((t1 >> 5u) & 0xFF8u)) & 4095u;
+    const u32 u0 = (bi0 > 16u) ? shfr32(lo, hi, bi0) : (lo >> bi0);
+    const u32 u1 = (bi1 > 16u) ? shfr32(lo, hi, bi1) : (lo >> bi1);
+    const u32 f0 = (u0 ^ ((u0 >> 5u) & 0x7F8u)) & 4095u;
+    const u32 f1 = (u1 ^ ((u1 >> 5u) & 0x7F8u)) & 4095u;
     u32 h0 = f0 * 0x27D4EB2Du; h0 ^= (h0 >> 13u);
     u32 h1 = f1 * 0x27D4EB2Du; h1 ^= (h1 >> 13u);
     const u32 plo = prmt_b32(h0, h1, 0x5410u), phi = prmt_b32(h0, h1, 0x7632u);
@@ -178,7 +179,7 @@ void gemv_dense_##SUFFIX( \
                    * (gamma * fp16_to_f32(ld_cs_u16(sc_in + row))); \
     } \
 } \
-extern "C" __global__ __launch_bounds__(256, 4) \
+extern "C" __global__ __launch_bounds__(128, 8) \
 void moe_gu_##SUFFIX##_dev( \
     const DeviceExpertSlotDev* __restrict__ d_layer_table, \
     const i32*                 __restrict__ d_topk_ids, \
@@ -192,8 +193,8 @@ void moe_gu_##SUFFIX##_dev( \
     u32 in_dim, \
     float gamma \
 ) { \
-    __shared__ i32 s_x[8][64]; \
-    __shared__ float s_rg[8][32], s_ru[8][32]; \
+    __shared__ i32 s_x[4][64]; \
+    __shared__ float s_rg[4][32], s_ru[4][32]; \
     const u32 tid = threadIdx.x, wid = tid >> 5u, lane = tid & 31u; \
     const u32 mt = blockIdx.x, slot = blockIdx.y; \
     const u32 total_slots = batch_size * top_k; \
@@ -221,7 +222,7 @@ void moe_gu_##SUFFIX##_dev( \
     const uint4* uw = reinterpret_cast<const uint4*>(exp.uw); \
     const u16*   us = reinterpret_cast<const u16*>(exp.us); \
     float gsum = 0.0f, usum = 0.0f; \
-    for (u32 b = wid; b < n_b256; b += 8u) { \
+    for (u32 b = wid; b < n_b256; b += 4u) { \
         const i32 v0 = xb_i8[(b << 6u) + lane]; \
         const i32 v1 = xb_i8[(b << 6u) + 32u + lane]; \
         s_x[wid][lane]       = v0; \
@@ -233,9 +234,12 @@ void moe_gu_##SUFFIX##_dev( \
         u32 g_hi = (active && b > 0u) ? (gw[(tile_idx - 1u) * 128u + 96u + lane].w & 0xFFFu) : 0u; \
         u32 u_hi = (active && b > 0u) ? (uw[(tile_idx - 1u) * 128u + 96u + lane].w & 0xFFFu) : 0u; \
         i32 gi = -b_bias, ui = -b_bias; \
+        uint4 gp = active ? ld_cs_u4(gw + tile_idx * 128u + lane) : make_uint4(0u, 0u, 0u, 0u); \
+        uint4 up = active ? ld_cs_u4(uw + tile_idx * 128u + lane) : make_uint4(0u, 0u, 0u, 0u); \
+        _Pragma("unroll 1") \
         for (u32 q = 0u; q < 4u; ++q) { \
-            const uint4 gp = active ? ld_cs_u4(gw + tile_idx * 128u + q * 32u + lane) : make_uint4(0u, 0u, 0u, 0u); \
-            const uint4 up = active ? ld_cs_u4(uw + tile_idx * 128u + q * 32u + lane) : make_uint4(0u, 0u, 0u, 0u); \
+            const uint4 gp_nxt = (active && q < 3u) ? ld_cs_u4(gw + tile_idx * 128u + (q + 1u) * 32u + lane) : make_uint4(0u, 0u, 0u, 0u); \
+            const uint4 up_nxt = (active && q < 3u) ? ld_cs_u4(uw + tile_idx * 128u + (q + 1u) * 32u + lane) : make_uint4(0u, 0u, 0u, 0u); \
             const i32* xq = xb + (q << 4u); \
             gi = WFN(gp.x, g_hi, xq[ 0], xq[ 1], xq[ 2], xq[ 3], gi); \
             ui = WFN(up.x, u_hi, xq[ 0], xq[ 1], xq[ 2], xq[ 3], ui); \
@@ -247,6 +251,8 @@ void moe_gu_##SUFFIX##_dev( \
             ui = WFN(up.w, up.z, xq[12], xq[13], xq[14], xq[15], ui); \
             g_hi = gp.w; \
             u_hi = up.w; \
+            gp = gp_nxt; \
+            up = up_nxt; \
         } \
         if (active) { \
             const float xscb = xb_sc[b]; \
@@ -259,12 +265,10 @@ void moe_gu_##SUFFIX##_dev( \
     __syncthreads(); \
     if (wid == 0u && row < inter_stride) { \
         if (active) { \
-            const float gs_r = fp16_to_f32(ld_cs_u16(gs + row)); \
-            const float us_r = fp16_to_f32(ld_cs_u16(us + row)); \
-            const float gf = ((s_rg[0][lane] + s_rg[1][lane]) + (s_rg[2][lane] + s_rg[3][lane]) \
-                            + (s_rg[4][lane] + s_rg[5][lane]) + (s_rg[6][lane] + s_rg[7][lane])) * (gamma * gs_r); \
-            const float uf = ((s_ru[0][lane] + s_ru[1][lane]) + (s_ru[2][lane] + s_ru[3][lane]) \
-                            + (s_ru[4][lane] + s_ru[5][lane]) + (s_ru[6][lane] + s_ru[7][lane])) * (gamma * us_r); \
+            const float gs_r = fp16_to_f32(__ldg(gs + row)); \
+            const float us_r = fp16_to_f32(__ldg(us + row)); \
+            const float gf = ((s_rg[0][lane] + s_rg[1][lane]) + (s_rg[2][lane] + s_rg[3][lane])) * (gamma * gs_r); \
+            const float uf = ((s_ru[0][lane] + s_ru[1][lane]) + (s_ru[2][lane] + s_ru[3][lane])) * (gamma * us_r); \
             h_out[(size_t)slot * inter_stride + row] = (gf / (1.0f + expf(-gf))) * uf; \
         } else { \
             h_out[(size_t)slot * inter_stride + row] = 0.0f; \
@@ -305,7 +309,7 @@ void moe_dn_##SUFFIX##_dev( \
         const u32 n_b256 = dk >> 8u; \
         const uint4* dw = reinterpret_cast<const uint4*>(exp.dw); \
         const u16*   ds = reinterpret_cast<const u16*>(exp.ds); \
-        const float w_exp = d_topk_w[slot] * gamma * (active ? fp16_to_f32(ld_cs_u16(ds + row)) : 0.0f); \
+        const float w_exp = d_topk_w[slot] * gamma * (active ? fp16_to_f32(__ldg(ds + row)) : 0.0f); \
         const i32*   ha_i8  = h_i8  + (size_t)slot * (inter_stride >> 2u); \
         const float* ha_sc  = h_sc  + (size_t)slot * n_b_stride; \
         const i32*   ha_sum = h_sum ? (h_sum + (size_t)slot * n_b_stride) : nullptr; \
@@ -320,14 +324,17 @@ void moe_dn_##SUFFIX##_dev( \
             const size_t tile_idx = (size_t)mt * n_b256 + b; \
             const i32* xb = s_h[wid]; \
             i32 vi = -b_bias; \
+            uint4 dp = active ? ld_cs_u4(dw + tile_idx * 128u + lane) : make_uint4(0u, 0u, 0u, 0u); \
+            _Pragma("unroll 1") \
             for (u32 q = 0u; q < 4u; ++q) { \
-                const uint4 dp = active ? ld_cs_u4(dw + tile_idx * 128u + q * 32u + lane) : make_uint4(0u, 0u, 0u, 0u); \
+                const uint4 dp_nxt = (active && q < 3u) ? ld_cs_u4(dw + tile_idx * 128u + (q + 1u) * 32u + lane) : make_uint4(0u, 0u, 0u, 0u); \
                 const i32* xq = xb + (q << 4u); \
                 vi = WFN(dp.x, hi,   xq[ 0], xq[ 1], xq[ 2], xq[ 3], vi); \
                 vi = WFN(dp.y, dp.x, xq[ 4], xq[ 5], xq[ 6], xq[ 7], vi); \
                 vi = WFN(dp.z, dp.y, xq[ 8], xq[ 9], xq[10], xq[11], vi); \
                 vi = WFN(dp.w, dp.z, xq[12], xq[13], xq[14], xq[15], vi); \
                 hi = dp.w; \
+                dp = dp_nxt; \
             } \
             if (active) y_acc += ((float)vi * ha_sc[b]) * w_exp; \
         } \
@@ -345,7 +352,7 @@ DEF_ALU_SPEC_DEV(alu_f12, alu_1mad_f12_ih4_w4, 30)
 DEF_ALU_SPEC_DEV(alu_ih2, alu_1mad_ih2_w4,     63)
 
 // =============================================================================
-// 2. Multi-Column Batched Prefill GEMM for `Q2_KWT_ALU_F12` (0 B LUT, 128x8/CTA)
+// 2. Multi-Column Batched Prefill GEMM for `Q2_IHT_F12` (0 B LUT, 128x8/CTA)
 //    Grid: (ceil(M / 128), ceil(N / 8), 1), Block: (128, 1, 1)
 // =============================================================================
 extern "C" __global__ __launch_bounds__(128, 4)

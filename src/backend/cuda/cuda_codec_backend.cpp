@@ -23,14 +23,14 @@ inline void resolve_alu_params(
 ) noexcept {
     const uint32_t L = (lut.trellis_l != 0u) ? lut.trellis_l : 16u;
     tr_mask = (lut.tr_mask != 0u) ? lut.tr_mask : ((L >= 32u) ? 0xFFFFFFFFu : ((1u << L) - 1u));
-    if (codec == OMOE_CODEC_Q2_KWT_ALU_F12) {
+    if (codec == OMOE_CODEC_Q2_IHT_F12) {
         fold_sh     = (lut.fold_sh != 0u) ? lut.fold_sh : ((L == 16u) ? 5u : 3u);
         use_f12     = 1u;
         is_ih4      = 1u;
         is_fast_f12 = (L == 16u && fold_sh == 5u && tr_mask == 0xFFFFu);
         is_fast_ih2 = false;
     } else {
-        // OMOE_CODEC_Q2_KWT_ALU_IH2
+        // OMOE_CODEC_Q2_IHT2
         use_f12     = (lut.fold_sh != 0u) ? 1u : 0u;
         fold_sh     = (lut.fold_sh != 0u) ? lut.fold_sh : 0u;
         is_ih4      = 0u;
@@ -40,8 +40,8 @@ inline void resolve_alu_params(
 }
 
 inline bool is_q2_codec(omoe_codec_id_t codec) noexcept {
-    return codec == OMOE_CODEC_Q2_KWT_ALU_F12 ||
-           codec == OMOE_CODEC_Q2_KWT_ALU_IH2;
+    return codec == OMOE_CODEC_Q2_IHT_F12 ||
+           codec == OMOE_CODEC_Q2_IHT2;
 }
 
 } // namespace
@@ -482,10 +482,24 @@ orbiq_status_t CudaCodecBackend::dense_gemv_prerot_q4(
     const uint32_t mt_cnt = (M + 31u) >> 5u;
     const uint32_t n_b256 = K >> 8u;
     uint32_t split_k = 1u;
-    const uint32_t gx = (n_b256 == 2u) ? ((mt_cnt + 3u) >> 2u) : mt_cnt;
+    uint32_t gx = mt_cnt;
+    if (n_b256 == 2u) {
+        // 128-thread CTA handles 2 mt tiles (2 warps/tile -> 32 blocks for M=2048, 0 atomics)
+        gx = (mt_cnt + 1u) >> 1u;
+    } else if (mt_cnt < 120u && n_b256 >= 8u) {
+        // Saturate all SMs on smaller-M / larger-K shapes ([512x2048], [2048x4096], [2048x6144])
+        const uint32_t max_sk  = n_b256 >> 2u; // >= 4 b-blocks (1/warp) per split
+        const uint32_t want_sk = (120u + mt_cnt - 1u) / mt_cnt;
+        split_k = std::min(max_sk, std::max<uint32_t>(1u, want_sk));
+    }
+    if (split_k > 1u) {
+        const orbiq_status_t zst = driver_->memset_d8_async(
+            y_f32, 0u, static_cast<size_t>(M) * sizeof(float), stream);
+        if (zst != ORBIQ_OK) return zst;
+    }
     DevicePtr lut_ptr = lut.ptr;
     void* args[] = {&w_tiles, &scales, &lut_ptr, &x_aligned, &y_f32, &M, &K, &split_k};
-    return driver_->launch_kernel(fn, gx, 1u, 1u, 256u, 1u, 1u, 0u, stream, args);
+    return driver_->launch_kernel(fn, gx, split_k, 1u, 128u, 1u, 1u, 0u, stream, args);
 }
 
 orbiq_status_t CudaCodecBackend::dense_gemm_prerot_q4(
@@ -513,6 +527,250 @@ orbiq_status_t CudaCodecBackend::dense_gemm_prerot_q4(
     DevicePtr lut_ptr = lut.ptr;
     void* args[] = {&w_tiles, &scales, &lut_ptr, &X_rot_f32, &Y_batch_f32, &N_tokens, &M, &K};
     return driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
+}
+
+orbiq_status_t CudaCodecBackend::unpack_q4_to_i8_b256(
+    DevicePtr             row_major_w_u32,
+    DevicePtr             row_major_s_fp16,
+    const CodecLutDevice& lut,
+    DevicePtr             out_w_i8,
+    DevicePtr             out_w_sc_fp16,
+    uint32_t              M,
+    uint32_t              K,
+    StreamHandle          stream
+) {
+    if (M == 0u || K == 0u) return ORBIQ_OK;
+    if (!row_major_w_u32 || !row_major_s_fp16 || !lut.ptr || !out_w_i8 || !out_w_sc_fp16 ||
+        K < 256u || (K % 256u) != 0u) {
+        return fail(ORBIQ_ERR_INVALID_ARG, "unpack_q4_to_i8_b256 invalid arguments");
+    }
+    FunctionHandle fn = require_kernel("unpack_q4_l16_to_i8_b256");
+    if (!fn) return ORBIQ_ERR_NOT_FOUND;
+    const uint32_t gx = (M + 3u) >> 2u;
+    const uint32_t gy = K >> 8u;
+    DevicePtr lut_ptr = lut.ptr;
+    void* args[] = {&row_major_w_u32, &row_major_s_fp16, &lut_ptr, &out_w_i8, &out_w_sc_fp16, &M, &K};
+    return driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
+}
+
+orbiq_status_t CudaCodecBackend::dense_gemv_prerot_i8(
+    DevicePtr    w_i8,
+    DevicePtr    w_sc_fp16,
+    DevicePtr    x_i8,
+    DevicePtr    x_sc_f32,
+    DevicePtr    y_f32,
+    uint32_t     M,
+    uint32_t     K,
+    StreamHandle stream
+) {
+    if (M == 0u || K == 0u) return ORBIQ_OK;
+    if (!w_i8 || !w_sc_fp16 || !x_i8 || !x_sc_f32 || !y_f32 || K < 256u || (K % 256u) != 0u) {
+        return fail(ORBIQ_ERR_INVALID_ARG, "dense_gemv_prerot_i8 invalid arguments");
+    }
+    FunctionHandle fn = require_kernel("gemv_dense_i8_b256");
+    if (!fn) return ORBIQ_ERR_NOT_FOUND;
+    const uint32_t gx = (M + 1u) >> 1u;
+    void* args[] = {&w_i8, &w_sc_fp16, &x_i8, &x_sc_f32, &y_f32, &M, &K};
+    return driver_->launch_kernel(fn, gx, 1u, 1u, 64u, 1u, 1u, 0u, stream, args);
+}
+
+orbiq_status_t CudaCodecBackend::dense_gemm_prerot_i8(
+    DevicePtr    w_i8,
+    DevicePtr    w_sc_fp16,
+    DevicePtr    X_i8,
+    DevicePtr    X_sc_f32,
+    DevicePtr    Y_batch_f32,
+    uint32_t     N_tokens,
+    uint32_t     M,
+    uint32_t     K,
+    StreamHandle stream
+) {
+    if (N_tokens == 0u || M == 0u || K == 0u) return ORBIQ_OK;
+    if (N_tokens == 1u) {
+        return dense_gemv_prerot_i8(w_i8, w_sc_fp16, X_i8, X_sc_f32, Y_batch_f32, M, K, stream);
+    }
+    if (!w_i8 || !w_sc_fp16 || !X_i8 || !X_sc_f32 || !Y_batch_f32 || K < 256u || (K % 256u) != 0u) {
+        return fail(ORBIQ_ERR_INVALID_ARG, "dense_gemm_prerot_i8 invalid arguments");
+    }
+    FunctionHandle fn = require_kernel("gemm_dense_i8_b256");
+    if (!fn) return ORBIQ_ERR_NOT_FOUND;
+    const uint32_t gx = (M + 7u) >> 3u;
+    const uint32_t gy = (N_tokens + 7u) >> 3u;
+    void* args[] = {&w_i8, &w_sc_fp16, &X_i8, &X_sc_f32, &Y_batch_f32, &N_tokens, &M, &K};
+    return driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
+}
+
+orbiq_status_t CudaCodecBackend::dense_gemv_i8_b256(
+    DevicePtr       w_i8,
+    DevicePtr       w_sc_fp16,
+    DevicePtr       x_f32,
+    DevicePtr       y_f32,
+    uint32_t        M,
+    uint32_t        K,
+    uint64_t        rht_seed,
+    omoe_rht_mode_t rht_mode,
+    StreamHandle    stream
+) {
+    if (M == 0u || K == 0u) return ORBIQ_OK;
+    if (!w_i8 || !w_sc_fp16 || !x_f32 || !y_f32 || K < 256u || (K % 256u) != 0u) {
+        return fail(ORBIQ_ERR_INVALID_ARG, "dense_gemv_i8_b256 invalid arguments");
+    }
+    orbiq_status_t st = ensure_scratch_q2(1u, K);
+    if (st != ORBIQ_OK) return st;
+    st = rht256_quant_i8(x_f32, scratch_xi8_.ptr(), scratch_xsc_.ptr(), 0ULL, 1u, K, rht_seed, rht_mode, stream);
+    if (st != ORBIQ_OK) return st;
+    return dense_gemv_prerot_i8(w_i8, w_sc_fp16, scratch_xi8_.ptr(), scratch_xsc_.ptr(), y_f32, M, K, stream);
+}
+
+orbiq_status_t CudaCodecBackend::dense_gemm_i8_b256(
+    DevicePtr       w_i8,
+    DevicePtr       w_sc_fp16,
+    DevicePtr       X_batch_f32,
+    DevicePtr       Y_batch_f32,
+    uint32_t        N_tokens,
+    uint32_t        M,
+    uint32_t        K,
+    uint64_t        rht_seed,
+    omoe_rht_mode_t rht_mode,
+    StreamHandle    stream
+) {
+    if (N_tokens == 0u || M == 0u || K == 0u) return ORBIQ_OK;
+    if (N_tokens == 1u) {
+        return dense_gemv_i8_b256(w_i8, w_sc_fp16, X_batch_f32, Y_batch_f32, M, K, rht_seed, rht_mode, stream);
+    }
+    if (!w_i8 || !w_sc_fp16 || !X_batch_f32 || !Y_batch_f32 || K < 256u || (K % 256u) != 0u) {
+        return fail(ORBIQ_ERR_INVALID_ARG, "dense_gemm_i8_b256 invalid arguments");
+    }
+    orbiq_status_t st = ensure_scratch_q2(N_tokens, K);
+    if (st != ORBIQ_OK) return st;
+    st = rht256_quant_i8(X_batch_f32, scratch_xi8_.ptr(), scratch_xsc_.ptr(), 0ULL, N_tokens, K, rht_seed, rht_mode, stream);
+    if (st != ORBIQ_OK) return st;
+    return dense_gemm_prerot_i8(w_i8, w_sc_fp16, scratch_xi8_.ptr(), scratch_xsc_.ptr(), Y_batch_f32, N_tokens, M, K, stream);
+}
+
+orbiq_status_t CudaCodecBackend::unpack_q4_to_u6_b256(
+    DevicePtr             row_major_w_u32,
+    DevicePtr             row_major_s_fp16,
+    const CodecLutDevice& lut,
+    DevicePtr             out_w_u6,
+    DevicePtr             out_w_sc_u32,
+    uint32_t              M,
+    uint32_t              K,
+    StreamHandle          stream
+) {
+    if (M == 0u || K == 0u) return ORBIQ_OK;
+    if (!row_major_w_u32 || !row_major_s_fp16 || !lut.ptr || !out_w_u6 || !out_w_sc_u32 ||
+        K < 256u || (K % 256u) != 0u) {
+        return fail(ORBIQ_ERR_INVALID_ARG, "unpack_q4_to_u6_b256 invalid arguments");
+    }
+    FunctionHandle fn = require_kernel("unpack_q4_l16_to_u6_b256");
+    if (!fn) return ORBIQ_ERR_NOT_FOUND;
+    const uint32_t gx = (M + 3u) >> 2u;
+    const uint32_t gy = K >> 8u;
+    DevicePtr lut_ptr = lut.ptr;
+    void* args[] = {&row_major_w_u32, &row_major_s_fp16, &lut_ptr, &out_w_u6, &out_w_sc_u32, &M, &K};
+    return driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
+}
+
+orbiq_status_t CudaCodecBackend::dense_gemv_prerot_u6(
+    DevicePtr    w_u6,
+    DevicePtr    w_sc_u32,
+    DevicePtr    x_i8,
+    DevicePtr    x_sc_f32,
+    DevicePtr    x_sum_i32,
+    DevicePtr    y_f32,
+    uint32_t     M,
+    uint32_t     K,
+    StreamHandle stream
+) {
+    if (M == 0u || K == 0u) return ORBIQ_OK;
+    if (!w_u6 || !w_sc_u32 || !x_i8 || !x_sc_f32 || !x_sum_i32 || !y_f32 || K < 256u || (K % 256u) != 0u) {
+        return fail(ORBIQ_ERR_INVALID_ARG, "dense_gemv_prerot_u6 invalid arguments");
+    }
+    FunctionHandle fn = require_kernel("gemv_dense_u6_b256");
+    if (!fn) return ORBIQ_ERR_NOT_FOUND;
+    const uint32_t gx = (M + 1u) >> 1u;
+    void* args[] = {&w_u6, &w_sc_u32, &x_i8, &x_sc_f32, &x_sum_i32, &y_f32, &M, &K};
+    return driver_->launch_kernel(fn, gx, 1u, 1u, 64u, 1u, 1u, 0u, stream, args);
+}
+
+orbiq_status_t CudaCodecBackend::dense_gemm_prerot_u6(
+    DevicePtr    w_u6,
+    DevicePtr    w_sc_u32,
+    DevicePtr    X_i8,
+    DevicePtr    X_sc_f32,
+    DevicePtr    X_sum_i32,
+    DevicePtr    Y_batch_f32,
+    uint32_t     N_tokens,
+    uint32_t     M,
+    uint32_t     K,
+    StreamHandle stream
+) {
+    if (N_tokens == 0u || M == 0u || K == 0u) return ORBIQ_OK;
+    if (N_tokens == 1u) {
+        return dense_gemv_prerot_u6(w_u6, w_sc_u32, X_i8, X_sc_f32, X_sum_i32, Y_batch_f32, M, K, stream);
+    }
+    if (!w_u6 || !w_sc_u32 || !X_i8 || !X_sc_f32 || !X_sum_i32 || !Y_batch_f32 || K < 256u || (K % 256u) != 0u) {
+        return fail(ORBIQ_ERR_INVALID_ARG, "dense_gemm_prerot_u6 invalid arguments");
+    }
+    FunctionHandle fn = require_kernel("gemm_dense_u6_b256");
+    if (!fn) return ORBIQ_ERR_NOT_FOUND;
+    const uint32_t gx = (M + 7u) >> 3u;
+    const uint32_t gy = (N_tokens + 7u) >> 3u;
+    void* args[] = {&w_u6, &w_sc_u32, &X_i8, &X_sc_f32, &X_sum_i32, &Y_batch_f32, &N_tokens, &M, &K};
+    return driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
+}
+
+orbiq_status_t CudaCodecBackend::dense_gemv_u6_b256(
+    DevicePtr       w_u6,
+    DevicePtr       w_sc_u32,
+    DevicePtr       x_f32,
+    DevicePtr       y_f32,
+    uint32_t        M,
+    uint32_t        K,
+    uint64_t        rht_seed,
+    omoe_rht_mode_t rht_mode,
+    StreamHandle    stream
+) {
+    if (M == 0u || K == 0u) return ORBIQ_OK;
+    if (!w_u6 || !w_sc_u32 || !x_f32 || !y_f32 || K < 256u || (K % 256u) != 0u) {
+        return fail(ORBIQ_ERR_INVALID_ARG, "dense_gemv_u6_b256 invalid arguments");
+    }
+    orbiq_status_t st = ensure_scratch_q2(1u, K);
+    if (st != ORBIQ_OK) return st;
+    st = rht256_quant_i8(x_f32, scratch_xi8_.ptr(), scratch_xsc_.ptr(), scratch_xsum_.ptr(),
+                         1u, K, rht_seed, rht_mode, stream);
+    if (st != ORBIQ_OK) return st;
+    return dense_gemv_prerot_u6(w_u6, w_sc_u32, scratch_xi8_.ptr(), scratch_xsc_.ptr(), scratch_xsum_.ptr(),
+                                y_f32, M, K, stream);
+}
+
+orbiq_status_t CudaCodecBackend::dense_gemm_u6_b256(
+    DevicePtr       w_u6,
+    DevicePtr       w_sc_u32,
+    DevicePtr       X_batch_f32,
+    DevicePtr       Y_batch_f32,
+    uint32_t        N_tokens,
+    uint32_t        M,
+    uint32_t        K,
+    uint64_t        rht_seed,
+    omoe_rht_mode_t rht_mode,
+    StreamHandle    stream
+) {
+    if (N_tokens == 0u || M == 0u || K == 0u) return ORBIQ_OK;
+    if (N_tokens == 1u) {
+        return dense_gemv_u6_b256(w_u6, w_sc_u32, X_batch_f32, Y_batch_f32, M, K, rht_seed, rht_mode, stream);
+    }
+    if (!w_u6 || !w_sc_u32 || !X_batch_f32 || !Y_batch_f32 || K < 256u || (K % 256u) != 0u) {
+        return fail(ORBIQ_ERR_INVALID_ARG, "dense_gemm_u6_b256 invalid arguments");
+    }
+    orbiq_status_t st = ensure_scratch_q2(N_tokens, K);
+    if (st != ORBIQ_OK) return st;
+    st = rht256_quant_i8(X_batch_f32, scratch_xi8_.ptr(), scratch_xsc_.ptr(), scratch_xsum_.ptr(),
+                         N_tokens, K, rht_seed, rht_mode, stream);
+    if (st != ORBIQ_OK) return st;
+    return dense_gemm_prerot_u6(w_u6, w_sc_u32, scratch_xi8_.ptr(), scratch_xsc_.ptr(), scratch_xsum_.ptr(),
+                                Y_batch_f32, N_tokens, M, K, stream);
 }
 
 orbiq_status_t CudaCodecBackend::dense_gemv(
@@ -544,9 +802,9 @@ orbiq_status_t CudaCodecBackend::dense_gemv(
         }
         FunctionHandle fn = require_kernel("gemv_dense_fp16");
         if (!fn) return ORBIQ_ERR_NOT_FOUND;
-        const uint32_t gx = (M + 3u) >> 2u;
+        const uint32_t gx = (M + 1u) >> 1u;
         void* args[] = {&w_tiles, &x_src, &y_f32, &M, &K};
-        return driver_->launch_kernel(fn, gx, 1u, 1u, 128u, 1u, 1u, 0u, stream, args);
+        return driver_->launch_kernel(fn, gx, 1u, 1u, 64u, 1u, 1u, 0u, stream, args);
     }
 
     if (K < 256u || (K % 256u) != 0u || !scales) {
@@ -583,7 +841,7 @@ orbiq_status_t CudaCodecBackend::dense_gemv(
     float gamma = lut.gamma;
     const uint32_t gx = (M + 31u) >> 5u;
 
-    // Q2_KWT_ALU_F12 or Q2_KWT_ALU_IH2
+    // Q2_IHT_F12 or Q2_IHT2
     bool is_fast_f12 = false, is_fast_ih2 = false;
     uint32_t tr_mask = 0u, fold_sh = 0u, use_f12 = 0u, is_ih4 = 0u;
     resolve_alu_params(codec, lut, is_fast_f12, is_fast_ih2, tr_mask, fold_sh, use_f12, is_ih4);
@@ -800,7 +1058,7 @@ orbiq_status_t CudaCodecBackend::moe_gate_up_swiglu_dev(
     }
     float gamma = lut.gamma;
 
-    if (codec == OMOE_CODEC_Q2_KWT_ALU_F12 || codec == OMOE_CODEC_Q2_KWT_ALU_IH2) {
+    if (codec == OMOE_CODEC_Q2_IHT_F12 || codec == OMOE_CODEC_Q2_IHT2) {
         bool is_fast_f12 = false, is_fast_ih2 = false;
         uint32_t tr_mask = 0u, fold_sh = 0u, use_f12 = 0u, is_ih4 = 0u;
         resolve_alu_params(codec, lut, is_fast_f12, is_fast_ih2, tr_mask, fold_sh, use_f12, is_ih4);
@@ -811,7 +1069,7 @@ orbiq_status_t CudaCodecBackend::moe_gate_up_swiglu_dev(
                 &d_layer_table, &d_topk_ids_i32, &x_data, &x_scales, &x_sum, &h_out_f32,
                 &batch_size, &top_k, &inter_stride, &in_dim, &gamma
             };
-            return driver_->launch_kernel(fn, gx, gy, 1u, 256u, 1u, 1u, 0u, stream, args);
+            return driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
         }
         FunctionHandle fn = require_kernel("moe_gu_alu_generic_dev");
         if (!fn) return ORBIQ_ERR_NOT_FOUND;
@@ -870,7 +1128,7 @@ orbiq_status_t CudaCodecBackend::moe_down_reduce_dev(
     }
     float gamma = lut.gamma;
 
-    if (codec == OMOE_CODEC_Q2_KWT_ALU_F12 || codec == OMOE_CODEC_Q2_KWT_ALU_IH2) {
+    if (codec == OMOE_CODEC_Q2_IHT_F12 || codec == OMOE_CODEC_Q2_IHT2) {
         bool is_fast_f12 = false, is_fast_ih2 = false;
         uint32_t tr_mask = 0u, fold_sh = 0u, use_f12 = 0u, is_ih4 = 0u;
         resolve_alu_params(codec, lut, is_fast_f12, is_fast_ih2, tr_mask, fold_sh, use_f12, is_ih4);

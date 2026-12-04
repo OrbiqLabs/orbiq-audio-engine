@@ -861,7 +861,7 @@ void HttpServer::handle_client(SocketHandle client_sock) {
 
 std::string HttpServer::resolve_model_id(const orbiq_model_info_t& info) const {
     if (!cfg_.model_id.empty()) return cfg_.model_id;
-    if (info.release_profile[0] != '\0') return std::string(info.release_profile);
+    if (info.recipe[0] != '\0') return std::string(info.recipe);
     if (info.architecture[0] != '\0') return std::string(info.architecture);
     return "orbiq-model";
 }
@@ -911,7 +911,7 @@ void HttpServer::handle_models(SocketHandle client_sock) {
         << ",\"object\":\"model\""
         << ",\"owned_by\":\"orbiq\""
         << ",\"architecture\":\"" << json_escape(info.architecture) << "\""
-        << ",\"release_profile\":\"" << json_escape(info.release_profile) << "\""
+        << ",\"recipe\":\"" << json_escape(info.recipe) << "\""
         << ",\"default_moe_codec\":\"" << json_escape(info.default_moe_codec) << "\""
         << ",\"shared_expert_codec\":\"" << json_escape(info.shared_expert_codec) << "\""
         << ",\"tensor_count\":" << info.tensor_count

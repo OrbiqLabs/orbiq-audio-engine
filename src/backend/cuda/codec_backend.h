@@ -36,7 +36,7 @@ static_assert(sizeof(DeviceExpertSlot) == 56u,
 
 // Universal codec codebook LUT / ALU parameters uploaded once per codec variant.
 struct CodecLutDevice {
-    DevicePtr ptr       = 0ULL;   // 0 for lookup-free ALU codecs (`Q2_KWT_ALU_F12`)
+    DevicePtr ptr       = 0ULL;   // 0 for lookup-free Irwin-Hall ALU codecs (`Q2_IHT_F12`)
     uint32_t  nbytes    = 0u;     // 4096 for Q4_L16; 0 for ALU_F12
     uint32_t  n_states  = 0u;     // reserved (0 for ALU/Q4)
     uint32_t  tr_mask   = 0u;     // ALU_F12 / Q4_L16: 65535
@@ -75,7 +75,7 @@ struct CodecLutDevice {
     }
 };
 
-// Abstract Layer-2 Compute Backend for `.omoe` v1 codecs (`Q2_KWT_ALU_F12`,
+// Abstract Layer-2 Compute Backend for `.omoe` v1 codecs (`Q2_IHT_F12`,
 // `Q4_KWT_L16`, `RAW FP16`), external RHT, and warp-tile repack.
 class ICodecBackend {
 public:

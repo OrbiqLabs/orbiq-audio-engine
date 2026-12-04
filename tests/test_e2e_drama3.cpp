@@ -14,7 +14,7 @@ namespace {
 constexpr uint64_t kMiB = 1024ULL * 1024ULL;
 constexpr uint64_t kTierHMaxVramBytes = 4900ULL * kMiB;
 
-const char* kBundleQ2Pro = "E:\\Orbiq\\models\\drama-3-Orbiq-Q2-Pro";
+const char* kBundleDrama3 = "E:\\Orbiq\\models\\drama-3-OMOE";
 const char* kRefWavPath  = "E:\\Orbiq\\samples\\user_vi_ref.wav";
 
 // Verbatim transcript of `E:\Orbiq\samples\user_vi_ref.wav` (`user_vi_ref.txt`).
@@ -169,9 +169,9 @@ bool run_tts_case(
     return true;
 }
 
-bool test_q2_pro_e2e_cases() {
-    std::printf("\n=== [E2E] drama-3-Orbiq-Q2-Pro (Q2_KWT_ALU_F12, 0 B LUT) via C11 ABI ===\n");
-    CHECK(std::filesystem::exists(kBundleQ2Pro), "drama-3-Orbiq-Q2-Pro bundle missing");
+bool test_oq2_m_e2e_cases() {
+    std::printf("\n=== [E2E] drama-3-OMOE / OQ2_M (Q2_IHT_F12, 0 B LUT) via C11 ABI ===\n");
+    CHECK(std::filesystem::exists(kBundleDrama3), "drama-3-OMOE bundle missing");
     CHECK(std::filesystem::exists(kRefWavPath), "user_vi_ref.wav missing");
 
     orbiq_open_options_t opts{};
@@ -179,22 +179,23 @@ bool test_q2_pro_e2e_cases() {
     opts.tier = ORBIQ_TIER_AUTO;
 
     orbiq_engine_t* engine = nullptr;
-    const orbiq_status_t open_st = orbiq_engine_open(kBundleQ2Pro, &opts, &engine);
+    const orbiq_status_t open_st = orbiq_engine_open(kBundleDrama3, &opts, &engine);
     if (open_st != ORBIQ_OK) {
-        std::fprintf(stderr, "orbiq_engine_open(q2-pro) failed: %s\n", orbiq_last_error());
+        std::fprintf(stderr, "orbiq_engine_open(OQ2_M) failed: %s\n", orbiq_last_error());
     }
-    CHECK(open_st == ORBIQ_OK && engine != nullptr, "Failed opening q2-pro engine");
+    CHECK(open_st == ORBIQ_OK && engine != nullptr, "Failed opening OQ2_M engine");
 
     orbiq_model_info_t info{};
     info.struct_size = sizeof(orbiq_model_info_t);
-    CHECK(orbiq_engine_inspect(engine, &info) == ORBIQ_OK, "inspect q2-pro failed");
-    CHECK(info.tensor_count == 31525ULL, "q2-pro tensor_count must be 31525");
-    CHECK(std::strcmp(info.default_moe_codec, "Q2_KWT_ALU_F12") == 0, "expected Q2_KWT_ALU_F12");
+    CHECK(orbiq_engine_inspect(engine, &info) == ORBIQ_OK, "inspect OQ2_M failed");
+    CHECK(info.tensor_count == 31525ULL, "OQ2_M tensor_count must be 31525");
+    CHECK(std::strcmp(info.recipe, "OQ2_M") == 0, "expected recipe OQ2_M");
+    CHECK(std::strcmp(info.default_moe_codec, "Q2_IHT_F12") == 0, "expected Q2_IHT_F12");
 
     const bool ok_en = run_tts_case(
-        engine, "q2-pro EN", kPromptEn, nullptr, nullptr, 24u, 42ULL);
+        engine, "OQ2_M EN", kPromptEn, nullptr, nullptr, 24u, 42ULL);
     const bool ok_vi = ok_en && run_tts_case(
-        engine, "q2-pro VI clone", kPromptVi, kRefWavPath, kRefViText, 24u, 101ULL);
+        engine, "OQ2_M VI clone", kPromptVi, kRefWavPath, kRefViText, 24u, 101ULL);
 
     orbiq_engine_close(engine);
     if (!ok_en || !ok_vi) return false;
@@ -206,14 +207,14 @@ bool test_q2_pro_e2e_cases() {
 
 int main() {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    if (!test_q2_pro_e2e_cases()) return 1;
+    if (!test_oq2_m_e2e_cases()) return 1;
 
     if (g_fail != 0) {
         std::fprintf(stderr, "FAIL: test_e2e_drama3 (%d failures)\n", g_fail);
         return 1;
     }
     std::printf(
-        "\nPASS: test_e2e_drama3 (G4-E2E-DRAMA3 green: %d suite — q2-pro EN + q2-pro VI clone <= 4900 MiB)\n",
+        "\nPASS: test_e2e_drama3 (G4-E2E-DRAMA3 green: %d suite — OQ2_M EN + OQ2_M VI clone <= 4900 MiB)\n",
         g_pass
     );
     return 0;

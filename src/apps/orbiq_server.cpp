@@ -132,7 +132,8 @@ void print_usage() {
         << "Usage:\n"
         << "  orbiq-server --model <local_dir_or_omoe> [options]\n\n"
         << "Options:\n"
-        << "  --model <path>         Local bundle directory or model.omoe path (required)\n"
+        << "  --model <path>         Local bundle directory, <dir>:<QUANT>, or .omoe path (required)\n"
+        << "  --quant <recipe>       Select quant recipe inside multi-quant bundle (e.g. OQ2_M)\n"
         << "  --host <ip>            Bind host (default: 127.0.0.1)\n"
         << "  --port <port>          Bind port (default: 8080; 0 = ephemeral)\n"
         << "  --model-id <name>      Override model ID reported by /v1/models\n"
@@ -152,6 +153,7 @@ int main(int argc, char** argv) {
     const std::vector<std::string> args = get_utf8_args(argc, argv);
 
     std::string model_path;
+    std::string quant_recipe;
     orbiq::apps::HttpServerConfig srv_cfg{};
     orbiq_open_options_t open_opts{};
     orbiq_open_options_default(&open_opts);
@@ -171,6 +173,8 @@ int main(int argc, char** argv) {
             return 0;
         } else if (a == "--model" || a == "-m") {
             model_path = require_val(i, a);
+        } else if (a == "--quant" || a == "--recipe" || a == "-q") {
+            quant_recipe = require_val(i, a);
         } else if (a == "--host") {
             srv_cfg.host = require_val(i, a);
         } else if (a == "--port") {
@@ -214,6 +218,9 @@ int main(int argc, char** argv) {
         print_usage();
         return 2;
     }
+    if (!quant_recipe.empty()) {
+        model_path += ":" + quant_recipe;
+    }
 
     orbiq_engine_t* engine = nullptr;
     orbiq_status_t st = orbiq_engine_open(model_path.c_str(), &open_opts, &engine);
@@ -247,7 +254,7 @@ int main(int argc, char** argv) {
     const double vram_mib = static_cast<double>(info.vram_used_bytes) / (1024.0 * 1024.0);
     std::cout << "Orbiq Server listening on http://" << server.bound_host()
               << ":" << server.bound_port() << "\n"
-              << "  Model:   " << (info.release_profile[0] ? info.release_profile : info.architecture)
+              << "  Model:   " << (info.recipe[0] ? info.recipe : info.architecture)
               << " (" << info.tensor_count << " tensors, VRAM "
               << std::fixed << std::setprecision(1) << vram_mib << " MiB)\n"
               << "  Routes:  GET /health, GET /v1/models, POST /v1/audio/speech, POST /v1/chat/completions\n"

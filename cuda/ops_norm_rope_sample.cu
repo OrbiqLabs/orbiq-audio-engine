@@ -351,6 +351,69 @@ void orbiq_router_softmax_topk_f32(
     i32*   out_ids = d_topk_ids + (unsigned long long)tok * top_k;
     float* out_w   = d_topk_w   + (unsigned long long)tok * top_k;
 
+    if (num_experts == 256u) {
+        // Pure-register 8-element/lane fast path for Drama-3 (256 experts): zero SMEM!
+        float p0 = row[lane +   0u], p1 = row[lane +  32u], p2 = row[lane +  64u], p3 = row[lane +  96u];
+        float p4 = row[lane + 128u], p5 = row[lane + 160u], p6 = row[lane + 192u], p7 = row[lane + 224u];
+        float lmax = fmaxf(fmaxf(fmaxf(p0, p1), fmaxf(p2, p3)), fmaxf(fmaxf(p4, p5), fmaxf(p6, p7)));
+        lmax = ops_warp_reduce_max(lmax);
+
+        p0 = expf(p0 - lmax); p1 = expf(p1 - lmax); p2 = expf(p2 - lmax); p3 = expf(p3 - lmax);
+        p4 = expf(p4 - lmax); p5 = expf(p5 - lmax); p6 = expf(p6 - lmax); p7 = expf(p7 - lmax);
+        const float lsum = ops_warp_reduce_sum(((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7)));
+        const float inv_s = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
+        p0 *= inv_s; p1 *= inv_s; p2 *= inv_s; p3 *= inv_s;
+        p4 *= inv_s; p5 *= inv_s; p6 *= inv_s; p7 *= inv_s;
+
+        float w_sum = 0.0f;
+        for (u32 k = 0u; k < eff_k; ++k) {
+            float bv = p0; i32 bi = (i32)(lane +   0u);
+            if (p1 > bv) { bv = p1; bi = (i32)(lane +  32u); }
+            if (p2 > bv) { bv = p2; bi = (i32)(lane +  64u); }
+            if (p3 > bv) { bv = p3; bi = (i32)(lane +  96u); }
+            if (p4 > bv) { bv = p4; bi = (i32)(lane + 128u); }
+            if (p5 > bv) { bv = p5; bi = (i32)(lane + 160u); }
+            if (p6 > bv) { bv = p6; bi = (i32)(lane + 192u); }
+            if (p7 > bv) { bv = p7; bi = (i32)(lane + 224u); }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+                const i32   oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+            if ((u32)(bi & 31) == lane) {
+                const u32 slot8 = (u32)bi >> 5u;
+                if (slot8 == 0u) p0 = -2.0f;
+                else if (slot8 == 1u) p1 = -2.0f;
+                else if (slot8 == 2u) p2 = -2.0f;
+                else if (slot8 == 3u) p3 = -2.0f;
+                else if (slot8 == 4u) p4 = -2.0f;
+                else if (slot8 == 5u) p5 = -2.0f;
+                else if (slot8 == 6u) p6 = -2.0f;
+                else                  p7 = -2.0f;
+            }
+            if (lane == 0u) {
+                out_ids[k] = bi;
+                out_w[k]   = bv;
+                w_sum += bv;
+            }
+        }
+        if (lane == 0u) {
+            for (u32 k = eff_k; k < top_k; ++k) {
+                out_ids[k] = 0;
+                out_w[k]   = 0.0f;
+            }
+            if (norm_topk_prob != 0 && w_sum > 0.0f) {
+                const float inv_w = 1.0f / w_sum;
+                for (u32 k = 0u; k < eff_k; ++k) out_w[k] *= inv_w;
+            }
+        }
+        return;
+    }
+
     if (num_experts <= 512u) {
         __shared__ float s_p[512];
         float lmax = -1e38f;
@@ -634,7 +697,13 @@ static __device__ __forceinline__ i32 ops_draw_cta256(
                 __syncthreads();
                 const u32 tot = (s_red_u[0] + s_red_u[1]) + (s_red_u[2] + s_red_u[3])
                               + (s_red_u[4] + s_red_u[5]) + (s_red_u[6] + s_red_u[7]);
-                if ((i32)tot >= eff_k) lo = mid; else hi = mid;
+                if ((i32)tot == eff_k) {
+                    lo = mid;
+                    hi = mid;
+                    __syncthreads();
+                    break;
+                }
+                if ((i32)tot > eff_k) lo = mid; else hi = mid;
                 __syncthreads();
             }
 
@@ -833,7 +902,7 @@ static __device__ __forceinline__ i32 ops_draw_cta256(
     return *s_chosen;
 }
 
-extern "C" __global__ __launch_bounds__(256, 4)
+extern "C" __global__ __launch_bounds__(256, 2)
 void orbiq_sample_semantic_ras_gpu(
     const float* __restrict__ logits,
     i32* __restrict__ d_history_ring,
@@ -862,6 +931,7 @@ void orbiq_sample_semantic_ras_gpu(
     if (b >= batch || vocab_slice <= 0) return;
     const u32 tid = threadIdx.x;
 
+    __shared__ float s_work[4097];
     __shared__ float s_v[256];
     __shared__ i32   s_i[256];
     __shared__ float s_red_v[8];
@@ -923,8 +993,27 @@ void orbiq_sample_semantic_ras_gpu(
     const u32 n_rp = s_n_rp;
     const u32 n_ras = s_n_ras;
 
+    // Cache logits + apply deduplicated rep_penalty in O(1) in SMEM when vocab_slice <= 4097
+    // (eliminates 32x repeat global reads and 64-entry linear scans on every binary-search pass!).
+    const float* row_eff = row;
+    u32 n_rp_eff = n_rp;
+    if (vocab_slice <= 4097) {
+        for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
+            s_work[i] = row[i];
+        }
+        __syncthreads();
+        if (tid < n_rp) {
+            const i32 idx = s_rp[tid];
+            const float v = s_work[idx];
+            s_work[idx] = (v > 0.0f) ? (v / rep_penalty) : (v * rep_penalty);
+        }
+        __syncthreads();
+        row_eff  = s_work;
+        n_rp_eff = 0u;
+    }
+
     i32 tok = ops_draw_cta256(
-        row, vocab_slice, s_rp, n_rp, rep_penalty,
+        row_eff, vocab_slice, s_rp, n_rp_eff, rep_penalty,
         temperature, top_k, top_p, eps_cut, s_seed0,
         s_v, s_i, s_red_v, s_red_i, s_red_u, &s_cnt, &s_chosen);
 
@@ -939,7 +1028,7 @@ void orbiq_sample_semantic_ras_gpu(
             const float fb_temp = fmaxf(temperature, ras_temp);
             const i32   fb_topk = (top_k > ras_top_k) ? top_k : ras_top_k;
             tok = ops_draw_cta256(
-                row, vocab_slice, s_rp, n_rp, rep_penalty,
+                row_eff, vocab_slice, s_rp, n_rp_eff, rep_penalty,
                 fb_temp, fb_topk, ras_top_p, 0.0f, s_seed1,
                 s_v, s_i, s_red_v, s_red_i, s_red_u, &s_cnt, &s_chosen);
         }

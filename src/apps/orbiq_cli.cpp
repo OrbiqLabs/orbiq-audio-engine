@@ -268,7 +268,7 @@ void print_model_info_json(const orbiq_model_info_t& info) {
         << ",\"has_audio_codec\":" << (info.has_audio_codec ? "true" : "false")
         << ",\"model_file_bytes\":" << info.model_file_bytes
         << ",\"architecture\":\"" << json_escape(info.architecture) << "\""
-        << ",\"release_profile\":\"" << json_escape(info.release_profile) << "\""
+        << ",\"recipe\":\"" << json_escape(info.recipe) << "\""
         << ",\"default_moe_codec\":\"" << json_escape(info.default_moe_codec) << "\""
         << ",\"shared_expert_codec\":\"" << json_escape(info.shared_expert_codec) << "\""
         << "}\n";
@@ -287,6 +287,7 @@ int main(int argc, char** argv) {
     Mode mode = Mode::None;
 
     std::string model_path;
+    std::string quant_tag;
     std::string prompt;
     std::string prompt_file;
     std::string voice_ref;
@@ -331,6 +332,8 @@ int main(int argc, char** argv) {
             mode = Mode::Tts;
         } else if (a == "--model" || a == "-m") {
             model_path = require_val(i, a);
+        } else if (a == "--quant" || a == "--recipe" || a == "-q") {
+            quant_tag = require_val(i, a);
         } else if (a == "--prompt" || a == "-p") {
             prompt = require_val(i, a);
         } else if (a == "--prompt-file") {
@@ -392,6 +395,9 @@ int main(int argc, char** argv) {
         std::cerr << "Error: missing --model <local_dir_or_omoe>\n";
         return 2;
     }
+    if (!quant_tag.empty()) {
+        model_path += ":" + quant_tag;
+    }
 
     if (mode == Mode::Inspect) {
         orbiq_model_info_t info{};
@@ -408,7 +414,7 @@ int main(int argc, char** argv) {
             const double gib = static_cast<double>(info.model_file_bytes) / (1024.0 * 1024.0 * 1024.0);
             std::cout << "Model:               " << model_path << "\n"
                       << "Architecture:        " << info.architecture << "\n"
-                      << "Release Profile:     " << info.release_profile << "\n"
+                      << "Recipe:              " << info.recipe << "\n"
                       << "Format Version:      " << info.format_version << "\n"
                       << "File Size:           " << std::fixed << std::setprecision(3) << gib << " GiB ("
                       << info.model_file_bytes << " bytes)\n"
