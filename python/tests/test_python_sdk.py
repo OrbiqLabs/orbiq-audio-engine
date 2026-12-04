@@ -52,7 +52,9 @@ def test_offline_inspect_and_verify_real_bundle() -> None:
     assert info.num_experts == 256
     assert info.top_k == 8
 
-    # Also verify explicit `<dir>:<QUANT>` shorthand and direct `.omoe` path
+    # Also verify explicit `quant=` kwarg, `<dir>:<QUANT>` shorthand, and direct `.omoe` path
+    info_kw = inspect_path(BUNDLE_DRAMA3, quant="OQ2_M")
+    assert info_kw.recipe == "OQ2_M"
     info_q = inspect_path(f"{BUNDLE_DRAMA3}:OQ2_M")
     assert info_q.recipe == "OQ2_M"
     info_f = inspect_path(OMOE_OQ2_M)

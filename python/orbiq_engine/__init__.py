@@ -192,16 +192,24 @@ def _encode_pcm16_wav(pcm_f32: array.array, sample_rate: int) -> bytes:
     return buf.getvalue()
 
 
+def _with_quant(bundle_or_omoe_path: str | os.PathLike[str], quant: Optional[str]) -> str:
+    raw = os.fspath(bundle_or_omoe_path)
+    if quant and quant.strip():
+        return f"{raw}:{quant.strip()}"
+    return raw
+
+
 def inspect_path(
     bundle_or_omoe_path: str | os.PathLike[str],
     *,
+    quant: Optional[str] = None,
     lib_path: Optional[str | os.PathLike[str]] = None,
 ) -> ModelInfo:
     """Inspect a local `.omoe` bundle or file without allocating GPU memory."""
     lib = load_library(lib_path)
     info = OrbiqModelInfo()
     info.struct_size = ctypes.sizeof(OrbiqModelInfo)
-    path_bytes = os.fspath(bundle_or_omoe_path).encode("utf-8")
+    path_bytes = _with_quant(bundle_or_omoe_path, quant).encode("utf-8")
     st = int(lib.orbiq_inspect_path(path_bytes, ctypes.byref(info)))
     _raise_for_status(lib, st)
     return ModelInfo._from_c(info)
@@ -210,12 +218,13 @@ def inspect_path(
 def verify_path(
     bundle_or_omoe_path: str | os.PathLike[str],
     *,
+    quant: Optional[str] = None,
     full_sha256: bool = False,
     lib_path: Optional[str | os.PathLike[str]] = None,
 ) -> None:
     """Verify `.omoe` header CRC32, bounds, and optional full SHA-256."""
     lib = load_library(lib_path)
-    path_bytes = os.fspath(bundle_or_omoe_path).encode("utf-8")
+    path_bytes = _with_quant(bundle_or_omoe_path, quant).encode("utf-8")
     st = int(lib.orbiq_verify_path(path_bytes, 1 if full_sha256 else 0))
     _raise_for_status(lib, st)
 
@@ -227,6 +236,7 @@ class OrbiqEngine:
         self,
         bundle_or_omoe_path: str | os.PathLike[str],
         *,
+        quant: Optional[str] = None,
         tier: OrbiqTier = OrbiqTier.AUTO,
         vram_budget_mb: int = 0,
         max_seq_len: int = 0,
@@ -256,7 +266,7 @@ class OrbiqEngine:
         opts.disable_cuda_graph = 1 if disable_cuda_graph else 0
         opts.dac_chunk_frames = int(dac_chunk_frames)
 
-        path_bytes = os.fspath(bundle_or_omoe_path).encode("utf-8")
+        path_bytes = _with_quant(bundle_or_omoe_path, quant).encode("utf-8")
         st = int(
             self._lib.orbiq_engine_open(
                 path_bytes, ctypes.byref(opts), ctypes.byref(self._handle)
