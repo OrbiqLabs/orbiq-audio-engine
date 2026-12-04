@@ -22,7 +22,7 @@ Standalone C++20 and CUDA inference runtime for `.omoe` v1 quantized Sparse-MoE 
 ## Overview
 
 - **Native `.omoe` + DAC execution:** Memory-maps `.omoe` v1 weights (`OmoeReader` with CRC32 and SHA-256 verification) and loads `codec.pth` directly in C++20 (`TorchZipReader`). Supports single-repo multi-quant bundles (`OrbiqProject/drama-3-OMOE:OQ2_M`, `--quant OQ2_M`).
-- **Embedded AOT-PTX CUDA kernels:** All 8 `.cu` modules under [`cuda/`](./cuda/) are self-contained and compiled ahead of time for `compute_75` through `compute_90` (`fast_math = false`, **89/89 kernels** verified with `0 B` local register spill).
+- **Embedded AOT-PTX CUDA kernels:** All 8 `.cu` modules under [`cuda/`](./cuda/) are self-contained and compiled ahead of time for `compute_75` through `compute_90` (`fast_math = false`, **86/86 kernels** verified with `0 B` local register spill).
 - **Adaptive VRAM tiering:**
   - **Tier H (6–10 GB VRAM):** Keeps dense layers (load-time `UINT6-asym-b256`), MTP heads, and the FP16 DAC decoder (404 MiB) in VRAM, pins hot routed experts in a GPU-LFU slab, streams cold misses directly from pre-tiled pinned host memory over PCIe UVA, and replays Dual CUDA Graphs (40L backbone + 13L MTP) inside a hard `<= 4,900 MiB` WDDM budget.
   - **Tier M (12–16 GB VRAM):** Keeps all 9.68 GiB of `OQ2_M` weights resident in VRAM with full-step CUDA Graph replay (`B <= 4`).
@@ -185,8 +185,8 @@ ctest --test-dir build --output-on-failure -j1
 
 ## Documentation
 
-- [`docs/RECIPES.md`](./docs/RECIPES.md): Mathematical codec IDs (`Q2_IHT_F12`, `Q2_IHT2`, `Q4_KWT_L16`), declarative recipes (`OQ2_S..OQ4_L`), and multi-quant `-OMOE` bundle layout.
-- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md): Layered C++20 design, 89-kernel AOT-PTX layout, VRAM tiering, Hybrid GPU-LFU + UVA, load-time `UINT6-b256`, and Dual CUDA Graphs.
+- [`docs/RECIPES.md`](./docs/RECIPES.md): Mathematical codec IDs (`Q2_IHT_F12`, `Q4_KWT_L16`), declarative recipes (`OQ2_M..OQ4_L`), and multi-quant `-OMOE` bundle layout.
+- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md): Layered C++20 design, 86-kernel AOT-PTX layout, VRAM tiering, Hybrid GPU-LFU + UVA, load-time `UINT6-b256`, and Dual CUDA Graphs.
 - [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md): Verbatim RTX 2060 micro-benchmarks, cold/warm EN & VI voice-clone runs, and FFT audio verification metrics.
 - [`include/orbiq/engine.h`](./include/orbiq/engine.h) & [`include/orbiq/omoe_format.h`](./include/orbiq/omoe_format.h): Public C11 API and `.omoe` v1 binary definitions.
 

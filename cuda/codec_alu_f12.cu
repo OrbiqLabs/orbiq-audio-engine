@@ -1,9 +1,9 @@
-// Orbiq Engine — `Q2_IHT_F12` & `Q2_IHT2` 0-SMEM Irwin-Hall Trellis Codecs (`cuda/codec_alu_f12.cu`)
+// Orbiq Engine — `Q2_IHT_F12` 0-SMEM Irwin-Hall Trellis Codec (`cuda/codec_alu_f12.cu`)
 //
 // Zero shared-memory LUT, coprime XOR-fold F12 + 1-MAD-shr13 SWAR ALU (`dp4a.u32.s32`
 // with exact per-block `sum_x` delayed-bias cancellation):
-//   - Fast specialized `Q2_IHT_F12:L16_FSH5` (`OQ2_M`, bias=30) & `Q2_IHT2` (`OQ2_S`, bias=63)
-//   - Parameterized generic ALU kernels for L=14/15 or alternate coprime fold shifts
+//   - Fast specialized `Q2_IHT_F12:L16_FSH5` (`OQ2_M`, bias=30)
+//   - Parameterized generic `Q2_IHT_F12` kernels for L=14/15 or alternate coprime fold shifts
 //   - Multi-column batched prefill GEMM (128 rows x 8 tokens/CTA, 8x weight reuse)
 //   - Zero-sync device-indexed MoE (`d_layer_table`, compacted L0 `n_active`, safe `n_active==0`)
 //
@@ -26,13 +26,6 @@ __device__ __forceinline__ u32 decode_alu_f12_w4(u32 lo, u32 hi, u32 bi0, u32 bi
     const u32 plo = prmt_b32(h0, h1, 0x5410u), phi = prmt_b32(h0, h1, 0x7632u);
     return ((plo & 0x0F0F0F0Fu) + (phi & 0x0F0F0F0Fu))
          + (((plo >> 4u) & 0x0F0F0F0Fu) + ((phi >> 4u) & 0x0F0F0F0Fu));
-}
-
-__device__ __forceinline__ u32 decode_alu_ih2_w4(u32 lo, u32 hi, u32 bi0, u32 bi1) {
-    u32 h0 = ext16(lo, hi, bi0) * 0x27D4EB2Du; h0 ^= (h0 >> 13u);
-    u32 h1 = ext16(lo, hi, bi1) * 0x27D4EB2Du; h1 ^= (h1 >> 13u);
-    const u32 plo = prmt_b32(h0, h1, 0x5410u), phi = prmt_b32(h0, h1, 0x7632u);
-    return (plo & 0x3F3F3F3Fu) + (phi & 0x3F3F3F3Fu);
 }
 
 __device__ __forceinline__ u32 decode_alu_generic_w4(
@@ -61,18 +54,6 @@ __device__ __forceinline__ i32 alu_1mad_f12_ih4_w4(
     for (u32 p = 0u; p < 4u; ++p) {
         const u32 bi0 = (7u - (p << 1u)) << 2u, bi1 = bi0 - 4u;
         acc = dp4a_u8s8(decode_alu_f12_w4(lo, hi, bi0, bi1), xs[p], acc);
-    }
-    return acc;
-}
-
-__device__ __forceinline__ i32 alu_1mad_ih2_w4(
-    u32 lo, u32 hi, i32 x0, i32 x1, i32 x2, i32 x3, i32 acc
-) {
-    const i32 xs[4] = {x0, x1, x2, x3};
-    #pragma unroll
-    for (u32 p = 0u; p < 4u; ++p) {
-        const u32 bi0 = (7u - (p << 1u)) << 2u, bi1 = bi0 - 4u;
-        acc = dp4a_u8s8(decode_alu_ih2_w4(lo, hi, bi0, bi1), xs[p], acc);
     }
     return acc;
 }
@@ -126,7 +107,7 @@ __device__ __forceinline__ void alu_generic_word_n8(
 }
 
 // =============================================================================
-// 1. Fast Specialized ALU Kernels (`alu_f12` L16_FSH5 & `alu_ih2` L16)
+// 1. Fast Specialized `Q2_IHT_F12:L16_FSH5` Kernels
 // =============================================================================
 #define DEF_ALU_SPEC_DEV(SUFFIX, WFN, BIAS_VAL) \
 extern "C" __global__ __launch_bounds__(256, 4) \
@@ -349,7 +330,6 @@ void moe_dn_##SUFFIX##_dev( \
 }
 
 DEF_ALU_SPEC_DEV(alu_f12, alu_1mad_f12_ih4_w4, 30)
-DEF_ALU_SPEC_DEV(alu_ih2, alu_1mad_ih2_w4,     63)
 
 // =============================================================================
 // 2. Multi-Column Batched Prefill GEMM for `Q2_IHT_F12` (0 B LUT, 128x8/CTA)
@@ -440,7 +420,7 @@ void gemm_dense_alu_f12(
 }
 
 // =============================================================================
-// 3. Parameterized Generic 0-SMEM ALU Kernels (L=14/15 or IH2+F12)
+// 3. Parameterized Generic `Q2_IHT_F12` Kernels (L=14/15 or alternate fold shifts)
 // =============================================================================
 extern "C" __global__ __launch_bounds__(256, 4)
 void gemv_dense_alu_generic(

@@ -269,7 +269,6 @@ orbiq_status_t Drama3Config::load_from_bundle(
         if (const auto* v = meta.find("recipe"); v && v->is_string())                 out.recipe = canonicalize_recipe_name(v->as_string());
         else if (const auto* v2 = meta.find("release_profile"); v2 && v2->is_string()) out.recipe = canonicalize_recipe_name(v2->as_string());
         else if (out.moe_codec_id == OMOE_CODEC_Q2_IHT_F12)                           out.recipe = "OQ2_M";
-        else if (out.moe_codec_id == OMOE_CODEC_Q2_IHT2)                              out.recipe = "OQ2_S";
         else if (out.moe_codec_id == OMOE_CODEC_Q4_KWT_L16)                           out.recipe = "OQ4_L";
 
         if (const auto* v = meta.find("num_layers"))                     out.num_layers                 = static_cast<uint32_t>(v->as_uint64(out.num_layers));

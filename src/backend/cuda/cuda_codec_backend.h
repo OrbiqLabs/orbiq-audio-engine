@@ -14,7 +14,7 @@ namespace orbiq::cuda {
 //   - External SplitMix64 RHT-256 / RHT-Full & fused INT8 activation quantization
 //   - Zero-sync device-indexed MoE down-prep (`down_padded_k` compaction)
 //   - Warp-tile GPU repacking for Q2/Q4 payloads & Q4 scales
-//   - Release codecs (`Q2_IHT_F12` + `Q2_IHT2`, `Q4_KWT_L16`) & `RAW FP16`
+//   - Release codecs (`Q2_IHT_F12`, `Q4_KWT_L16`) & `RAW FP16`
 //   - B=1 GEMV, multi-column batched prefill GEMM (`N >= 1`), GPU Q4/FP16 embed gather,
 //     and zero-sync device-indexed MoE (`d_layer_table[256]`, CUDA-Graph safe).
 class CudaCodecBackend final : public ICodecBackend {

@@ -12,36 +12,23 @@ inline bool is_power_of_two(uint32_t v) noexcept {
 }
 
 inline void resolve_alu_params(
-    omoe_codec_id_t codec,
     const CodecLutDevice& lut,
     bool& is_fast_f12,
-    bool& is_fast_ih2,
     uint32_t& tr_mask,
     uint32_t& fold_sh,
     uint32_t& use_f12,
     uint32_t& is_ih4
 ) noexcept {
     const uint32_t L = (lut.trellis_l != 0u) ? lut.trellis_l : 16u;
-    tr_mask = (lut.tr_mask != 0u) ? lut.tr_mask : ((L >= 32u) ? 0xFFFFFFFFu : ((1u << L) - 1u));
-    if (codec == OMOE_CODEC_Q2_IHT_F12) {
-        fold_sh     = (lut.fold_sh != 0u) ? lut.fold_sh : ((L == 16u) ? 5u : 3u);
-        use_f12     = 1u;
-        is_ih4      = 1u;
-        is_fast_f12 = (L == 16u && fold_sh == 5u && tr_mask == 0xFFFFu);
-        is_fast_ih2 = false;
-    } else {
-        // OMOE_CODEC_Q2_IHT2
-        use_f12     = (lut.fold_sh != 0u) ? 1u : 0u;
-        fold_sh     = (lut.fold_sh != 0u) ? lut.fold_sh : 0u;
-        is_ih4      = 0u;
-        is_fast_f12 = false;
-        is_fast_ih2 = (L == 16u && use_f12 == 0u && tr_mask == 0xFFFFu);
-    }
+    tr_mask     = (lut.tr_mask != 0u) ? lut.tr_mask : ((L >= 32u) ? 0xFFFFFFFFu : ((1u << L) - 1u));
+    fold_sh     = (lut.fold_sh != 0u) ? lut.fold_sh : ((L == 16u) ? 5u : 3u);
+    use_f12     = 1u;
+    is_ih4      = 1u;
+    is_fast_f12 = (L == 16u && fold_sh == 5u && tr_mask == 0xFFFFu);
 }
 
 inline bool is_q2_codec(omoe_codec_id_t codec) noexcept {
-    return codec == OMOE_CODEC_Q2_IHT_F12 ||
-           codec == OMOE_CODEC_Q2_IHT2;
+    return codec == OMOE_CODEC_Q2_IHT_F12;
 }
 
 } // namespace
@@ -841,12 +828,12 @@ orbiq_status_t CudaCodecBackend::dense_gemv(
     float gamma = lut.gamma;
     const uint32_t gx = (M + 31u) >> 5u;
 
-    // Q2_IHT_F12 or Q2_IHT2
-    bool is_fast_f12 = false, is_fast_ih2 = false;
+    // Q2_IHT_F12
+    bool is_fast_f12 = false;
     uint32_t tr_mask = 0u, fold_sh = 0u, use_f12 = 0u, is_ih4 = 0u;
-    resolve_alu_params(codec, lut, is_fast_f12, is_fast_ih2, tr_mask, fold_sh, use_f12, is_ih4);
-    if (is_fast_f12 || is_fast_ih2) {
-        FunctionHandle fn = require_kernel(is_fast_f12 ? "gemv_dense_alu_f12" : "gemv_dense_alu_ih2");
+    resolve_alu_params(lut, is_fast_f12, tr_mask, fold_sh, use_f12, is_ih4);
+    if (is_fast_f12) {
+        FunctionHandle fn = require_kernel("gemv_dense_alu_f12");
         if (!fn) return ORBIQ_ERR_NOT_FOUND;
         void* args[] = {&w_tiles, &scales, &xi8, &xsc, &xsum, &y_f32, &M, &K, &gamma};
         return driver_->launch_kernel(fn, gx, 1u, 1u, 256u, 1u, 1u, 0u, stream, args);
@@ -933,9 +920,9 @@ orbiq_status_t CudaCodecBackend::dense_gemm(
     const uint32_t gx = (M + 127u) >> 7u;
     const uint32_t gy = (N_tokens + 7u) >> 3u;
 
-    bool is_fast_f12 = false, is_fast_ih2 = false;
+    bool is_fast_f12 = false;
     uint32_t tr_mask = 0u, fold_sh = 0u, use_f12 = 0u, is_ih4 = 0u;
-    resolve_alu_params(codec, lut, is_fast_f12, is_fast_ih2, tr_mask, fold_sh, use_f12, is_ih4);
+    resolve_alu_params(lut, is_fast_f12, tr_mask, fold_sh, use_f12, is_ih4);
     if (is_fast_f12) {
         FunctionHandle fn = require_kernel("gemm_dense_alu_f12");
         if (!fn) return ORBIQ_ERR_NOT_FOUND;
@@ -1058,12 +1045,12 @@ orbiq_status_t CudaCodecBackend::moe_gate_up_swiglu_dev(
     }
     float gamma = lut.gamma;
 
-    if (codec == OMOE_CODEC_Q2_IHT_F12 || codec == OMOE_CODEC_Q2_IHT2) {
-        bool is_fast_f12 = false, is_fast_ih2 = false;
+    if (codec == OMOE_CODEC_Q2_IHT_F12) {
+        bool is_fast_f12 = false;
         uint32_t tr_mask = 0u, fold_sh = 0u, use_f12 = 0u, is_ih4 = 0u;
-        resolve_alu_params(codec, lut, is_fast_f12, is_fast_ih2, tr_mask, fold_sh, use_f12, is_ih4);
-        if (is_fast_f12 || is_fast_ih2) {
-            FunctionHandle fn = require_kernel(is_fast_f12 ? "moe_gu_alu_f12_dev" : "moe_gu_alu_ih2_dev");
+        resolve_alu_params(lut, is_fast_f12, tr_mask, fold_sh, use_f12, is_ih4);
+        if (is_fast_f12) {
+            FunctionHandle fn = require_kernel("moe_gu_alu_f12_dev");
             if (!fn) return ORBIQ_ERR_NOT_FOUND;
             void* args[] = {
                 &d_layer_table, &d_topk_ids_i32, &x_data, &x_scales, &x_sum, &h_out_f32,
@@ -1128,12 +1115,12 @@ orbiq_status_t CudaCodecBackend::moe_down_reduce_dev(
     }
     float gamma = lut.gamma;
 
-    if (codec == OMOE_CODEC_Q2_IHT_F12 || codec == OMOE_CODEC_Q2_IHT2) {
-        bool is_fast_f12 = false, is_fast_ih2 = false;
+    if (codec == OMOE_CODEC_Q2_IHT_F12) {
+        bool is_fast_f12 = false;
         uint32_t tr_mask = 0u, fold_sh = 0u, use_f12 = 0u, is_ih4 = 0u;
-        resolve_alu_params(codec, lut, is_fast_f12, is_fast_ih2, tr_mask, fold_sh, use_f12, is_ih4);
-        if (is_fast_f12 || is_fast_ih2) {
-            FunctionHandle fn = require_kernel(is_fast_f12 ? "moe_dn_alu_f12_dev" : "moe_dn_alu_ih2_dev");
+        resolve_alu_params(lut, is_fast_f12, tr_mask, fold_sh, use_f12, is_ih4);
+        if (is_fast_f12) {
+            FunctionHandle fn = require_kernel("moe_dn_alu_f12_dev");
             if (!fn) return ORBIQ_ERR_NOT_FOUND;
             void* args[] = {
                 &d_layer_table, &d_topk_ids_i32, &d_topk_w_f32, &h_data, &h_scales, &h_sum, &y_out_f32,

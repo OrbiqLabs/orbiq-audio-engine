@@ -472,14 +472,14 @@ orbiq_status_t Drama3Weights::upload_linear_weight(
         return ORBIQ_ERR_UNSUPPORTED;
     }
 
-    // Quantized Q4_KWT_L16 / Q2_IHT_F12 / Q2_IHT2: upload raw & GPU warp-tile repack.
+    // Quantized Q4_KWT_L16 / Q2_IHT_F12: upload raw & GPU warp-tile repack.
     if (tv->codec_id == OMOE_CODEC_Q4_KWT_L16) {
         out.lut = q4_lut_;
         out.lut.gamma = tv->gamma;
-    } else if (tv->codec_id == OMOE_CODEC_Q2_IHT_F12 || tv->codec_id == OMOE_CODEC_Q2_IHT2) {
+    } else if (tv->codec_id == OMOE_CODEC_Q2_IHT_F12) {
         out.lut = cuda::CodecLutDevice::for_alu_f12(
             tv->gamma, tv->metadata.trellis_l ? tv->metadata.trellis_l : 16u,
-            tv->metadata.fold_sh ? tv->metadata.fold_sh : (tv->codec_id == OMOE_CODEC_Q2_IHT_F12 ? 5u : 0u));
+            tv->metadata.fold_sh ? tv->metadata.fold_sh : 5u);
     } else {
         set_err(err_out, "Drama3Weights: unsupported linear codec for " + name);
         return ORBIQ_ERR_UNSUPPORTED;
@@ -806,7 +806,7 @@ orbiq_status_t Drama3Weights::load(
             ly.routed_rht_mode  = e0_g->rht_mode;
             ly.routed_in_seed   = e0_g->rht_seed;
             ly.routed_down_seed = e0_d->rht_seed;
-            if (ly.routed_codec == OMOE_CODEC_Q2_IHT_F12 || ly.routed_codec == OMOE_CODEC_Q2_IHT2) {
+            if (ly.routed_codec == OMOE_CODEC_Q2_IHT_F12) {
                 ly.routed_lut = cuda::CodecLutDevice::for_alu_f12(
                     e0_g->gamma,
                     e0_g->metadata.trellis_l ? e0_g->metadata.trellis_l : 16u,

@@ -10,25 +10,23 @@ Every tensor stored in a `.omoe` v1 container declares its exact mathematical co
 
 | Codec ID | Mathematical Meaning | Bits/Weight (`bpw_linear`) | SMEM LUT | Drama-3 `W`-SQNR | Role |
 |---|---|---:|---:|---:|---|
-| **`Q2_IHT_F12`** | 2-bit **I**rwin-**H**all **T**rellis (order-4 Gaussian SWAR ALU), Coprime **F**old-**12** (`L=16, F_SH=5`) | `2.015625` | **`0 B`** | `11.542 dB` | Primary 2-bit MoE routed experts |
-| **`Q2_IHT2`** | 2-bit **I**rwin-**H**all **T**rellis (order-2 Triangular 3-op SWAR ALU, `L=16`) | `2.015625` | **`0 B`** | `11.442 dB` | Max-speed 2-bit MoE routed experts |
+| **`Q2_IHT_F12`** | 2-bit **I**rwin-**H**all **T**rellis (order-4 Gaussian SWAR ALU), Coprime **F**old-**12** (`L=16, F_SH=5`) | `2.015625` | **`0 B`** | `11.542 dB` | Routed MoE experts (2-bit) |
 | **`Q4_KWT_L16`** | 4-bit **K**ronecker-**W**eyl (`* 0x9E3779B1u`) **T**rellis (`L=16`, 2048-entry Weyl-EM Gaussian LUT) | `4.0625` | `4,096 B` | `23.674 dB` | Shared experts, dense linear layers, text embeddings, & 4-bit MoE |
 | **`RAW`** | Untouched IEEE-754 `FP16` or `FP32` | `16` / `32` | `0 B` | Lossless | Routers, norms, audio codebooks, acoustic MTP heads, `conv1d` |
 
 > **Why `IHT` vs. `KWT`?**
-> `Q4_KWT_L16` uses a golden-ratio Kronecker-Weyl multiplier (`0x9E3779B1u = floor(2^32 / phi)`) to hash 16-bit trellis states into a 2048-entry Weyl-EM table (`KWT`). The 2-bit lookup-free ALU codecs (`Q2_IHT_F12`, `Q2_IHT2`) do not use Kronecker-Weyl tables — they synthesize Gaussian/Triangular weights directly in registers via Irwin-Hall sums (`IHT`) with zero shared-memory LUT.
+> `Q4_KWT_L16` uses a golden-ratio Kronecker-Weyl multiplier (`0x9E3779B1u = floor(2^32 / phi)`) to hash 16-bit trellis states into a 2048-entry Weyl-EM table (`KWT`). `Q2_IHT_F12` does not use a Kronecker-Weyl table — it synthesizes Gaussian weights directly in registers via a 4-nibble Irwin-Hall sum (`IHT`) with zero shared-memory LUT.
 >
-> **Backward Compatibility:** `OmoeReader` and `orbiq-moe` continue to recognize legacy v1 aliases (`Q2_KWT_ALU_F12` → `Q2_IHT_F12`, `Q2_KWT_ALU_IH2` → `Q2_IHT2`) when reading older `.omoe` files.
+> **Backward Compatibility:** `OmoeReader` continues to recognize the legacy v1 alias (`Q2_KWT_ALU_F12` → `Q2_IHT_F12`) when reading older `.omoe` files.
 
 ---
 
 ## 2. Model-Level Declarative Recipes (`OQ<bits>_<tier>`)
 
-Recipes combine tensor-level codecs into reproducible mixed-precision policies for both **MoE** and **Dense** transformer models (defined as declarative JSON files in `orbiq-moe/recipes/*.json`):
+Recipes combine the two quantized codecs (`Q2_IHT_F12`, `Q4_KWT_L16`) and lossless `RAW` FP16/FP32 into reproducible mixed-precision policies for both **MoE** and **Dense** transformer models (defined as declarative JSON files in `orbiq-moe/recipes/*.json`):
 
 | Recipe | Routed MoE | Shared Expert | Dense Linear (Attn / SSM / MTP) | Text `embed_tokens` & `lm_head` | Audio Codebooks, MTP Heads, Routers & Norms | Target Models | Target GPU VRAM (Drama-3-35B) |
 |---|---|---|---|---|---|---|---|
-| **`OQ2_S`** | `Q2_IHT2` (`L16_FULL65K`) | `Q4_KWT_L16` | `Q4_KWT_L16` | `Q4_KWT_L16` | Lossless `FP16` / `FP32` | MoE | 6–12 GB (`~9.68 GiB`) |
 | **`OQ2_M`** *(Primary)* | `Q2_IHT_F12` (`L16_FSH5`) | `Q4_KWT_L16` | `Q4_KWT_L16` | `Q4_KWT_L16` | Lossless `FP16` / `FP32` | MoE | 6–12 GB (`9.68 GiB`) |
 | **`OQ2_L`** | `Q2_IHT_F12` (`L16_FSH5`) | `Q4_KWT_L16` | `Q4_KWT_L16` | **Lossless `FP16`** | Lossless `FP16` / `FP32` | MoE | 12–16 GB (`~10.6 GiB`) |
 | **`OQ2_XL`** | `Q2_IHT_F12` (`L16_FSH5`) | `Q4_KWT_L16` | **Lossless `FP16`** | **Lossless `FP16`** | Lossless `FP16` / `FP32` | MoE | 16–24 GB (`~13.8 GiB`) |

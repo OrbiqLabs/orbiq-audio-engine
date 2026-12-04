@@ -48,7 +48,6 @@ void test_omoe_preamble_and_interfaces() {
     CHECK(omoe_align_up(65u, 64u) == 128u);
 
     CHECK(orbiq::format::parse_omoe_codec_id("Q2_IHT_F12") == OMOE_CODEC_Q2_IHT_F12);
-    CHECK(orbiq::format::parse_omoe_codec_id("Q2_IHT2") == OMOE_CODEC_Q2_IHT2);
     CHECK(orbiq::format::parse_omoe_codec_id("Q2_KWT_ALU_F12") == OMOE_CODEC_Q2_IHT_F12); // legacy v1 alias
     CHECK(orbiq::format::codec_id_to_string(OMOE_CODEC_Q2_IHT_F12) == "Q2_IHT_F12");
     CHECK(orbiq::format::parse_omoe_codec_id("Q4_KWT_L16") == OMOE_CODEC_Q4_KWT_L16);

@@ -12,8 +12,7 @@ uint64_t align_up_256(uint64_t v) noexcept {
 }
 
 bool is_q2_codec(omoe_codec_id_t c) noexcept {
-    return c == OMOE_CODEC_Q2_IHT_F12 ||
-           c == OMOE_CODEC_Q2_IHT2;
+    return c == OMOE_CODEC_Q2_IHT_F12;
 }
 
 size_t compute_tiled_w_bytes(omoe_codec_id_t codec, uint32_t M, uint32_t K, size_t raw_bytes) noexcept {

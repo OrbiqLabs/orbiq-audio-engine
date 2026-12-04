@@ -49,8 +49,7 @@ typedef enum omoe_codec_id {
     OMOE_CODEC_UNKNOWN    = 0,
     OMOE_CODEC_RAW        = 1, /* Uncompressed FP16 / FP32 / BF16 / etc.     */
     OMOE_CODEC_Q2_IHT_F12 = 2, /* 0 B LUT Irwin-Hall Trellis (F12-IH4, L=16) */
-    OMOE_CODEC_Q4_KWT_L16 = 3, /* 4 KB Weyl-EM Kronecker-Weyl Trellis (L=16) */
-    OMOE_CODEC_Q2_IHT2    = 4  /* 0 B LUT Irwin-Hall Trellis (IH2-Tri, L=16) */
+    OMOE_CODEC_Q4_KWT_L16 = 3  /* 4 KB Weyl-EM Kronecker-Weyl Trellis (L=16) */
 } omoe_codec_id_t;
 
 /* Orthogonal Randomized Hadamard Transform (RHT) modes. */

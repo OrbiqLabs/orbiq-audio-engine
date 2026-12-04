@@ -122,7 +122,7 @@ struct Drama3MtpLayer {
 };
 
 // Owns all pinned-core GPU weights, codec LUTs, host mmap embedding views, and
-// routed-expert slot layout for Fish Drama-3 (`OQ2_M`, `OQ2_S`, `OQ4_M`, `OQ4_L`).
+// routed-expert slot layout for Fish Drama-3 (`OQ2_M`, `OQ4_M`, `OQ4_L`).
 class Drama3Weights {
 public:
     Drama3Weights() = default;

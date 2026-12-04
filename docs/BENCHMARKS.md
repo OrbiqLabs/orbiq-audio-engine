@@ -17,7 +17,7 @@ All metrics in this document are verbatim live hardware measurements collected o
 | **Display Driver** | NVIDIA `621.24` (Windows 10/11 WDDM, no CUDA Toolkit installed at runtime) |
 | **Baseline Idle Telemetry** | `748 MiB` desktop VRAM used, `5,198 MiB` free, SM `300 MHz`, Mem `405 MHz`, `47.0 °C`, `13.22 W` (`P8`) |
 | **Build Toolchain** | `zig build` (`-std=c++20 -O3 -Wall -Wextra -Werror`, `fast_math = false`) |
-| **AOT-PTX Spill Audit** | **`89 / 89`** embedded kernels (`8` `.cu` modules × `5` arches `sm_75..90`) verified `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0 B` |
+| **AOT-PTX Spill Audit** | **`86 / 86`** embedded kernels (`8` `.cu` modules × `5` arches `sm_75..90`) verified `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0 B` |
 | **Target Model** | Fish Audio Drama-3-35B (`35.9B` params, `40` layers, `256` experts/layer, `top_k = 8`, `31,525` tensors, `9.678 GiB` `.omoe` v1):<br>`OrbiqProject/drama-3-OMOE` → `drama-3-OQ2_M.omoe` (`Q2_IHT_F12:L16_FSH5` lookup-free 0 B LUT + `Q4_KWT_L16`) |
 | **Execution Tier** | **`Tier H`** (6 GB WDDM budget `<= 4,900 MiB`, Hybrid GPU-LFU Expert Slab + Pre-Tiled PCIe UVA Zero-Copy + Dual CUDA Graphs + load-time `UINT6-asym-b256` dense projections) |
 
@@ -61,7 +61,7 @@ Measured verbatim via `zig build test-all --summary all` (`11/11` native suites)
 | **Causal `DacDecoder` (`codec.pth`, 541 tensors)** | **`404.38 MiB`** resident FP16 VRAM (`351.75 MiB` weights) + **`16.51 MiB`** `DacStreamState`; **`33.4× real-time`** (`88.99 ms` kernel time) | Streaming vs offline: **`0.00e+00`** max abs error; vs PyTorch FP32 golden WAV: `max_abs = 3.72e-04`, `cos = 0.999999` |
 | **Transient `DacEncoder` (`DacTransientAllocator`)** | `70.11 MiB` peak transient VRAM borrowed from `ExpertLruCache` tail (`231` frames for `user_vi_ref.wav`) | **`0 B` VRAM leak** (`begin=6 == end=6`, `alloc=5 == free=5`); vs PyTorch FP32: `cb0_exact = 100.0%`, `all_10cb = 99.7%`, `cos = 0.9998` |
 | **Voice-Clone `RefPrefixCache` (`user_vi_ref.wav`)** | Cold prefill -> Warm prefill **`19.70×`** speedup in `test_drama3_runner` (`10.43×` in full 156f bench) | Warm vs cold PCM parity: **`0.000000e+00`** max abs error |
-| **Kernel Numerical Parity (`G2-KERNELS`)** | `UINT6-b256` GEMV vs GEMM across all 4 Layer-0 shapes & 15 rows: `<= 1.91e-06`; `Drama3Runner` `L0(46)` `1.43e-06`, `40L cos = 0.999189`; DeltaNet Chunk-64 (`T=96`): `2.62e-06`; FlashAttn (`T=64`): `2.36e-04`; Paged GQA (`page=16`): `7.17e-05` | **`89 / 89`** kernels `loc = 0 B`, `fast_math = false`; `Q2_IHT_F12` / `Q4_KWT_L16` parity `<= 1e-5` |
+| **Kernel Numerical Parity (`G2-KERNELS`)** | `UINT6-b256` GEMV vs GEMM across all 4 Layer-0 shapes & 15 rows: `<= 1.91e-06`; `Drama3Runner` `L0(46)` `1.43e-06`, `40L cos = 0.999189`; DeltaNet Chunk-64 (`T=96`): `2.62e-06`; FlashAttn (`T=64`): `2.36e-04`; Paged GQA (`page=16`): `7.17e-05` | **`86 / 86`** kernels `loc = 0 B`, `fast_math = false`; `Q2_IHT_F12` / `Q4_KWT_L16` parity `<= 1e-5` |
 | **CUDA Graph Replay & HTTP Server Soak** | Synthetic `B=1`/`B=4` graph replay `0.000e+00` error; live `/v1/audio/speech` + `/v1/chat/completions` + 5 mid-stream cancels | **`0 B` VRAM leak** across repeated cancels and multi-threaded HTTP requests; Python SDK `"torch" not in sys.modules` |
 
 ---

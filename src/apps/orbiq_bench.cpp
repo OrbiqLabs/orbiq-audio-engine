@@ -306,7 +306,7 @@ orbiq_status_t run_tensor_family_microbench(
 
     DeviceBuffer lut_dev;
     CodecLutDevice lut{};
-    if (t0->codec_id == OMOE_CODEC_Q2_IHT_F12 || t0->codec_id == OMOE_CODEC_Q2_IHT2) {
+    if (t0->codec_id == OMOE_CODEC_Q2_IHT_F12) {
         lut = CodecLutDevice::for_alu_f12(
             static_cast<float>(t0->gamma),
             t0->metadata.trellis_l ? t0->metadata.trellis_l : 16u,
@@ -691,7 +691,6 @@ int main(int argc, char** argv) {
             if (t.metadata.zero_skip || t.shape.size() != 2u) continue;
             if (t.shape[0] < 512 || t.shape[1] < 2048) continue;
             if (t.codec_id != OMOE_CODEC_Q2_IHT_F12 &&
-                t.codec_id != OMOE_CODEC_Q2_IHT2 &&
                 t.codec_id != OMOE_CODEC_Q4_KWT_L16) continue;
             if (moe_tensors.empty()) {
                 moe_m = t.shape[0];
