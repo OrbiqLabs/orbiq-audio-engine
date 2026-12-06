@@ -13,12 +13,77 @@ bool is_blank_utf8(std::string_view s) noexcept {
     return true;
 }
 
-std::string with_speaker0_prefix(std::string_view s) {
-    if (s.find("<|speaker:") != std::string_view::npos) return std::string(s);
+bool match_speaker_tag(
+    const BpeTokenizer& tok,
+    std::string_view    s,
+    size_t              pos,
+    int32_t&            out_id,
+    size_t&             out_len
+) noexcept {
+    constexpr std::string_view kPrefix = "<|speaker:";
+    if (pos + kPrefix.size() + 3u > s.size()) return false;
+    if (s.compare(pos, kPrefix.size(), kPrefix) != 0) return false;
+    size_t p = pos + kPrefix.size();
+    const size_t digits_start = p;
+    while (p < s.size() && s[p] >= '0' && s[p] <= '9') {
+        ++p;
+    }
+    if (p == digits_start || p + 1u >= s.size()) return false;
+    if (s[p] != '|' || s[p + 1u] != '>') return false;
+    const size_t len = (p + 2u) - pos;
+    const int32_t id = tok.token_to_id(s.substr(pos, len));
+    if (id < 0) return false;
+    out_id  = id;
+    out_len = len;
+    return true;
+}
+
+bool has_valid_speaker_tag(const BpeTokenizer& tok, std::string_view s) noexcept {
+    for (size_t pos = 0u; pos < s.size(); ++pos) {
+        if (s[pos] == '<') {
+            int32_t id = -1;
+            size_t len = 0u;
+            if (match_speaker_tag(tok, s, pos, id, len)) return true;
+        }
+    }
+    return false;
+}
+
+std::string with_speaker0_prefix(const BpeTokenizer& tok, std::string_view s) {
+    if (has_valid_speaker_tag(tok, s)) return std::string(s);
     std::string out;
     out.reserve(14u + s.size());
     out.append("<|speaker:0|> ");
     out.append(s);
+    return out;
+}
+
+std::vector<int32_t> encode_user_text_allow_speakers(
+    const BpeTokenizer& tok,
+    std::string_view    text
+) {
+    std::vector<int32_t> out;
+    size_t pos = 0u;
+    size_t seg_start = 0u;
+    while (pos < text.size()) {
+        int32_t spk_id = -1;
+        size_t  spk_len = 0u;
+        if (text[pos] == '<' && match_speaker_tag(tok, text, pos, spk_id, spk_len)) {
+            if (pos > seg_start) {
+                const auto seg = tok.encode(text.substr(seg_start, pos - seg_start), false);
+                out.insert(out.end(), seg.begin(), seg.end());
+            }
+            out.push_back(spk_id);
+            pos += spk_len;
+            seg_start = pos;
+        } else {
+            ++pos;
+        }
+    }
+    if (seg_start < text.size()) {
+        const auto seg = tok.encode(text.substr(seg_start), false);
+        out.insert(out.end(), seg.begin(), seg.end());
+    }
     return out;
 }
 
@@ -106,13 +171,15 @@ orbiq_status_t Drama3PromptBuilder::build(
         if (st != ORBIQ_OK) return st;
 
         for (size_t i = 0u; i < references.size(); ++i) {
-            const std::string_view ref_txt = references[i].text.empty()
-                ? std::string_view("Hello.")
-                : std::string_view(references[i].text);
-            const std::string seg =
-                "\n\n[Reference " + std::to_string(i + 1u) + "]\nText: " +
-                with_speaker0_prefix(ref_txt) + "\nSpeech: ";
-            st = append_ids(tok.encode(seg, true));
+            std::string seg =
+                "\n\n[Reference " + std::to_string(i + 1u) + "]\nText: ";
+            if (references[i].text.empty()) {
+                seg.append("<|speaker:0|>\nSpeech: ");
+            } else {
+                seg.append(with_speaker0_prefix(tok, references[i].text));
+                seg.append("\nSpeech: ");
+            }
+            st = append_ids(encode_user_text_allow_speakers(tok, seg));
             if (st != ORBIQ_OK) return st;
             st = append_vq(references[i]);
             if (st != ORBIQ_OK) return st;
@@ -126,7 +193,7 @@ orbiq_status_t Drama3PromptBuilder::build(
 
     out.prefix_rows = out.rows;
 
-    st = append_ids(tok.encode(with_speaker0_prefix(text_utf8), true));
+    st = append_ids(encode_user_text_allow_speakers(tok, with_speaker0_prefix(tok, text_utf8)));
     if (st != ORBIQ_OK) return st;
     st = append_ids(tok.encode("<|im_end|>\n", true));
     if (st != ORBIQ_OK) return st;

@@ -5,10 +5,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <functional>
 #include <limits>
+#include <queue>
 
 namespace orbiq::tokenizer {
 namespace {
+
+constexpr int64_t kMaxTokenId = 4000000;
 
 uint32_t decode_utf8(std::string_view s, size_t& pos) noexcept {
     if (pos >= s.size()) return 0u;
@@ -17,32 +21,61 @@ uint32_t decode_utf8(std::string_view s, size_t& pos) noexcept {
         ++pos;
         return b0;
     }
-    if ((b0 & 0xE0u) == 0xC0u && pos + 1u < s.size()) {
-        const uint32_t cp =
-            ((static_cast<uint32_t>(b0 & 0x1Fu)) << 6) |
-            (static_cast<uint32_t>(static_cast<uint8_t>(s[pos + 1u]) & 0x3Fu));
-        pos += 2u;
-        return cp;
+    auto is_cont = [](uint8_t b) noexcept { return (b & 0xC0u) == 0x80u; };
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        if (pos + 1u < s.size()) {
+            const uint8_t b1 = static_cast<uint8_t>(s[pos + 1u]);
+            if (is_cont(b1)) {
+                const uint32_t cp =
+                    ((static_cast<uint32_t>(b0 & 0x1Fu)) << 6) |
+                    static_cast<uint32_t>(b1 & 0x3Fu);
+                pos += 2u;
+                return cp;
+            }
+        }
+        ++pos;
+        return 0xFFFDu;
     }
-    if ((b0 & 0xF0u) == 0xE0u && pos + 2u < s.size()) {
-        const uint32_t cp =
-            ((static_cast<uint32_t>(b0 & 0x0Fu)) << 12) |
-            ((static_cast<uint32_t>(static_cast<uint8_t>(s[pos + 1u]) & 0x3Fu)) << 6) |
-            (static_cast<uint32_t>(static_cast<uint8_t>(s[pos + 2u]) & 0x3Fu));
-        pos += 3u;
-        return cp;
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        if (pos + 2u < s.size()) {
+            const uint8_t b1 = static_cast<uint8_t>(s[pos + 1u]);
+            const uint8_t b2 = static_cast<uint8_t>(s[pos + 2u]);
+            if (is_cont(b1) && is_cont(b2)) {
+                const uint32_t cp =
+                    ((static_cast<uint32_t>(b0 & 0x0Fu)) << 12) |
+                    ((static_cast<uint32_t>(b1 & 0x3Fu)) << 6) |
+                    static_cast<uint32_t>(b2 & 0x3Fu);
+                if (cp >= 0x800u && !(cp >= 0xD800u && cp <= 0xDFFFu)) {
+                    pos += 3u;
+                    return cp;
+                }
+            }
+        }
+        ++pos;
+        return 0xFFFDu;
     }
-    if ((b0 & 0xF8u) == 0xF0u && pos + 3u < s.size()) {
-        const uint32_t cp =
-            ((static_cast<uint32_t>(b0 & 0x07u)) << 18) |
-            ((static_cast<uint32_t>(static_cast<uint8_t>(s[pos + 1u]) & 0x3Fu)) << 12) |
-            ((static_cast<uint32_t>(static_cast<uint8_t>(s[pos + 2u]) & 0x3Fu)) << 6) |
-            (static_cast<uint32_t>(static_cast<uint8_t>(s[pos + 3u]) & 0x3Fu));
-        pos += 4u;
-        return cp;
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        if (pos + 3u < s.size()) {
+            const uint8_t b1 = static_cast<uint8_t>(s[pos + 1u]);
+            const uint8_t b2 = static_cast<uint8_t>(s[pos + 2u]);
+            const uint8_t b3 = static_cast<uint8_t>(s[pos + 3u]);
+            if (is_cont(b1) && is_cont(b2) && is_cont(b3)) {
+                const uint32_t cp =
+                    ((static_cast<uint32_t>(b0 & 0x07u)) << 18) |
+                    ((static_cast<uint32_t>(b1 & 0x3Fu)) << 12) |
+                    ((static_cast<uint32_t>(b2 & 0x3Fu)) << 6) |
+                    static_cast<uint32_t>(b3 & 0x3Fu);
+                if (cp >= 0x10000u && cp <= 0x10FFFFu) {
+                    pos += 4u;
+                    return cp;
+                }
+            }
+        }
+        ++pos;
+        return 0xFFFDu;
     }
     ++pos;
-    return b0;
+    return 0xFFFDu;
 }
 
 void append_utf8(std::string& dst, uint32_t cp) {
@@ -71,7 +104,32 @@ bool is_unicode_mark(uint32_t cp) noexcept {
            (cp >= 0xFE20u && cp <= 0xFE2Fu);
 }
 
+bool is_unicode_number(uint32_t cp) noexcept {
+    if (cp >= '0' && cp <= '9') return true;
+    if (cp >= 0xFF10u && cp <= 0xFF19u) return true;
+    if (cp == 0xB2u || cp == 0xB3u || cp == 0xB9u || (cp >= 0xBCu && cp <= 0xBEu)) return true;
+    // Unicode Nd decimal digit blocks inside U+0600..U+1DFF (Arabic-Indic, Indic, SEA, etc.)
+    if ((cp >= 0x0660u && cp <= 0x0669u) || (cp >= 0x06F0u && cp <= 0x06F9u) ||
+        (cp >= 0x07C0u && cp <= 0x07C9u) || (cp >= 0x0966u && cp <= 0x096Fu) ||
+        (cp >= 0x09E6u && cp <= 0x09EFu) || (cp >= 0x0A66u && cp <= 0x0A6Fu) ||
+        (cp >= 0x0AE6u && cp <= 0x0AEFu) || (cp >= 0x0B66u && cp <= 0x0B6Fu) ||
+        (cp >= 0x0BE6u && cp <= 0x0BEFu) || (cp >= 0x0C66u && cp <= 0x0C6Fu) ||
+        (cp >= 0x0CE6u && cp <= 0x0CEFu) || (cp >= 0x0D66u && cp <= 0x0D6Fu) ||
+        (cp >= 0x0DE6u && cp <= 0x0DEFu) || (cp >= 0x0E50u && cp <= 0x0E59u) ||
+        (cp >= 0x0ED0u && cp <= 0x0ED9u) || (cp >= 0x0F20u && cp <= 0x0F29u) ||
+        (cp >= 0x1040u && cp <= 0x1049u) || (cp >= 0x1090u && cp <= 0x1099u) ||
+        (cp >= 0x17E0u && cp <= 0x17E9u) || (cp >= 0x1810u && cp <= 0x1819u) ||
+        (cp >= 0x1946u && cp <= 0x194Fu) || (cp >= 0x19D0u && cp <= 0x19D9u) ||
+        (cp >= 0x1A80u && cp <= 0x1A89u) || (cp >= 0x1A90u && cp <= 0x1A99u) ||
+        (cp >= 0x1B50u && cp <= 0x1B59u) || (cp >= 0x1BB0u && cp <= 0x1BB9u) ||
+        (cp >= 0x1C40u && cp <= 0x1C49u) || (cp >= 0x1C50u && cp <= 0x1C59u)) {
+        return true;
+    }
+    return false;
+}
+
 bool is_unicode_letter(uint32_t cp) noexcept {
+    if (is_unicode_number(cp)) return false;
     if (cp < 0x80u) {
         return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z');
     }
@@ -97,13 +155,6 @@ bool is_unicode_letter(uint32_t cp) noexcept {
 
 bool is_unicode_letter_or_mark(uint32_t cp) noexcept {
     return is_unicode_letter(cp) || is_unicode_mark(cp);
-}
-
-bool is_unicode_number(uint32_t cp) noexcept {
-    if (cp >= '0' && cp <= '9') return true;
-    if (cp >= 0xFF10u && cp <= 0xFF19u) return true;
-    if (cp == 0xB2u || cp == 0xB3u || cp == 0xB9u || (cp >= 0xBCu && cp <= 0xBEu)) return true;
-    return false;
 }
 
 bool is_unicode_ws(uint32_t cp) noexcept {
@@ -1337,11 +1388,13 @@ orbiq_status_t BpeTokenizer::load_from_json(std::string_view json_bytes, std::st
             if (!cur.consume(':')) return false;
             int64_t id = -1;
             if (!cur.parse_int64(id, err_out)) return false;
-            if (id >= 0) {
-                const int32_t iid = static_cast<int32_t>(id);
-                token_to_id_.emplace(std::move(tok), iid);
-                if (iid > max_id) max_id = iid;
+            if (id < 0 || id > kMaxTokenId) {
+                if (err_out) *err_out = "BpeTokenizer: vocab token id out of range [0, 4000000]";
+                return false;
             }
+            const int32_t iid = static_cast<int32_t>(id);
+            token_to_id_.emplace(std::move(tok), iid);
+            if (iid > max_id) max_id = iid;
             if (cur.consume(',')) continue;
             if (cur.consume('}')) return true;
             return false;
@@ -1390,6 +1443,10 @@ orbiq_status_t BpeTokenizer::load_from_json(std::string_view json_bytes, std::st
                     if (k == "id") {
                         int64_t id = -1;
                         if (!cur.parse_int64(id, err_out)) return false;
+                        if (id < 0 || id > kMaxTokenId) {
+                            if (err_out) *err_out = "BpeTokenizer: added_token id out of range [0, 4000000]";
+                            return false;
+                        }
                         at_id = static_cast<int32_t>(id);
                     } else if (k == "content") {
                         if (!cur.parse_string(at_content, err_out)) return false;
@@ -1459,8 +1516,8 @@ orbiq_status_t BpeTokenizer::load_from_json(std::string_view json_bytes, std::st
         }
     }
 
-    if (max_id < 0 || token_to_id_.empty()) {
-        if (err_out) *err_out = "BpeTokenizer: empty vocabulary in tokenizer.json";
+    if (max_id < 0 || static_cast<int64_t>(max_id) > kMaxTokenId || token_to_id_.empty()) {
+        if (err_out) *err_out = "BpeTokenizer: empty or invalid vocabulary in tokenizer.json";
         return ORBIQ_ERR_CORRUPT_FORMAT;
     }
 
@@ -1503,7 +1560,7 @@ orbiq_status_t BpeTokenizer::load(const std::string& tokenizer_json_path, std::s
 }
 
 int32_t BpeTokenizer::token_to_id(std::string_view tok) const noexcept {
-    const auto it = token_to_id_.find(std::string(tok));
+    const auto it = token_to_id_.find(tok);
     return (it != token_to_id_.end()) ? it->second : -1;
 }
 
@@ -1518,32 +1575,102 @@ bool BpeTokenizer::is_special_token(int32_t id) const noexcept {
 
 void BpeTokenizer::bpe_encode_piece(std::string_view piece, std::vector<int32_t>& out) const {
     if (piece.empty()) return;
-    std::vector<int32_t> syms;
-    syms.reserve(piece.size());
+    if (piece.size() == 1u) {
+        const int32_t bid = byte_to_id_[static_cast<uint8_t>(piece[0])];
+        if (bid >= 0) out.push_back(bid);
+        return;
+    }
+
+    struct Node {
+        int32_t  sym   = -1;
+        int32_t  prev  = -1;
+        int32_t  next  = -1;
+        uint32_t gen   = 0u;
+        bool     alive = true;
+    };
+
+    std::vector<Node> nodes;
+    nodes.reserve(piece.size());
     for (char ch : piece) {
         const int32_t bid = byte_to_id_[static_cast<uint8_t>(ch)];
-        if (bid >= 0) syms.push_back(bid);
-    }
-    while (syms.size() >= 2u) {
-        uint32_t best_rank = std::numeric_limits<uint32_t>::max();
-        size_t   best_pos  = 0u;
-        int32_t  best_id   = -1;
-        for (size_t i = 0u; i + 1u < syms.size(); ++i) {
-            const uint64_t k =
-                (static_cast<uint64_t>(static_cast<uint32_t>(syms[i])) << 32) |
-                static_cast<uint32_t>(syms[i + 1u]);
-            const auto it = merges_.find(k);
-            if (it != merges_.end() && it->second.rank < best_rank) {
-                best_rank = it->second.rank;
-                best_pos  = i;
-                best_id   = it->second.merged_id;
-            }
+        if (bid >= 0) {
+            const int32_t idx = static_cast<int32_t>(nodes.size());
+            Node nd{};
+            nd.sym  = bid;
+            nd.prev = idx - 1;
+            nd.next = idx + 1;
+            nodes.push_back(nd);
         }
-        if (best_id < 0) break;
-        syms[best_pos] = best_id;
-        syms.erase(syms.begin() + static_cast<std::ptrdiff_t>(best_pos + 1u));
     }
-    out.insert(out.end(), syms.begin(), syms.end());
+    if (nodes.empty()) return;
+    nodes.back().next = -1;
+    if (nodes.size() == 1u) {
+        out.push_back(nodes[0].sym);
+        return;
+    }
+
+    struct Cand {
+        uint32_t rank;
+        int32_t  left;
+        int32_t  right;
+        int32_t  merged_id;
+        uint32_t left_gen;
+        uint32_t right_gen;
+        bool operator>(const Cand& o) const noexcept {
+            if (rank != o.rank) return rank > o.rank;
+            return left > o.left;
+        }
+    };
+
+    std::priority_queue<Cand, std::vector<Cand>, std::greater<Cand>> pq;
+    auto try_push = [&](int32_t l, int32_t r) {
+        if (l < 0 || r < 0) return;
+        const uint64_t k =
+            (static_cast<uint64_t>(static_cast<uint32_t>(nodes[static_cast<size_t>(l)].sym)) << 32) |
+            static_cast<uint32_t>(nodes[static_cast<size_t>(r)].sym);
+        const auto it = merges_.find(k);
+        if (it != merges_.end()) {
+            pq.push(Cand{
+                it->second.rank,
+                l,
+                r,
+                it->second.merged_id,
+                nodes[static_cast<size_t>(l)].gen,
+                nodes[static_cast<size_t>(r)].gen,
+            });
+        }
+    };
+
+    for (size_t i = 0u; i + 1u < nodes.size(); ++i) {
+        try_push(static_cast<int32_t>(i), static_cast<int32_t>(i + 1u));
+    }
+
+    while (!pq.empty()) {
+        const Cand c = pq.top();
+        pq.pop();
+        Node& ln = nodes[static_cast<size_t>(c.left)];
+        Node& rn = nodes[static_cast<size_t>(c.right)];
+        if (!ln.alive || !rn.alive || ln.next != c.right ||
+            ln.gen != c.left_gen || rn.gen != c.right_gen) {
+            continue;
+        }
+        ln.sym = c.merged_id;
+        ++ln.gen;
+        rn.alive = false;
+        const int32_t rr = rn.next;
+        ln.next = rr;
+        if (rr >= 0) {
+            nodes[static_cast<size_t>(rr)].prev = c.left;
+        }
+        if (ln.prev >= 0) try_push(ln.prev, c.left);
+        if (ln.next >= 0) try_push(c.left, ln.next);
+    }
+
+    for (int32_t cur = 0; cur >= 0; cur = nodes[static_cast<size_t>(cur)].next) {
+        if (nodes[static_cast<size_t>(cur)].alive) {
+            out.push_back(nodes[static_cast<size_t>(cur)].sym);
+        }
+    }
 }
 
 // Exact 7-branch HuggingFace GPT-4 / Qwen / Drama-3 pretokenizer regex:

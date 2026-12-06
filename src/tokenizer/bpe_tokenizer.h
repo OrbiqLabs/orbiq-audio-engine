@@ -37,6 +37,23 @@ public:
     bool             is_special_token(int32_t id) const noexcept;
 
 private:
+    struct StringViewHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+        size_t operator()(const std::string& s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
+
+    struct StringViewEq {
+        using is_transparent = void;
+        bool operator()(std::string_view a, std::string_view b) const noexcept {
+            return a == b;
+        }
+    };
+
     struct MergeVal {
         uint32_t rank      = 0u;
         int32_t  merged_id = -1;
@@ -60,9 +77,9 @@ private:
     std::array<int32_t, 256>              byte_to_id_{};
     std::unordered_map<uint32_t, uint8_t> cp_to_byte_;
 
-    std::unordered_map<std::string, int32_t> token_to_id_;
-    std::vector<std::string>                 id_to_token_;
-    std::unordered_map<uint64_t, MergeVal>   merges_;
+    std::unordered_map<std::string, int32_t, StringViewHash, StringViewEq> token_to_id_;
+    std::vector<std::string>                                               id_to_token_;
+    std::unordered_map<uint64_t, MergeVal>                                 merges_;
 
     std::vector<TrieNode>       added_trie_;
     std::unordered_set<int32_t> added_ids_;
