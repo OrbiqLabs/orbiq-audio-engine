@@ -4,6 +4,8 @@
 #include "format/torch_zip_reader.h"
 #include "orbiq/engine.h"
 #include "orbiq/omoe_format.h"
+#include "tests/common/test_env.h"
+#include "tests/common/test_harness.h"
 #include "tokenizer/bpe_tokenizer.h"
 #include "tokenizer/drama3_prompt.h"
 
@@ -16,20 +18,25 @@
 
 namespace {
 
-int g_failures = 0;
+#define CHECK(expr) EXPECT_TRUE(static_cast<bool>(expr))
 
-void check(bool cond, const char* expr, int line) {
-    if (!cond) {
-        std::fprintf(stderr, "FAIL [line %d]: %s\n", line, expr);
-        ++g_failures;
+std::string resolve_required_omoe() {
+    std::string err;
+    std::string p = orbiq::test::resolve_omoe_path(&err);
+    if (p.empty()) {
+        TEST_SKIP(err);
     }
+    return p;
 }
 
-#define CHECK(expr) check(static_cast<bool>(expr), #expr, __LINE__)
-
-constexpr const char* kDrama3Omoe = "E:/Orbiq/models/drama-3-OMOE/drama-3-OQ2_M.omoe";
-constexpr const char* kCodecPth   = "E:/Orbiq/models/drama-3-OMOE/codec.pth";
-constexpr const char* kTokJson    = "E:/Orbiq/models/drama-3-OMOE/tokenizer.json";
+std::string resolve_required_model_file(std::string_view fname) {
+    std::string err;
+    std::string p = orbiq::test::resolve_model_file(fname, &err);
+    if (p.empty()) {
+        TEST_SKIP(err);
+    }
+    return p;
+}
 
 void write_bytes_file(const std::filesystem::path& path, const std::vector<uint8_t>& bytes) {
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
@@ -85,11 +92,12 @@ std::vector<uint8_t> build_synthetic_valid_omoe(std::vector<uint8_t> payload_byt
 
 void test_real_omoe_q2_pro() {
     using orbiq::format::OmoeReader;
+    const std::string omoe_path = resolve_required_omoe();
 
     // Real OQ2_M bundle (31,525 tensors, Q2_IHT_F12 0 B LUT + Q4_KWT_L16 4096 B LUT, L0 zero_skip=true)
     OmoeReader pro;
     std::string err;
-    CHECK(pro.open(kDrama3Omoe, &err) == ORBIQ_OK);
+    CHECK(pro.open(omoe_path, &err) == ORBIQ_OK);
     CHECK(pro.is_open());
     CHECK(pro.tensor_count() == 31525u);
     CHECK(pro.header().format_version == 1u);
@@ -358,14 +366,15 @@ void test_review_focus_1_corrupt_and_missing() {
 void test_real_codec_pth_torch_zip() {
     using orbiq::core::Sha256;
     using orbiq::format::TorchZipReader;
+    const std::string codec_path = resolve_required_model_file("codec.pth");
 
     TorchZipReader zr;
     std::string err;
-    CHECK(zr.open(kCodecPth, &err) == ORBIQ_OK);
+    CHECK(zr.open(codec_path, &err) == ORBIQ_OK);
     CHECK(zr.is_open());
     CHECK(zr.tensor_count() == 541u);
     CHECK(!zr.is_big_endian());
-    CHECK(zr.verify_integrity(false, &err) == ORBIQ_OK);
+    CHECK(zr.verify_integrity(true, &err) == ORBIQ_OK);
 
     // Count dtypes and verify exact match to PyTorch reference:
     // 535 float32, 3 bfloat16, 3 bool.
@@ -426,10 +435,11 @@ void test_review_focus_5_bpe_and_drama3_prompt() {
     using orbiq::tokenizer::Drama3PromptBuilder;
     using orbiq::tokenizer::Drama3PromptMatrix;
     using orbiq::tokenizer::Drama3Reference;
+    const std::string tok_path = resolve_required_model_file("tokenizer.json");
 
     BpeTokenizer tok;
     std::string err;
-    CHECK(tok.load(kTokJson, &err) == ORBIQ_OK);
+    CHECK(tok.load(tok_path, &err) == ORBIQ_OK);
     CHECK(tok.is_loaded());
     CHECK(tok.has_nfc_normalizer());
     CHECK(tok.vocab_size() >= 252195u);
@@ -474,7 +484,7 @@ void test_review_focus_5_bpe_and_drama3_prompt() {
             std::fprintf(stderr, "\n  exp:");
             for (int32_t id : cases[ci].expected_ids) std::fprintf(stderr, " %d", id);
             std::fprintf(stderr, "\n");
-            ++g_failures;
+            EXPECT_TRUE(false);
         }
         const std::string dec = tok.decode(got, false);
         CHECK(dec == cases[ci].text);
@@ -512,7 +522,7 @@ void test_review_focus_5_bpe_and_drama3_prompt() {
             std::fprintf(stderr, "\n  exp:");
             for (int32_t id : nfc_cases[ci].expected_ids) std::fprintf(stderr, " %d", id);
             std::fprintf(stderr, "\n");
-            ++g_failures;
+            EXPECT_TRUE(false);
         }
         CHECK(tok.decode(got, false) == nfc_cases[ci].expected_nfc_decoded);
     }
@@ -581,16 +591,20 @@ void test_review_focus_5_bpe_and_drama3_prompt() {
 
 } // namespace
 
-int main() {
+ORBIQ_TEST(FormatAndTokE2E, RealOmoeContainer) {
     test_real_omoe_q2_pro();
-    test_review_focus_1_corrupt_and_missing();
-    test_real_codec_pth_torch_zip();
-    test_review_focus_5_bpe_and_drama3_prompt();
-
-    if (g_failures > 0) {
-        std::fprintf(stderr, "FAILED: %d assertions failed in test_format_and_tok\n", g_failures);
-        return 1;
-    }
-    std::printf("PASS: test_format_and_tok (G1-FORMAT green: drama-3-OQ2_M, codec.pth, HF BPE parity)\n");
-    return 0;
 }
+
+ORBIQ_TEST(FormatAndTokE2E, CorruptAndMissingContainers) {
+    test_review_focus_1_corrupt_and_missing();
+}
+
+ORBIQ_TEST(FormatAndTokE2E, RealCodecPthTorchZip) {
+    test_real_codec_pth_torch_zip();
+}
+
+ORBIQ_TEST(FormatAndTokE2E, RealBpeAndDrama3Prompt) {
+    test_review_focus_5_bpe_and_drama3_prompt();
+}
+
+ORBIQ_TEST_MAIN("test_format_and_tok")

@@ -99,6 +99,10 @@ bool parse_tensor_metadata(core::JsonCursor& cur, OmoeTensorMetadata& md, std::s
         auto read_u32 = [&](uint32_t& dst) -> bool {
             uint64_t tmp = 0ULL;
             if (!cur.parse_uint64(tmp, err_out)) return false;
+            if (tmp > std::numeric_limits<uint32_t>::max()) {
+                if (err_out) *err_out = "OmoeReader: metadata uint32 value overflows 32 bits";
+                return false;
+            }
             dst = static_cast<uint32_t>(tmp);
             return true;
         };
@@ -248,6 +252,103 @@ bool validate_chunk_bounds(
     return true;
 }
 
+bool validate_tensor_byte_sizes(const OmoeTensorView& tv, std::string* err_out) {
+    for (int64_t d : tv.shape) {
+        if (d < 0) {
+            if (err_out) *err_out = "OmoeReader: negative shape dim for " + tv.name;
+            return false;
+        }
+    }
+    for (int64_t d : tv.orig_shape) {
+        if (d < 0) {
+            if (err_out) *err_out = "OmoeReader: negative orig_shape dim for " + tv.name;
+            return false;
+        }
+    }
+
+    if (tv.codec_id == OMOE_CODEC_RAW) {
+        if (tv.shape.empty()) return true;
+        uint64_t numel = 1ULL;
+        for (int64_t d : tv.shape) {
+            const uint64_t ud = static_cast<uint64_t>(d);
+            if (ud == 0ULL) {
+                numel = 0ULL;
+                break;
+            }
+            if (numel > UINT64_MAX / ud) {
+                if (err_out) *err_out = "OmoeReader: RAW tensor shape overflow for " + tv.name;
+                return false;
+            }
+            numel *= ud;
+        }
+        if (numel > 0ULL) {
+            const uint64_t eb = static_cast<uint64_t>(dtype_element_bytes(tv.payload_dtype));
+            if (eb == 0ULL) {
+                if (err_out) *err_out = "OmoeReader: unknown RAW payload_dtype for " + tv.name;
+                return false;
+            }
+            if (numel > UINT64_MAX / eb || tv.payload_nbytes < numel * eb) {
+                if (err_out) {
+                    *err_out = "OmoeReader: RAW payload_nbytes smaller than declared shape*dtype for " + tv.name;
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (tv.codec_id == OMOE_CODEC_Q2_IHT_F12) {
+        if (tv.shape.size() != 2u) {
+            if (err_out) *err_out = "OmoeReader: Q2_IHT_F12 tensor must be 2D: " + tv.name;
+            return false;
+        }
+        const uint64_t M = static_cast<uint64_t>(tv.shape[0]);
+        const uint64_t K = static_cast<uint64_t>(tv.shape[1]);
+        if (M == 0ULL || K == 0ULL) return true;
+        if ((K % 16ULL) != 0ULL) {
+            if (err_out) *err_out = "OmoeReader: Q2_IHT_F12 K not divisible by 16 for " + tv.name;
+            return false;
+        }
+        const uint64_t row_bytes = (K / 16ULL) * 4ULL;
+        if (M > UINT64_MAX / row_bytes || tv.payload_nbytes < M * row_bytes) {
+            if (err_out) *err_out = "OmoeReader: Q2_IHT_F12 payload_nbytes too small for " + tv.name;
+            return false;
+        }
+        if (M > UINT64_MAX / 2ULL || tv.scales_nbytes < M * 2ULL) {
+            if (err_out) *err_out = "OmoeReader: Q2_IHT_F12 scales_nbytes too small for " + tv.name;
+            return false;
+        }
+        return true;
+    }
+
+    if (tv.codec_id == OMOE_CODEC_Q4_KWT_L16) {
+        if (tv.shape.size() != 2u) {
+            if (err_out) *err_out = "OmoeReader: Q4_KWT_L16 tensor must be 2D: " + tv.name;
+            return false;
+        }
+        const uint64_t M = static_cast<uint64_t>(tv.shape[0]);
+        const uint64_t K = static_cast<uint64_t>(tv.shape[1]);
+        if (M == 0ULL || K == 0ULL) return true;
+        if ((K % 256ULL) != 0ULL) {
+            if (err_out) *err_out = "OmoeReader: Q4_KWT_L16 K not divisible by 256 for " + tv.name;
+            return false;
+        }
+        const uint64_t row_bytes = (K / 8ULL) * 4ULL;
+        const uint64_t sc_row_bytes = (K / 256ULL) * 2ULL;
+        if (M > UINT64_MAX / row_bytes || tv.payload_nbytes < M * row_bytes) {
+            if (err_out) *err_out = "OmoeReader: Q4_KWT_L16 payload_nbytes too small for " + tv.name;
+            return false;
+        }
+        if (M > UINT64_MAX / sc_row_bytes || tv.scales_nbytes < M * sc_row_bytes) {
+            if (err_out) *err_out = "OmoeReader: Q4_KWT_L16 scales_nbytes too small for " + tv.name;
+            return false;
+        }
+        return true;
+    }
+
+    return true;
+}
+
 } // namespace
 
 void OmoeReader::close() noexcept {
@@ -322,9 +423,10 @@ orbiq_status_t OmoeReader::open(const std::string& path_utf8, std::string* err_o
         if (err_out) *err_out = "OmoeReader: unsupported .omoe version";
         return ORBIQ_ERR_CORRUPT_FORMAT;
     }
-    if (header_len == 0u) {
+    constexpr uint32_t kMaxOmoeHeaderBytes = 256u * 1024u * 1024u;
+    if (header_len == 0u || header_len > kMaxOmoeHeaderBytes) {
         close();
-        if (err_out) *err_out = "OmoeReader: zero header_len";
+        if (err_out) *err_out = "OmoeReader: invalid header_len (must be in 1..256 MiB)";
         return ORBIQ_ERR_CORRUPT_FORMAT;
     }
     const uint64_t header_end = static_cast<uint64_t>(OMOE_PREAMBLE_SIZE) + header_len;
@@ -503,7 +605,8 @@ orbiq_status_t OmoeReader::open(const std::string& path_utf8, std::string* err_o
             !validate_chunk_bounds(mmap_, payload_offset, tv.scales_offset, tv.scales_nbytes,
                                    tv.scales, err_out, tv.name.c_str()) ||
             !validate_chunk_bounds(mmap_, payload_offset, tv.extra_offset, tv.extra_nbytes,
-                                   tv.extra, err_out, tv.name.c_str())) {
+                                   tv.extra, err_out, tv.name.c_str()) ||
+            !validate_tensor_byte_sizes(tv, err_out)) {
             close();
             return ORBIQ_ERR_CORRUPT_FORMAT;
         }
@@ -582,7 +685,14 @@ orbiq_status_t OmoeReader::verify_codec_tables_sha256(std::string* err_out) cons
         return ORBIQ_ERR_INVALID_ARG;
     }
     for (const auto& tbl : codec_tables_) {
-        if (tbl.sha256.empty()) continue;
+        if (tbl.sha256.empty()) {
+            if (tbl.nbytes == 0u) continue;
+            if (err_out) {
+                *err_out = "OmoeReader: missing SHA-256 digest for non-empty codec_table " +
+                           tbl.codec_id_str + ":" + tbl.variant;
+            }
+            return ORBIQ_ERR_CORRUPT_FORMAT;
+        }
         const std::string got = core::Sha256::hex(tbl.data.as_span());
         if (got != tbl.sha256) {
             if (err_out) {

@@ -144,6 +144,10 @@ uint64_t compute_tiled_scales_bytes(omoe_codec_id_t codec, uint32_t M, uint32_t 
         const uint64_t n_b256  = K / 256ULL;
         return m_tiles * n_b256 * 32ULL * 2ULL;
     }
+    if (codec == OMOE_CODEC_Q2_IHT_F12 && M > 0u) {
+        const uint64_t m_padded = ((static_cast<uint64_t>(M) + 31ULL) / 32ULL) * 32ULL;
+        return std::max<uint64_t>(raw_scales, m_padded * 2ULL);
+    }
     return raw_scales;
 }
 
@@ -375,6 +379,10 @@ orbiq_status_t Drama3Weights::upload_aux_vec(
         return ORBIQ_OK;
     }
     if (!tv->payload.data || tv->payload.size == 0u) return ORBIQ_OK;
+    if (tv->payload_dtype != OMOE_DTYPE_FLOAT32 && tv->payload_dtype != OMOE_DTYPE_FLOAT16) {
+        set_err(err_out, "Drama3Weights: unsupported aux vector dtype for " + name + " (expected float16 or float32)");
+        return ORBIQ_ERR_UNSUPPORTED;
+    }
 
     const bool src_is_f32 = (tv->payload_dtype == OMOE_DTYPE_FLOAT32);
     const size_t elems = src_is_f32 ? (tv->payload.size / sizeof(float))
@@ -599,6 +607,13 @@ orbiq_status_t Drama3Weights::upload_linear_weight(
                 ? driver_->memcpy_htod_async(out.scales, tv->scales.data, tv->scales.size, stream)
                 : driver_->memcpy_htod(out.scales, tv->scales.data, tv->scales.size);
             if (st != ORBIQ_OK) return st;
+            if (tiled_s_bytes > tv->scales.size) {
+                const size_t pad = tiled_s_bytes - tv->scales.size;
+                st = stream
+                    ? driver_->memset_d8_async(out.scales + tv->scales.size, 0u, pad, stream)
+                    : driver_->memset_d8(out.scales + tv->scales.size, 0u, pad);
+                if (st != ORBIQ_OK) return st;
+            }
         }
     }
     return ORBIQ_OK;
@@ -615,6 +630,11 @@ orbiq_status_t Drama3Weights::build_semantic_head(
     if (!lm_head_view_) {
         set_err(err_out, "Drama3Weights: missing lm_head.weight");
         return ORBIQ_ERR_NOT_FOUND;
+    }
+    if (lm_head_view_->shape.size() != 2u ||
+        static_cast<uint64_t>(lm_head_view_->shape[1]) != static_cast<uint64_t>(cfg.hidden_size)) {
+        set_err(err_out, "Drama3Weights: lm_head.weight shape[1] != hidden_size");
+        return ORBIQ_ERR_CORRUPT_FORMAT;
     }
 
     const uint32_t H = cfg.hidden_size;
@@ -700,6 +720,16 @@ orbiq_status_t Drama3Weights::load(
         return ORBIQ_ERR_NOT_FOUND;
     }
     codebook_emb_view_ = reader.find_tensor("audio_decoder.codebook_embeddings.weight");
+    if (codebook_emb_view_) {
+        if (codebook_emb_view_->codec_id != OMOE_CODEC_RAW ||
+            codebook_emb_view_->payload_dtype != OMOE_DTYPE_FLOAT16 ||
+            codebook_emb_view_->shape.size() != 2u ||
+            static_cast<uint64_t>(codebook_emb_view_->shape[1]) != static_cast<uint64_t>(cfg.hidden_size)) {
+            set_err(err_out, "Drama3Weights: codebook_embeddings.weight must be RAW float16 [*, hidden_size]");
+            reset();
+            return ORBIQ_ERR_CORRUPT_FORMAT;
+        }
+    }
 
     // Single reusable staging buffer for GPU warp-tile repacking (freed when load() returns!)
     cuda::DeviceBuffer staging_raw;
@@ -838,10 +868,14 @@ orbiq_status_t Drama3Weights::load(
 
             const std::string emb_key = pfx + (ml.is_shared ? "semantic_embedding.weight" : "codebook_embedding.weight");
             ml.emb_view = reader.find_tensor(emb_key);
-            if (!ml.emb_view || ml.emb_view->shape.size() < 2u || !ml.emb_view->payload.data) {
-                set_err(err_out, "Drama3Weights: missing MTP embedding " + emb_key);
+            if (!ml.emb_view || ml.emb_view->shape.size() != 2u || !ml.emb_view->payload.data ||
+                ml.emb_view->codec_id != OMOE_CODEC_RAW ||
+                (ml.emb_view->payload_dtype != OMOE_DTYPE_FLOAT16 &&
+                 ml.emb_view->payload_dtype != OMOE_DTYPE_FLOAT32) ||
+                static_cast<uint64_t>(ml.emb_view->shape[1]) != static_cast<uint64_t>(H)) {
+                set_err(err_out, "Drama3Weights: invalid or missing MTP embedding " + emb_key);
                 reset();
-                return ORBIQ_ERR_NOT_FOUND;
+                return ORBIQ_ERR_CORRUPT_FORMAT;
             }
             ml.emb_vocab_rows = static_cast<uint32_t>(ml.emb_view->shape[0]);
 

@@ -113,6 +113,19 @@ ORBIQ_TEST(CoreUtils, JsonReaderUtf8AndMalformed) {
     JsonValue bad;
     EXPECT_FALSE(JsonValue::parse("{\"unterminated\": [1, 2", bad, &err));
     EXPECT_FALSE(JsonValue::parse("{\"trailing\": 1} extra", bad, &err));
+
+    // JsonCursor::skip_value must use an explicit bracket stack (reject mismatched brackets).
+    {
+        orbiq::core::JsonCursor c1("[1, 2}");
+        EXPECT_FALSE(c1.skip_value(&err));
+        orbiq::core::JsonCursor c2("{\"a\": [1, 2}}");
+        EXPECT_FALSE(c2.skip_value(&err));
+        orbiq::core::JsonCursor c3("{\"a\": 1]");
+        EXPECT_FALSE(c3.skip_value(&err));
+        orbiq::core::JsonCursor c4("{\"a\": [1, {\"b\": [2, 3]}]}");
+        EXPECT_TRUE(c4.skip_value(&err));
+        EXPECT_TRUE(c4.eof());
+    }
 }
 
 ORBIQ_TEST(CoreUtils, WavIoRoundtripAndResample) {

@@ -1,8 +1,11 @@
 #include "format/torch_zip_reader.h"
 
+#include "core/crc32.h"
+
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <unordered_set>
 #include <utility>
 
 namespace orbiq::format {
@@ -28,6 +31,7 @@ uint64_t rd_u64_le(const uint8_t* p) noexcept {
 struct ZipEntry {
     std::string name;
     uint16_t    method      = 0u;
+    uint32_t    crc32       = 0u;
     uint64_t    data_offset = 0ULL;
     uint64_t    uncomp_size = 0ULL;
     uint64_t    comp_size   = 0ULL;
@@ -71,11 +75,13 @@ bool parse_zip_central_directory(
     // Check optional ZIP64 EOCD locator right before EOCD.
     if (eocd_off >= 20u && rd_u32_le(base + eocd_off - 20u) == 0x07064b50u) {
         const uint64_t z64_off = rd_u64_le(base + eocd_off - 20u + 8u);
-        if (z64_off + 56u <= fsz && rd_u32_le(base + z64_off) == 0x06064b50u) {
-            cd_entries = rd_u64_le(base + z64_off + 32u);
-            cd_size    = rd_u64_le(base + z64_off + 40u);
-            cd_offset  = rd_u64_le(base + z64_off + 48u);
+        if (z64_off > fsz || fsz - z64_off < 56u || rd_u32_le(base + z64_off) != 0x06064b50u) {
+            if (err_out) *err_out = "TorchZipReader: invalid or out-of-bounds ZIP64 EOCD record";
+            return false;
         }
+        cd_entries = rd_u64_le(base + z64_off + 32u);
+        cd_size    = rd_u64_le(base + z64_off + 40u);
+        cd_offset  = rd_u64_le(base + z64_off + 48u);
     }
 
     if (cd_offset > fsz || cd_size > fsz - cd_offset) {
@@ -93,6 +99,7 @@ bool parse_zip_central_directory(
             return false;
         }
         const uint16_t method      = rd_u16_le(base + p + 10u);
+        const uint32_t crc32       = rd_u32_le(base + p + 16u);
         uint64_t       comp_size   = rd_u32_le(base + p + 20u);
         uint64_t       uncomp_size = rd_u32_le(base + p + 24u);
         const uint16_t fname_len   = rd_u16_le(base + p + 28u);
@@ -165,6 +172,7 @@ bool parse_zip_central_directory(
         out_entries.push_back(ZipEntry{
             std::move(fname),
             method,
+            crc32,
             data_off,
             uncomp_size,
             comp_size,
@@ -228,14 +236,39 @@ struct PickleVal {
     }
 };
 
+struct PickleArena {
+    std::vector<PicklePtr> nodes;
+
+    PicklePtr make(PickleVal::Kind k) {
+        auto p = std::make_shared<PickleVal>();
+        p->kind = k;
+        nodes.push_back(p);
+        return p;
+    }
+
+    ~PickleArena() {
+        for (auto& n : nodes) {
+            if (n) {
+                n->items.clear();
+                n->dict.clear();
+            }
+        }
+    }
+};
+
 bool eval_torch_pickle(
     std::span<const uint8_t> pkl,
+    PickleArena&             arena,
     PicklePtr&               out_root,
     std::string*             err_out
 ) {
     const uint8_t* data = pkl.data();
     const size_t   len  = pkl.size();
     size_t         p    = 0u;
+
+    auto make_val = [&](PickleVal::Kind k) -> PicklePtr {
+        return arena.make(k);
+    };
 
     std::vector<PicklePtr> stack;
     stack.reserve(256u);
@@ -330,7 +363,7 @@ bool eval_torch_pickle(
                 return true;
             }
             case '(': { // MARK
-                stack.push_back(PickleVal::make(PickleVal::Kind::Mark));
+                stack.push_back(make_val(PickleVal::Kind::Mark));
                 break;
             }
             case '0': { // POP
@@ -349,31 +382,31 @@ bool eval_torch_pickle(
                 break;
             }
             case 'N': { // NONE
-                stack.push_back(PickleVal::make(PickleVal::Kind::None));
+                stack.push_back(make_val(PickleVal::Kind::None));
                 break;
             }
             case 0x88: { // NEWTRUE
-                auto v = PickleVal::make(PickleVal::Kind::Bool);
+                auto v = make_val(PickleVal::Kind::Bool);
                 v->b = true;
                 stack.push_back(std::move(v));
                 break;
             }
             case 0x89: { // NEWFALSE
-                auto v = PickleVal::make(PickleVal::Kind::Bool);
+                auto v = make_val(PickleVal::Kind::Bool);
                 v->b = false;
                 stack.push_back(std::move(v));
                 break;
             }
             case 'K': { // BININT1
                 if (!need(1u)) return false;
-                auto v = PickleVal::make(PickleVal::Kind::Int);
+                auto v = make_val(PickleVal::Kind::Int);
                 v->i = static_cast<int64_t>(data[p++]);
                 stack.push_back(std::move(v));
                 break;
             }
             case 'M': { // BININT2
                 if (!need(2u)) return false;
-                auto v = PickleVal::make(PickleVal::Kind::Int);
+                auto v = make_val(PickleVal::Kind::Int);
                 v->i = static_cast<int64_t>(rd_u16_le(data + p));
                 p += 2u;
                 stack.push_back(std::move(v));
@@ -381,7 +414,7 @@ bool eval_torch_pickle(
             }
             case 'J': { // BININT (signed 32-bit LE)
                 if (!need(4u)) return false;
-                auto v = PickleVal::make(PickleVal::Kind::Int);
+                auto v = make_val(PickleVal::Kind::Int);
                 v->i = static_cast<int64_t>(static_cast<int32_t>(rd_u32_le(data + p)));
                 p += 4u;
                 stack.push_back(std::move(v));
@@ -408,7 +441,7 @@ bool eval_torch_pickle(
                     uval |= (~0ULL) << (8u * nb);
                 }
                 p += nb;
-                auto v = PickleVal::make(PickleVal::Kind::Int);
+                auto v = make_val(PickleVal::Kind::Int);
                 v->i = static_cast<int64_t>(uval);
                 stack.push_back(std::move(v));
                 break;
@@ -418,7 +451,7 @@ bool eval_torch_pickle(
                 uint64_t bits = 0ULL;
                 for (int k = 0; k < 8; ++k) bits = (bits << 8) | data[p + static_cast<size_t>(k)];
                 p += 8u;
-                auto v = PickleVal::make(PickleVal::Kind::Float);
+                auto v = make_val(PickleVal::Kind::Float);
                 std::memcpy(&v->f, &bits, sizeof(double));
                 stack.push_back(std::move(v));
                 break;
@@ -430,7 +463,7 @@ bool eval_torch_pickle(
                 const uint32_t slen = rd_u32_le(data + p);
                 p += 4u;
                 if (!need(slen)) return false;
-                auto v = PickleVal::make(PickleVal::Kind::String);
+                auto v = make_val(PickleVal::Kind::String);
                 v->s.assign(reinterpret_cast<const char*>(data + p), slen);
                 p += slen;
                 stack.push_back(std::move(v));
@@ -442,7 +475,7 @@ bool eval_torch_pickle(
                 if (!need(1u)) return false;
                 const uint8_t slen = data[p++];
                 if (!need(slen)) return false;
-                auto v = PickleVal::make(PickleVal::Kind::String);
+                auto v = make_val(PickleVal::Kind::String);
                 v->s.assign(reinterpret_cast<const char*>(data + p), slen);
                 p += slen;
                 stack.push_back(std::move(v));
@@ -457,7 +490,7 @@ bool eval_torch_pickle(
                     if (err_out) *err_out = "TorchZipReader: oversized string in data.pkl";
                     return false;
                 }
-                auto v = PickleVal::make(PickleVal::Kind::String);
+                auto v = make_val(PickleVal::Kind::String);
                 v->s.assign(reinterpret_cast<const char*>(data + p), static_cast<size_t>(slen));
                 p += static_cast<size_t>(slen);
                 stack.push_back(std::move(v));
@@ -466,7 +499,7 @@ bool eval_torch_pickle(
             case 'c': { // GLOBAL "module\nname\n"
                 std::string mod, name;
                 if (!read_line(mod) || !read_line(name)) return false;
-                auto v = PickleVal::make(PickleVal::Kind::Global);
+                auto v = make_val(PickleVal::Kind::Global);
                 v->s  = std::move(mod);
                 v->s2 = std::move(name);
                 stack.push_back(std::move(v));
@@ -475,7 +508,7 @@ bool eval_torch_pickle(
             case 0x93: { // STACK_GLOBAL
                 PicklePtr name_v, mod_v;
                 if (!pop(name_v) || !pop(mod_v)) return false;
-                auto v = PickleVal::make(PickleVal::Kind::Global);
+                auto v = make_val(PickleVal::Kind::Global);
                 if (mod_v && mod_v->kind == PickleVal::Kind::String)   v->s  = mod_v->s;
                 if (name_v && name_v->kind == PickleVal::Kind::String) v->s2 = name_v->s;
                 stack.push_back(std::move(v));
@@ -525,13 +558,13 @@ bool eval_torch_pickle(
                 break;
             }
             case ')': { // EMPTY_TUPLE
-                stack.push_back(PickleVal::make(PickleVal::Kind::Tuple));
+                stack.push_back(make_val(PickleVal::Kind::Tuple));
                 break;
             }
             case 0x85: { // TUPLE1
                 PicklePtr a;
                 if (!pop(a)) return false;
-                auto v = PickleVal::make(PickleVal::Kind::Tuple);
+                auto v = make_val(PickleVal::Kind::Tuple);
                 v->items.push_back(std::move(a));
                 stack.push_back(std::move(v));
                 break;
@@ -539,7 +572,7 @@ bool eval_torch_pickle(
             case 0x86: { // TUPLE2
                 PicklePtr b, a;
                 if (!pop(b) || !pop(a)) return false;
-                auto v = PickleVal::make(PickleVal::Kind::Tuple);
+                auto v = make_val(PickleVal::Kind::Tuple);
                 v->items.push_back(std::move(a));
                 v->items.push_back(std::move(b));
                 stack.push_back(std::move(v));
@@ -548,7 +581,7 @@ bool eval_torch_pickle(
             case 0x87: { // TUPLE3
                 PicklePtr c, b, a;
                 if (!pop(c) || !pop(b) || !pop(a)) return false;
-                auto v = PickleVal::make(PickleVal::Kind::Tuple);
+                auto v = make_val(PickleVal::Kind::Tuple);
                 v->items.push_back(std::move(a));
                 v->items.push_back(std::move(b));
                 v->items.push_back(std::move(c));
@@ -556,13 +589,13 @@ bool eval_torch_pickle(
                 break;
             }
             case 't': { // TUPLE
-                auto v = PickleVal::make(PickleVal::Kind::Tuple);
+                auto v = make_val(PickleVal::Kind::Tuple);
                 if (!pop_mark_items(v->items)) return false;
                 stack.push_back(std::move(v));
                 break;
             }
             case ']': { // EMPTY_LIST
-                stack.push_back(PickleVal::make(PickleVal::Kind::List));
+                stack.push_back(make_val(PickleVal::Kind::List));
                 break;
             }
             case 'a': { // APPEND
@@ -585,7 +618,7 @@ bool eval_torch_pickle(
                 break;
             }
             case '}': { // EMPTY_DICT
-                stack.push_back(PickleVal::make(PickleVal::Kind::Dict));
+                stack.push_back(make_val(PickleVal::Kind::Dict));
                 break;
             }
             case 's': { // SETITEM
@@ -616,13 +649,13 @@ bool eval_torch_pickle(
                         if (err_out) *err_out = "TorchZipReader: negative storage numel in data.pkl";
                         return false;
                     }
-                    auto sv = PickleVal::make(PickleVal::Kind::Storage);
+                    auto sv = make_val(PickleVal::Kind::Storage);
                     sv->storage.dtype = parse_omoe_dtype(pid->items[1]->s2);
                     sv->storage.key   = pid->items[2]->s;
                     sv->storage.numel = static_cast<uint64_t>(pid->items[4]->i);
                     stack.push_back(std::move(sv));
                 } else {
-                    stack.push_back(PickleVal::make(PickleVal::Kind::None));
+                    stack.push_back(make_val(PickleVal::Kind::None));
                 }
                 break;
             }
@@ -631,7 +664,7 @@ bool eval_torch_pickle(
                 if (!pop(args) || !pop(func)) return false;
                 if (func && func->kind == PickleVal::Kind::Global) {
                     if (func->s == "collections" && func->s2 == "OrderedDict") {
-                        auto d = PickleVal::make(PickleVal::Kind::Dict);
+                        auto d = make_val(PickleVal::Kind::Dict);
                         if (args && args->kind == PickleVal::Kind::Tuple &&
                             args->items.size() == 1u &&
                             args->items[0]->kind == PickleVal::Kind::List) {
@@ -653,7 +686,7 @@ bool eval_torch_pickle(
                             if (err_out) *err_out = "TorchZipReader: negative tensor storage_offset in data.pkl";
                             return false;
                         }
-                        auto tv = PickleVal::make(PickleVal::Kind::Tensor);
+                        auto tv = make_val(PickleVal::Kind::Tensor);
                         tv->tensor.storage        = args->items[0]->storage;
                         tv->tensor.storage_offset = static_cast<uint64_t>(args->items[1]->i);
                         if (!extract_int_tuple(args->items[2], tv->tensor.shape) ||
@@ -675,10 +708,10 @@ bool eval_torch_pickle(
                         }
                         stack.push_back(std::move(tv));
                     } else {
-                        stack.push_back(PickleVal::make(PickleVal::Kind::None));
+                        stack.push_back(make_val(PickleVal::Kind::None));
                     }
                 } else {
-                    stack.push_back(PickleVal::make(PickleVal::Kind::None));
+                    stack.push_back(make_val(PickleVal::Kind::None));
                 }
                 break;
             }
@@ -712,27 +745,56 @@ bool check_contiguous(const std::vector<int64_t>& shape, const std::vector<int64
     return true;
 }
 
-void collect_tensors_from_dict(
-    const PickleVal&                             dict_val,
-    const std::string&                           prefix,
-    std::vector<std::pair<std::string, PickleTensor>>& out
+constexpr size_t kMaxPickleDictDepth = 64u;
+
+bool collect_tensors_from_dict(
+    const PickleVal&                                   dict_val,
+    const std::string&                                 prefix,
+    size_t                                             depth,
+    std::unordered_set<const PickleVal*>&              visited,
+    std::vector<std::pair<std::string, PickleTensor>>& out,
+    std::string*                                       err_out
 ) {
-    if (dict_val.kind != PickleVal::Kind::Dict) return;
+    if (dict_val.kind != PickleVal::Kind::Dict) return true;
+    if (depth > kMaxPickleDictDepth) {
+        if (err_out) *err_out = "TorchZipReader: pickle dict nesting exceeds maximum depth (64)";
+        return false;
+    }
+    if (!visited.insert(&dict_val).second) {
+        if (err_out) *err_out = "TorchZipReader: cyclic pickle dictionary reference detected";
+        return false;
+    }
     for (const auto& [k, v] : dict_val.dict) {
         if (!v) continue;
         if (v->kind == PickleVal::Kind::Tensor) {
             out.emplace_back(prefix.empty() ? k : (prefix + "." + k), v->tensor);
         }
     }
-    // If no direct tensors at root (e.g., checkpoint wrapping {"state_dict": ...}), check nested dicts.
+    // Check nested dicts if no direct tensors were found (e.g., {"state_dict": ...}) or detect cycles.
     if (out.empty()) {
         for (const auto& [k, v] : dict_val.dict) {
             if (v && v->kind == PickleVal::Kind::Dict && k != "_metadata") {
-                collect_tensors_from_dict(*v, "", out);
+                if (!collect_tensors_from_dict(*v, "", depth + 1u, visited, out, err_out)) {
+                    visited.erase(&dict_val);
+                    return false;
+                }
                 if (!out.empty()) break;
             }
         }
+    } else {
+        // Still detect cyclic nested dicts even if tensors also exist at root.
+        for (const auto& [k, v] : dict_val.dict) {
+            if (v && v->kind == PickleVal::Kind::Dict && k != "_metadata") {
+                if (visited.find(v.get()) != visited.end()) {
+                    if (err_out) *err_out = "TorchZipReader: cyclic pickle dictionary reference detected";
+                    visited.erase(&dict_val);
+                    return false;
+                }
+            }
+        }
     }
+    visited.erase(&dict_val);
+    return true;
 }
 
 } // namespace
@@ -740,6 +802,7 @@ void collect_tensors_from_dict(
 void TorchZipReader::close() noexcept {
     name_index_.clear();
     tensors_.clear();
+    zip_entries_.clear();
     mmap_.close();
     big_endian_ = false;
     open_ = false;
@@ -749,10 +812,12 @@ TorchZipReader::TorchZipReader(TorchZipReader&& other)
     : open_(other.open_),
       big_endian_(other.big_endian_),
       mmap_(std::move(other.mmap_)),
+      zip_entries_(std::move(other.zip_entries_)),
       tensors_(std::move(other.tensors_)),
       name_index_(std::move(other.name_index_)) {
     other.open_       = false;
     other.big_endian_ = false;
+    other.zip_entries_.clear();
     other.tensors_.clear();
     other.name_index_.clear();
 }
@@ -763,10 +828,12 @@ TorchZipReader& TorchZipReader::operator=(TorchZipReader&& other) {
         open_             = other.open_;
         big_endian_       = other.big_endian_;
         mmap_             = std::move(other.mmap_);
+        zip_entries_      = std::move(other.zip_entries_);
         tensors_          = std::move(other.tensors_);
         name_index_       = std::move(other.name_index_);
         other.open_       = false;
         other.big_endian_ = false;
+        other.zip_entries_.clear();
         other.tensors_.clear();
         other.name_index_.clear();
     }
@@ -818,6 +885,16 @@ orbiq_status_t TorchZipReader::open(const std::string& path_utf8, std::string* e
         const auto bo_sp = mmap_.slice(bo_entry->data_offset, bo_entry->uncomp_size);
         const std::string_view bo_sv(reinterpret_cast<const char*>(bo_sp.data()), bo_sp.size());
         big_endian_ = (bo_sv.find("big") != std::string_view::npos);
+        if (big_endian_) {
+            close();
+            if (err_out) *err_out = "TorchZipReader: big-endian PyTorch archives are unsupported";
+            return ORBIQ_ERR_UNSUPPORTED;
+        }
+    }
+
+    zip_entries_.reserve(entries.size());
+    for (const auto& e : entries) {
+        zip_entries_.push_back(ZipEntryRecord{e.name, e.data_offset, e.uncomp_size, e.crc32, e.method});
     }
 
     const std::string data_dir = archive_prefix + "data/";
@@ -834,8 +911,9 @@ orbiq_status_t TorchZipReader::open(const std::string& path_utf8, std::string* e
         return ORBIQ_ERR_CORRUPT_FORMAT;
     }
 
+    PickleArena arena;
     PicklePtr root;
-    if (!eval_torch_pickle(pkl_span, root, err_out) || !root ||
+    if (!eval_torch_pickle(pkl_span, arena, root, err_out) || !root ||
         root->kind != PickleVal::Kind::Dict) {
         close();
         if (err_out && err_out->empty()) {
@@ -845,7 +923,11 @@ orbiq_status_t TorchZipReader::open(const std::string& path_utf8, std::string* e
     }
 
     std::vector<std::pair<std::string, PickleTensor>> raw_tensors;
-    collect_tensors_from_dict(*root, "", raw_tensors);
+    std::unordered_set<const PickleVal*> visited;
+    if (!collect_tensors_from_dict(*root, "", 0u, visited, raw_tensors, err_out)) {
+        close();
+        return ORBIQ_ERR_CORRUPT_FORMAT;
+    }
     if (raw_tensors.empty()) {
         close();
         if (err_out) *err_out = "TorchZipReader: no tensors discovered in data.pkl";
@@ -888,13 +970,28 @@ orbiq_status_t TorchZipReader::open(const std::string& path_utf8, std::string* e
         tv.storage_offset_elems = pt.storage_offset;
         tv.shape                = std::move(pt.shape);
         tv.strides              = std::move(pt.strides);
-        tv.is_contiguous        = check_contiguous(tv.shape, tv.strides);
 
+        // Validate shape/numel BEFORE check_contiguous to prevent signed int64 overflow UB.
         uint64_t numel = 0ULL;
         if (!tv.checked_numel(numel)) {
             close();
             if (err_out) {
                 *err_out = "TorchZipReader: invalid or overflowing tensor shape for " + tv.name;
+            }
+            return ORBIQ_ERR_CORRUPT_FORMAT;
+        }
+        tv.is_contiguous = check_contiguous(tv.shape, tv.strides);
+        if (!tv.is_contiguous) {
+            close();
+            if (err_out) {
+                *err_out = "TorchZipReader: non-contiguous tensor is unsupported for zero-copy mmap: " + tv.name;
+            }
+            return ORBIQ_ERR_UNSUPPORTED;
+        }
+        if (name_index_.find(tv.name) != name_index_.end()) {
+            close();
+            if (err_out) {
+                *err_out = "TorchZipReader: duplicate tensor name in archive: " + tv.name;
             }
             return ORBIQ_ERR_CORRUPT_FORMAT;
         }
@@ -962,7 +1059,7 @@ const TorchTensorView* TorchZipReader::find_tensor(std::string_view name) const 
     return &tensors_[it->second];
 }
 
-orbiq_status_t TorchZipReader::verify_integrity(bool /*full_sha256*/, std::string* err_out) const {
+orbiq_status_t TorchZipReader::verify_integrity(bool full_sha256, std::string* err_out) const {
     if (!open_) {
         if (err_out) *err_out = "TorchZipReader: archive is not open";
         return ORBIQ_ERR_INVALID_ARG;
@@ -972,6 +1069,27 @@ orbiq_status_t TorchZipReader::verify_integrity(bool /*full_sha256*/, std::strin
         if (t.data.size > 0u) {
             if (t.file_offset > fsz || t.data.size > fsz - t.file_offset) {
                 if (err_out) *err_out = "TorchZipReader: corrupt span for " + t.name;
+                return ORBIQ_ERR_CORRUPT_FORMAT;
+            }
+        }
+    }
+    if (full_sha256) {
+        for (const auto& e : zip_entries_) {
+            if (e.method != 0u) continue;
+            if (e.data_offset > fsz || e.uncomp_size > fsz - e.data_offset) {
+                if (err_out) *err_out = "TorchZipReader: out-of-bounds ZIP entry " + e.name;
+                return ORBIQ_ERR_CORRUPT_FORMAT;
+            }
+            const auto sp = mmap_.slice(e.data_offset, e.uncomp_size);
+            if (sp.size() != static_cast<size_t>(e.uncomp_size)) {
+                if (err_out) *err_out = "TorchZipReader: failed slicing ZIP entry " + e.name;
+                return ORBIQ_ERR_CORRUPT_FORMAT;
+            }
+            const uint32_t actual_crc = core::crc32_ieee(sp);
+            if (actual_crc != e.crc32) {
+                if (err_out) {
+                    *err_out = "TorchZipReader: CRC32 mismatch for ZIP entry " + e.name;
+                }
                 return ORBIQ_ERR_CORRUPT_FORMAT;
             }
         }

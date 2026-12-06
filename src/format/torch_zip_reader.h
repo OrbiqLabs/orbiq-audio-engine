@@ -81,9 +81,18 @@ public:
     bool                                is_big_endian() const noexcept { return big_endian_; }
 
 private:
+    struct ZipEntryRecord {
+        std::string name;
+        uint64_t    data_offset = 0ULL;
+        uint64_t    uncomp_size = 0ULL;
+        uint32_t    crc32       = 0u;
+        uint16_t    method      = 0u;
+    };
+
     bool                                         open_       = false;
     bool                                         big_endian_ = false;
     core::MmapFile                               mmap_;
+    std::vector<ZipEntryRecord>                  zip_entries_;
     std::vector<TorchTensorView>                 tensors_;
     std::unordered_map<std::string_view, size_t> name_index_;
 };

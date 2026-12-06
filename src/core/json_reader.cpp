@@ -393,6 +393,7 @@ bool JsonCursor::skip_value(std::string* err_out) {
         return parse_string(dummy, err_out);
     }
     if (c == '{' || c == '[') {
+        char expected_close[kMaxJsonDepth];
         int depth = 0;
         bool in_str = false;
         while (p_ < s_.size()) {
@@ -412,11 +413,16 @@ bool JsonCursor::skip_value(std::string* err_out) {
             if (ch == '"') {
                 in_str = true;
             } else if (ch == '{' || ch == '[') {
-                if (++depth > kMaxJsonDepth) {
+                if (depth >= kMaxJsonDepth) {
                     if (err_out) *err_out = "JSON nesting exceeds maximum depth";
                     return false;
                 }
+                expected_close[depth++] = (ch == '{') ? '}' : ']';
             } else if (ch == '}' || ch == ']') {
+                if (depth <= 0 || expected_close[depth - 1] != ch) {
+                    if (err_out) *err_out = "Mismatched JSON container bracket";
+                    return false;
+                }
                 if (--depth == 0) return true;
             }
         }
