@@ -198,6 +198,7 @@ private:
     bool                    enable_uva_zero_copy_ = false;
     ExpertSlotLayout        layout_{};
     uint32_t                max_inflight_         = 0u;
+    uint32_t                stage_cursor_         = 0u;
 
     cuda::CudaStream        copy_stream_;
     cuda::CudaEvent         copy_done_ev_;

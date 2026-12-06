@@ -44,6 +44,11 @@ struct ExpertCacheStats {
     uint32_t usable_slots      = 0u;
 };
 
+struct EvictedExpert {
+    uint32_t layer_idx  = 0u;
+    uint32_t expert_idx = 0u;
+};
+
 // O(1) lookup/evict fixed-slot GPU MoE Expert LRU Cache with:
 //   - Zero-fragmentation single contiguous GPU slab (`capacity_slots * slot_bytes`)
 //   - Intrusive doubly-linked LRU list (zero heap allocations in hot path)
@@ -170,9 +175,19 @@ public:
         std::string*            err_out = nullptr
     );
 
+    // Rolls back / releases a resident expert slot back to the free list (used on DMA error).
+    void release_expert_slot(
+        uint32_t           layer_idx,
+        uint32_t           expert_idx,
+        cuda::StreamHandle stream = nullptr
+    ) noexcept;
+
     // Returns RAII borrow/return allocator hooks allowing transient `DacEncoder` to borrow
     // contiguous VRAM from the tail of the LRU slab at frame boundaries and restore 100% on exit.
-    audio::DacTransientAllocator make_dac_borrow_allocator();
+    // When `out_evicted` is non-null, appends every `(layer_idx, expert_idx)` evicted during borrow.
+    audio::DacTransientAllocator make_dac_borrow_allocator(
+        std::vector<EvictedExpert>* out_evicted = nullptr
+    );
 
     ExpertCacheStats stats() const noexcept;
     void             reset_stats() noexcept;

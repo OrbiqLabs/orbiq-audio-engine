@@ -105,21 +105,37 @@ orbiq_status_t KvGdnPool::init(
     }
 
     const size_t bt_count = static_cast<size_t>(cfg.max_batch_size) * max_pages_per_seq_;
-    st = d_block_tables_.allocate(driver, bt_count * sizeof(int32_t));
+    const size_t bt_bytes = bt_count * sizeof(int32_t);
+    const size_t sl_bytes = static_cast<size_t>(cfg.max_batch_size) * sizeof(int32_t);
+    st = d_block_tables_.allocate(driver, bt_bytes);
     if (st != ORBIQ_OK) {
         if (err_out) *err_out = "KvGdnPool: failed allocating device block table";
         shutdown();
         return st;
     }
-    st = d_seq_lens_.allocate(driver, static_cast<size_t>(cfg.max_batch_size) * sizeof(int32_t));
+    st = d_seq_lens_.allocate(driver, sl_bytes);
     if (st != ORBIQ_OK) {
         if (err_out) *err_out = "KvGdnPool: failed allocating device seq_lens";
         shutdown();
         return st;
     }
 
-    h_block_tables_.assign(bt_count, -1);
-    h_seq_lens_.assign(cfg.max_batch_size, 0);
+    st = h_block_tables_pinned_.allocate(driver, bt_bytes, cuda::kCuMemHostAllocPortable);
+    if (st != ORBIQ_OK) {
+        if (err_out) *err_out = "KvGdnPool: failed allocating pinned host block table";
+        shutdown();
+        return st;
+    }
+    st = h_seq_lens_pinned_.allocate(driver, sl_bytes, cuda::kCuMemHostAllocPortable);
+    if (st != ORBIQ_OK) {
+        if (err_out) *err_out = "KvGdnPool: failed allocating pinned host seq_lens";
+        shutdown();
+        return st;
+    }
+    h_block_tables_ = static_cast<int32_t*>(h_block_tables_pinned_.host_ptr());
+    h_seq_lens_     = static_cast<int32_t*>(h_seq_lens_pinned_.host_ptr());
+    std::fill_n(h_block_tables_, bt_count, -1);
+    std::fill_n(h_seq_lens_, cfg.max_batch_size, 0);
     slot_pages_.assign(cfg.max_batch_size, {});
 
     free_pages_.clear();
@@ -128,9 +144,9 @@ orbiq_status_t KvGdnPool::init(
         free_pages_.push_back(static_cast<int32_t>(p - 1u));
     }
 
-    st = d_block_tables_.copy_from_host(h_block_tables_.data(), d_block_tables_.size());
+    st = d_block_tables_.copy_from_host(h_block_tables_, d_block_tables_.size());
     if (st != ORBIQ_OK) { shutdown(); return st; }
-    st = d_seq_lens_.copy_from_host(h_seq_lens_.data(), d_seq_lens_.size());
+    st = d_seq_lens_.copy_from_host(h_seq_lens_, d_seq_lens_.size());
     if (st != ORBIQ_OK) { shutdown(); return st; }
 
     initialized_ = true;
@@ -145,8 +161,10 @@ void KvGdnPool::shutdown() noexcept {
     kv_slab_.free();
     free_pages_.clear();
     slot_pages_.clear();
-    h_block_tables_.clear();
-    h_seq_lens_.clear();
+    h_block_tables_ = nullptr;
+    h_seq_lens_     = nullptr;
+    h_block_tables_pinned_.free();
+    h_seq_lens_pinned_.free();
     driver_            = nullptr;
     initialized_       = false;
     max_pages_per_seq_ = 0u;
@@ -198,8 +216,8 @@ orbiq_status_t KvGdnPool::sync_slot_block_table_async(
     const size_t bytes     = static_cast<size_t>(max_pages_per_seq_) * sizeof(int32_t);
     const cuda::DevicePtr dst = device_block_table_slot(slot_idx);
     return stream
-        ? driver_->memcpy_htod_async(dst, h_block_tables_.data() + off_elems, bytes, stream)
-        : driver_->memcpy_htod(dst, h_block_tables_.data() + off_elems, bytes);
+        ? driver_->memcpy_htod_async(dst, h_block_tables_ + off_elems, bytes, stream)
+        : driver_->memcpy_htod(dst, h_block_tables_ + off_elems, bytes);
 }
 
 orbiq_status_t KvGdnPool::ensure_slot_pages(
@@ -212,15 +230,18 @@ orbiq_status_t KvGdnPool::ensure_slot_pages(
         if (err_out) *err_out = "KvGdnPool::ensure_slot_pages invalid slot";
         return ORBIQ_ERR_INVALID_ARG;
     }
-    const uint32_t need_pages = (required_tokens + cfg_.page_size - 1u) / cfg_.page_size;
-    if (need_pages > max_pages_per_seq_) {
+    const uint64_t need_pages64 =
+        (static_cast<uint64_t>(required_tokens) + cfg_.page_size - 1ULL) / cfg_.page_size;
+    if (need_pages64 > max_pages_per_seq_) {
         if (err_out) *err_out = "KvGdnPool: required_tokens exceeds max_seq_len";
         return ORBIQ_ERR_INVALID_ARG;
     }
+    const uint32_t need_pages = static_cast<uint32_t>(need_pages64);
     auto& pages = slot_pages_[slot_idx];
     if (pages.size() >= need_pages) return ORBIQ_OK;
 
-    const size_t add_count = need_pages - pages.size();
+    const size_t old_count = pages.size();
+    const size_t add_count = need_pages - old_count;
     if (free_pages_.size() < add_count) {
         if (err_out) *err_out = "KvGdnPool: out of free KV pages";
         return ORBIQ_ERR_OOM;
@@ -234,7 +255,19 @@ orbiq_status_t KvGdnPool::ensure_slot_pages(
         pages.push_back(pid);
         h_block_tables_[row_off + logical] = pid;
     }
-    return sync_slot_block_table_async(slot_idx, stream);
+    const orbiq_status_t st = sync_slot_block_table_async(slot_idx, stream);
+    if (st != ORBIQ_OK) {
+        // Atomic rollback on H2D error so no KV pages are leaked.
+        while (pages.size() > old_count) {
+            const size_t logical = pages.size() - 1u;
+            const int32_t pid = pages.back();
+            pages.pop_back();
+            h_block_tables_[row_off + logical] = -1;
+            free_pages_.push_back(pid);
+        }
+        return st;
+    }
+    return ORBIQ_OK;
 }
 
 orbiq_status_t KvGdnPool::set_slot_seq_len(
@@ -261,8 +294,7 @@ orbiq_status_t KvGdnPool::reset_slot(uint32_t slot_idx, cuda::StreamHandle strea
     pages.clear();
 
     const size_t row_off = static_cast<size_t>(slot_idx) * max_pages_per_seq_;
-    std::fill_n(h_block_tables_.begin() + static_cast<std::ptrdiff_t>(row_off),
-                max_pages_per_seq_, -1);
+    std::fill_n(h_block_tables_ + row_off, max_pages_per_seq_, -1);
     orbiq_status_t st = sync_slot_block_table_async(slot_idx, stream);
     if (st != ORBIQ_OK) return st;
 
@@ -312,22 +344,27 @@ orbiq_status_t KvGdnPool::capture_slot_snapshot(
         return ORBIQ_ERR_INVALID_ARG;
     }
 
-    const uint32_t pages_needed = (valid_tokens + cfg_.page_size - 1u) / cfg_.page_size;
-    if (pages_needed > slot_pages_[slot_idx].size()) {
+    const uint64_t pages_needed64 =
+        (static_cast<uint64_t>(valid_tokens) + cfg_.page_size - 1ULL) / cfg_.page_size;
+    if (pages_needed64 > slot_pages_[slot_idx].size()) {
         if (err_out) *err_out = "KvGdnPool: valid_tokens exceeds slot allocated KV pages";
         return ORBIQ_ERR_INVALID_ARG;
     }
+    const uint32_t pages_needed = static_cast<uint32_t>(pages_needed64);
 
     out_snap.valid_tokens        = valid_tokens;
     out_snap.num_pages_saved     = pages_needed;
     out_snap.num_kv_layers       = cfg_.num_kv_layers;
     out_snap.num_deltanet_layers = cfg_.num_deltanet_layers;
+    out_snap.page_size           = cfg_.page_size;
+    out_snap.num_kv_heads        = cfg_.num_kv_heads;
+    out_snap.kv_head_dim         = cfg_.kv_head_dim;
 
     if (cfg_.num_kv_layers > 0u && pages_needed > 0u) {
-        out_snap.kv_pages_raw.resize(
-            static_cast<size_t>(cfg_.num_kv_layers) * pages_needed *
-            static_cast<size_t>(kv_page_bytes_));
-        size_t dst_off = 0u;
+        const uint64_t total_kv_bytes =
+            static_cast<uint64_t>(cfg_.num_kv_layers) * pages_needed * kv_page_bytes_;
+        out_snap.kv_pages_raw.resize(static_cast<size_t>(total_kv_bytes));
+        uint64_t dst_off = 0ULL;
         for (uint32_t L = 0u; L < cfg_.num_kv_layers; ++L) {
             const cuda::DevicePtr layer_base = kv_pages_layer(L);
             for (uint32_t lp = 0u; lp < pages_needed; ++lp) {
@@ -341,34 +378,34 @@ orbiq_status_t KvGdnPool::capture_slot_snapshot(
                           out_snap.kv_pages_raw.data() + dst_off, src,
                           static_cast<size_t>(kv_page_bytes_));
                 if (st != ORBIQ_OK) return st;
-                dst_off += static_cast<size_t>(kv_page_bytes_);
+                dst_off += kv_page_bytes_;
             }
         }
     }
 
     if (cfg_.num_deltanet_layers > 0u) {
-        out_snap.gdn_ssm_raw.resize(
-            static_cast<size_t>(cfg_.num_deltanet_layers) *
-            static_cast<size_t>(gdn_ssm_slot_bytes_));
-        out_snap.gdn_conv_raw.resize(
-            static_cast<size_t>(cfg_.num_deltanet_layers) *
-            static_cast<size_t>(gdn_conv_slot_bytes_));
+        out_snap.gdn_ssm_raw.resize(static_cast<size_t>(
+            static_cast<uint64_t>(cfg_.num_deltanet_layers) * gdn_ssm_slot_bytes_));
+        out_snap.gdn_conv_raw.resize(static_cast<size_t>(
+            static_cast<uint64_t>(cfg_.num_deltanet_layers) * gdn_conv_slot_bytes_));
         for (uint32_t L = 0u; L < cfg_.num_deltanet_layers; ++L) {
+            const uint64_t ssm_off  = static_cast<uint64_t>(L) * gdn_ssm_slot_bytes_;
+            const uint64_t conv_off = static_cast<uint64_t>(L) * gdn_conv_slot_bytes_;
             const orbiq_status_t s1 = stream
                 ? driver_->memcpy_dtoh_async(
-                      out_snap.gdn_ssm_raw.data() + static_cast<size_t>(L) * gdn_ssm_slot_bytes_,
+                      out_snap.gdn_ssm_raw.data() + ssm_off,
                       gdn_ssm_slot(L, slot_idx), static_cast<size_t>(gdn_ssm_slot_bytes_), stream)
                 : driver_->memcpy_dtoh(
-                      out_snap.gdn_ssm_raw.data() + static_cast<size_t>(L) * gdn_ssm_slot_bytes_,
+                      out_snap.gdn_ssm_raw.data() + ssm_off,
                       gdn_ssm_slot(L, slot_idx), static_cast<size_t>(gdn_ssm_slot_bytes_));
             if (s1 != ORBIQ_OK) return s1;
 
             const orbiq_status_t s2 = stream
                 ? driver_->memcpy_dtoh_async(
-                      out_snap.gdn_conv_raw.data() + static_cast<size_t>(L) * gdn_conv_slot_bytes_,
+                      out_snap.gdn_conv_raw.data() + conv_off,
                       gdn_conv_slot(L, slot_idx), static_cast<size_t>(gdn_conv_slot_bytes_), stream)
                 : driver_->memcpy_dtoh(
-                      out_snap.gdn_conv_raw.data() + static_cast<size_t>(L) * gdn_conv_slot_bytes_,
+                      out_snap.gdn_conv_raw.data() + conv_off,
                       gdn_conv_slot(L, slot_idx), static_cast<size_t>(gdn_conv_slot_bytes_));
             if (s2 != ORBIQ_OK) return s2;
         }
@@ -385,9 +422,37 @@ orbiq_status_t KvGdnPool::restore_slot_snapshot(
 ) {
     if (!initialized_ || slot_idx >= cfg_.max_batch_size ||
         snap.num_kv_layers != cfg_.num_kv_layers ||
-        snap.num_deltanet_layers != cfg_.num_deltanet_layers) {
+        snap.num_deltanet_layers != cfg_.num_deltanet_layers ||
+        snap.page_size != cfg_.page_size ||
+        snap.num_kv_heads != cfg_.num_kv_heads ||
+        snap.kv_head_dim != cfg_.kv_head_dim) {
         if (err_out) *err_out = "KvGdnPool::restore_slot_snapshot mismatched config or slot";
         return ORBIQ_ERR_INVALID_ARG;
+    }
+
+    const uint64_t expected_pages64 =
+        (static_cast<uint64_t>(snap.valid_tokens) + cfg_.page_size - 1ULL) / cfg_.page_size;
+    if (expected_pages64 > max_pages_per_seq_ ||
+        static_cast<uint64_t>(snap.num_pages_saved) != expected_pages64) {
+        if (err_out) *err_out = "KvGdnPool::restore_slot_snapshot invalid num_pages_saved";
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+
+    if (cfg_.num_kv_layers > 0u && snap.num_pages_saved > 0u) {
+        const uint64_t expected_kv =
+            static_cast<uint64_t>(cfg_.num_kv_layers) * snap.num_pages_saved * kv_page_bytes_;
+        if (snap.kv_pages_raw.size() != expected_kv) {
+            if (err_out) *err_out = "KvGdnPool: snapshot kv_pages_raw size mismatch";
+            return ORBIQ_ERR_CORRUPT_FORMAT;
+        }
+    }
+    if (cfg_.num_deltanet_layers > 0u) {
+        const uint64_t exp_ssm  = static_cast<uint64_t>(cfg_.num_deltanet_layers) * gdn_ssm_slot_bytes_;
+        const uint64_t exp_conv = static_cast<uint64_t>(cfg_.num_deltanet_layers) * gdn_conv_slot_bytes_;
+        if (snap.gdn_ssm_raw.size() != exp_ssm || snap.gdn_conv_raw.size() != exp_conv) {
+            if (err_out) *err_out = "KvGdnPool: snapshot DeltaNet state size mismatch";
+            return ORBIQ_ERR_CORRUPT_FORMAT;
+        }
     }
 
     orbiq_status_t st = reset_slot(slot_idx, stream);
@@ -396,18 +461,20 @@ orbiq_status_t KvGdnPool::restore_slot_snapshot(
     st = ensure_slot_pages(slot_idx, snap.valid_tokens, stream, err_out);
     if (st != ORBIQ_OK) return st;
 
+    if (snap.num_pages_saved > slot_pages_[slot_idx].size()) {
+        (void)reset_slot(slot_idx, stream);
+        if (err_out) *err_out = "KvGdnPool: snapshot num_pages_saved exceeds allocated slot pages";
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+
     st = set_slot_seq_len(slot_idx, snap.valid_tokens, stream);
-    if (st != ORBIQ_OK) return st;
+    if (st != ORBIQ_OK) {
+        (void)reset_slot(slot_idx, stream);
+        return st;
+    }
 
     if (cfg_.num_kv_layers > 0u && snap.num_pages_saved > 0u) {
-        const size_t expected =
-            static_cast<size_t>(cfg_.num_kv_layers) * snap.num_pages_saved *
-            static_cast<size_t>(kv_page_bytes_);
-        if (snap.kv_pages_raw.size() != expected) {
-            if (err_out) *err_out = "KvGdnPool: snapshot kv_pages_raw size mismatch";
-            return ORBIQ_ERR_CORRUPT_FORMAT;
-        }
-        size_t src_off = 0u;
+        uint64_t src_off = 0ULL;
         for (uint32_t L = 0u; L < cfg_.num_kv_layers; ++L) {
             const cuda::DevicePtr layer_base = kv_pages_layer(L);
             for (uint32_t lp = 0u; lp < snap.num_pages_saved; ++lp) {
@@ -420,43 +487,55 @@ orbiq_status_t KvGdnPool::restore_slot_snapshot(
                     : driver_->memcpy_htod(
                           dst, snap.kv_pages_raw.data() + src_off,
                           static_cast<size_t>(kv_page_bytes_));
-                if (st != ORBIQ_OK) return st;
-                src_off += static_cast<size_t>(kv_page_bytes_);
+                if (st != ORBIQ_OK) {
+                    (void)reset_slot(slot_idx, stream);
+                    return st;
+                }
+                src_off += kv_page_bytes_;
             }
         }
     }
 
     if (cfg_.num_deltanet_layers > 0u) {
-        const size_t exp_ssm =
-            static_cast<size_t>(cfg_.num_deltanet_layers) * static_cast<size_t>(gdn_ssm_slot_bytes_);
-        const size_t exp_conv =
-            static_cast<size_t>(cfg_.num_deltanet_layers) * static_cast<size_t>(gdn_conv_slot_bytes_);
-        if (snap.gdn_ssm_raw.size() != exp_ssm || snap.gdn_conv_raw.size() != exp_conv) {
-            if (err_out) *err_out = "KvGdnPool: snapshot DeltaNet state size mismatch";
-            return ORBIQ_ERR_CORRUPT_FORMAT;
-        }
         for (uint32_t L = 0u; L < cfg_.num_deltanet_layers; ++L) {
+            const uint64_t ssm_off  = static_cast<uint64_t>(L) * gdn_ssm_slot_bytes_;
+            const uint64_t conv_off = static_cast<uint64_t>(L) * gdn_conv_slot_bytes_;
             st = stream
                 ? driver_->memcpy_htod_async(
                       gdn_ssm_slot(L, slot_idx),
-                      snap.gdn_ssm_raw.data() + static_cast<size_t>(L) * gdn_ssm_slot_bytes_,
+                      snap.gdn_ssm_raw.data() + ssm_off,
                       static_cast<size_t>(gdn_ssm_slot_bytes_), stream)
                 : driver_->memcpy_htod(
                       gdn_ssm_slot(L, slot_idx),
-                      snap.gdn_ssm_raw.data() + static_cast<size_t>(L) * gdn_ssm_slot_bytes_,
+                      snap.gdn_ssm_raw.data() + ssm_off,
                       static_cast<size_t>(gdn_ssm_slot_bytes_));
-            if (st != ORBIQ_OK) return st;
+            if (st != ORBIQ_OK) {
+                (void)reset_slot(slot_idx, stream);
+                return st;
+            }
 
             st = stream
                 ? driver_->memcpy_htod_async(
                       gdn_conv_slot(L, slot_idx),
-                      snap.gdn_conv_raw.data() + static_cast<size_t>(L) * gdn_conv_slot_bytes_,
+                      snap.gdn_conv_raw.data() + conv_off,
                       static_cast<size_t>(gdn_conv_slot_bytes_), stream)
                 : driver_->memcpy_htod(
                       gdn_conv_slot(L, slot_idx),
-                      snap.gdn_conv_raw.data() + static_cast<size_t>(L) * gdn_conv_slot_bytes_,
+                      snap.gdn_conv_raw.data() + conv_off,
                       static_cast<size_t>(gdn_conv_slot_bytes_));
-            if (st != ORBIQ_OK) return st;
+            if (st != ORBIQ_OK) {
+                (void)reset_slot(slot_idx, stream);
+                return st;
+            }
+        }
+    }
+
+    // Synchronize stream before returning so pageable host `snap` vectors are safe to drop/mutate.
+    if (stream) {
+        st = driver_->stream_synchronize(stream);
+        if (st != ORBIQ_OK) {
+            (void)reset_slot(slot_idx, nullptr);
+            return st;
         }
     }
     return ORBIQ_OK;

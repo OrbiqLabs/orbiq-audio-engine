@@ -39,6 +39,9 @@ struct SlotStateSnapshot {
     uint32_t             num_pages_saved     = 0u;
     uint32_t             num_kv_layers       = 0u;
     uint32_t             num_deltanet_layers = 0u;
+    uint32_t             page_size           = 0u;
+    uint32_t             num_kv_heads        = 0u;
+    uint32_t             kv_head_dim         = 0u;
     std::vector<uint8_t> kv_pages_raw;   // [num_kv_layers, num_pages_saved, page_bytes]
     std::vector<uint8_t> gdn_ssm_raw;    // [num_deltanet_layers, ssm_slot_bytes]
     std::vector<uint8_t> gdn_conv_raw;   // [num_deltanet_layers, conv_slot_bytes]
@@ -142,8 +145,10 @@ private:
 
     std::vector<int32_t>               free_pages_;
     std::vector<std::vector<int32_t>>  slot_pages_;
-    std::vector<int32_t>               h_block_tables_;
-    std::vector<int32_t>               h_seq_lens_;
+    cuda::PinnedBuffer                 h_block_tables_pinned_;
+    cuda::PinnedBuffer                 h_seq_lens_pinned_;
+    int32_t*                           h_block_tables_ = nullptr;
+    int32_t*                           h_seq_lens_     = nullptr;
 };
 
 } // namespace orbiq::runtime

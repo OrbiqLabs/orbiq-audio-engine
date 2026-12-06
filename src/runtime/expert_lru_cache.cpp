@@ -354,6 +354,16 @@ orbiq_status_t ExpertLruCache::acquire_slot_for_expert(
     const cuda::DeviceExpertSlot dev_slot = make_slot_ptrs(sidx, n_active, down_padded_k);
     const orbiq_status_t st = write_device_slot(layer_idx, expert_idx, dev_slot, stream);
     if (st != ORBIQ_OK) {
+        lru_unlink(sidx);
+        m.occupied   = false;
+        m.freq       = 0u;
+        m.last_epoch = 0ULL;
+        expert_to_slot_[fi] = kInvalidSlot;
+        h_table_[fi] = (has_uva_fallback_ && fi < uva_fallback_.size())
+            ? uva_fallback_[fi]
+            : cuda::DeviceExpertSlot{};
+        if (resident_count_ > 0u) --resident_count_;
+        free_list_.push_back(sidx);
         if (err_out) *err_out = "ExpertLruCache: failed updating device slot table";
         return st;
     }
@@ -494,6 +504,16 @@ orbiq_status_t ExpertLruCache::acquire_slot_for_lfu(
     const cuda::DeviceExpertSlot dev_slot = make_slot_ptrs(sidx, n_active, down_padded_k);
     const orbiq_status_t st = write_device_slot(layer_idx, expert_idx, dev_slot, stream);
     if (st != ORBIQ_OK) {
+        lru_unlink(sidx);
+        m.occupied   = false;
+        m.freq       = 0u;
+        m.last_epoch = 0ULL;
+        expert_to_slot_[fi] = kInvalidSlot;
+        h_table_[fi] = (has_uva_fallback_ && fi < uva_fallback_.size())
+            ? uva_fallback_[fi]
+            : cuda::DeviceExpertSlot{};
+        if (resident_count_ > 0u) --resident_count_;
+        free_list_.push_back(sidx);
         if (err_out) *err_out = "ExpertLruCache: failed updating device slot table";
         return st;
     }
@@ -503,7 +523,41 @@ orbiq_status_t ExpertLruCache::acquire_slot_for_lfu(
     return ORBIQ_OK;
 }
 
-audio::DacTransientAllocator ExpertLruCache::make_dac_borrow_allocator() {
+void ExpertLruCache::release_expert_slot(
+    uint32_t           layer_idx,
+    uint32_t           expert_idx,
+    cuda::StreamHandle stream
+) noexcept {
+    if (!initialized_ || layer_idx >= num_layers_ || expert_idx >= experts_per_layer_) return;
+    const size_t fi = flat_index(layer_idx, expert_idx);
+    const uint32_t sidx = expert_to_slot_[fi];
+    if (sidx == kInvalidSlot || sidx >= capacity_slots_ || !slots_[sidx].occupied) return;
+
+    lru_unlink(sidx);
+    slots_[sidx].occupied   = false;
+    slots_[sidx].freq       = 0u;
+    slots_[sidx].last_epoch = 0ULL;
+    expert_to_slot_[fi]     = kInvalidSlot;
+    h_table_[fi] = (has_uva_fallback_ && fi < uva_fallback_.size())
+        ? uva_fallback_[fi]
+        : cuda::DeviceExpertSlot{};
+    if (driver_) {
+        const cuda::DevicePtr dst = d_table_.ptr() + fi * sizeof(cuda::DeviceExpertSlot);
+        if (stream) {
+            (void)driver_->memcpy_htod_async(dst, &h_table_[fi], sizeof(cuda::DeviceExpertSlot), stream);
+        } else {
+            (void)driver_->memcpy_htod(dst, &h_table_[fi], sizeof(cuda::DeviceExpertSlot));
+        }
+    }
+    if (resident_count_ > 0u) --resident_count_;
+    if (sidx < usable_slots_) {
+        free_list_.push_back(sidx);
+    }
+}
+
+audio::DacTransientAllocator ExpertLruCache::make_dac_borrow_allocator(
+    std::vector<EvictedExpert>* out_evicted
+) {
     audio::DacTransientAllocator alloc{};
 
     alloc.on_begin_fn = [this]() {
@@ -515,7 +569,7 @@ audio::DacTransientAllocator ExpertLruCache::make_dac_borrow_allocator() {
         ++transient_borrows_;
     };
 
-    alloc.alloc_fn = [this](size_t bytes) -> cuda::DevicePtr {
+    alloc.alloc_fn = [this, out_evicted](size_t bytes) -> cuda::DevicePtr {
         if (!initialized_ || !driver_ || bytes == 0u) return 0ULL;
         const size_t aligned = static_cast<size_t>(align_up_256(bytes));
         if (borrow_active_ && aligned <= borrow_tail_end_) {
@@ -524,6 +578,9 @@ audio::DacTransientAllocator ExpertLruCache::make_dac_borrow_allocator() {
             // Evict any resident experts in borrowed tail slots [new_usable .. usable_slots_).
             for (uint32_t s = new_usable; s < usable_slots_; ++s) {
                 if (slots_[s].occupied) {
+                    if (out_evicted) {
+                        out_evicted->push_back(EvictedExpert{slots_[s].layer_idx, slots_[s].expert_idx});
+                    }
                     evict_slot_internal(s, nullptr);
                 }
             }
@@ -558,10 +615,21 @@ audio::DacTransientAllocator ExpertLruCache::make_dac_borrow_allocator() {
                             if (off < min_off) min_off = off;
                         }
                     }
+                    const uint32_t prev_usable = usable_slots_;
                     borrow_tail_end_ = min_off;
                     usable_slots_ = std::min(
                         capacity_slots_,
                         static_cast<uint32_t>(borrow_tail_end_ / layout_.slot_bytes));
+                    if (usable_slots_ > prev_usable) {
+                        free_list_.clear();
+                        free_list_.reserve(usable_slots_);
+                        for (uint32_t s = usable_slots_; s > 0u; --s) {
+                            const uint32_t idx = s - 1u;
+                            if (!slots_[idx].occupied) {
+                                free_list_.push_back(idx);
+                            }
+                        }
+                    }
                 }
                 return;
             }

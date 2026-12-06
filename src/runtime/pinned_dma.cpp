@@ -264,13 +264,15 @@ orbiq_status_t PinnedExpertStore::materialize_pinned_uva(
 
         expert_base_off[idx] = total_bytes;
         if (use_slot_layout) {
-            if (slot_layout->gw_offset + gw_sz > slot_layout->slot_bytes ||
-                slot_layout->gs_offset + gs_sz > slot_layout->slot_bytes ||
-                slot_layout->uw_offset + uw_sz > slot_layout->slot_bytes ||
-                slot_layout->us_offset + us_sz > slot_layout->slot_bytes ||
-                slot_layout->dw_offset + dw_sz > slot_layout->slot_bytes ||
-                slot_layout->ds_offset + ds_sz > slot_layout->slot_bytes) {
-                if (err_out) *err_out = "PinnedExpertStore: expert exceeds ExpertSlotLayout bounds";
+            const uint64_t gw_cap = (slot_layout->gs_offset >= slot_layout->gw_offset) ? (slot_layout->gs_offset - slot_layout->gw_offset) : 0ULL;
+            const uint64_t gs_cap = (slot_layout->uw_offset >= slot_layout->gs_offset) ? (slot_layout->uw_offset - slot_layout->gs_offset) : 0ULL;
+            const uint64_t uw_cap = (slot_layout->us_offset >= slot_layout->uw_offset) ? (slot_layout->us_offset - slot_layout->uw_offset) : 0ULL;
+            const uint64_t us_cap = (slot_layout->dw_offset >= slot_layout->us_offset) ? (slot_layout->dw_offset - slot_layout->us_offset) : 0ULL;
+            const uint64_t dw_cap = (slot_layout->ds_offset >= slot_layout->dw_offset) ? (slot_layout->ds_offset - slot_layout->dw_offset) : 0ULL;
+            const uint64_t ds_cap = (slot_layout->slot_bytes >= slot_layout->ds_offset) ? (slot_layout->slot_bytes - slot_layout->ds_offset) : 0ULL;
+            if (gw_sz > gw_cap || gs_sz > gs_cap || uw_sz > uw_cap ||
+                us_sz > us_cap || dw_sz > dw_cap || ds_sz > ds_cap) {
+                if (err_out) *err_out = "PinnedExpertStore: expert field exceeds ExpertSlotLayout sub-slot limit";
                 return ORBIQ_ERR_INVALID_ARG;
             }
             total_bytes += static_cast<size_t>(slot_layout->slot_bytes);
@@ -295,6 +297,10 @@ orbiq_status_t PinnedExpertStore::materialize_pinned_uva(
 
     uint8_t* h_base = static_cast<uint8_t*>(new_backing.host_ptr());
     const cuda::DevicePtr d_base = new_backing.device_ptr();
+    if (!h_base || d_base == 0ULL) {
+        if (err_out) *err_out = "PinnedExpertStore: device-mapped UVA pointer is null";
+        return ORBIQ_ERR_CUDA;
+    }
 
     auto process_range = [&](size_t idx_begin, size_t idx_end) {
         for (size_t idx = idx_begin; idx < idx_end; ++idx) {
@@ -385,13 +391,20 @@ orbiq_status_t PinnedExpertStore::materialize_pinned_uva(
     } else {
         std::vector<std::thread> workers;
         workers.reserve(n_threads);
+        struct ThreadJoiner {
+            std::vector<std::thread>& threads;
+            ~ThreadJoiner() noexcept {
+                for (auto& w : threads) {
+                    if (w.joinable()) w.join();
+                }
+            }
+        } joiner{workers};
         const size_t chunk = (experts_.size() + n_threads - 1u) / n_threads;
         for (size_t t = 0u; t < n_threads; ++t) {
             const size_t b = t * chunk;
             const size_t e = std::min(experts_.size(), b + chunk);
             if (b < e) workers.emplace_back(process_range, b, e);
         }
-        for (auto& w : workers) w.join();
     }
 
     pinned_backing_ = std::move(new_backing);
@@ -484,6 +497,7 @@ orbiq_status_t AsyncExpertDma::init(
     total_dma_experts_ = 0ULL;
     total_dma_bytes_   = 0ULL;
     total_uva_misses_  = 0ULL;
+    stage_cursor_      = 0u;
     initialized_       = true;
     return ORBIQ_OK;
 }
@@ -502,6 +516,7 @@ void AsyncExpertDma::shutdown() noexcept {
     initialized_          = false;
     enable_uva_zero_copy_ = false;
     max_inflight_         = 0u;
+    stage_cursor_         = 0u;
 }
 
 orbiq_status_t AsyncExpertDma::transfer_expert_to_slot_async(
@@ -536,11 +551,11 @@ orbiq_status_t AsyncExpertDma::transfer_expert_to_slot_async(
     const bool need_repack =
         (!desc.is_tiled && codec_backend_ != nullptr && desc.codec_id != OMOE_CODEC_RAW);
 
-    auto copy_blob = [&](const uint8_t* src, size_t nbytes, uint64_t slot_off,
+    auto copy_blob = [&](const uint8_t* src, size_t nbytes, uint64_t slot_off, uint64_t sub_limit,
                          cuda::DevicePtr dst_dev, bool repack_w, bool repack_q4_sc,
                          uint32_t M, uint32_t K) -> orbiq_status_t {
         if (!src || nbytes == 0u) return ORBIQ_OK;
-        if (slot_off > layout_.slot_bytes || nbytes > layout_.slot_bytes - slot_off) {
+        if (slot_off > layout_.slot_bytes || nbytes > sub_limit || nbytes > layout_.slot_bytes - slot_off) {
             return ORBIQ_ERR_INVALID_ARG;
         }
         std::memcpy(stage_base + slot_off, src, nbytes);
@@ -560,30 +575,37 @@ orbiq_status_t AsyncExpertDma::transfer_expert_to_slot_async(
         return driver_->memcpy_htod_async(dst_dev, stage_base + slot_off, nbytes, stream);
     };
 
+    const uint64_t gw_lim = (layout_.gs_offset >= layout_.gw_offset) ? (layout_.gs_offset - layout_.gw_offset) : 0ULL;
+    const uint64_t gs_lim = (layout_.uw_offset >= layout_.gs_offset) ? (layout_.uw_offset - layout_.gs_offset) : 0ULL;
+    const uint64_t uw_lim = (layout_.us_offset >= layout_.uw_offset) ? (layout_.us_offset - layout_.uw_offset) : 0ULL;
+    const uint64_t us_lim = (layout_.dw_offset >= layout_.us_offset) ? (layout_.dw_offset - layout_.us_offset) : 0ULL;
+    const uint64_t dw_lim = (layout_.ds_offset >= layout_.dw_offset) ? (layout_.ds_offset - layout_.dw_offset) : 0ULL;
+    const uint64_t ds_lim = (layout_.slot_bytes >= layout_.ds_offset) ? (layout_.slot_bytes - layout_.ds_offset) : 0ULL;
+
     const uint32_t m_gu = desc.n_active;
     const uint32_t k_gu = desc.k_hidden;
     const uint32_t m_dn = desc.k_hidden;
     const uint32_t k_dn = desc.down_padded_k;
 
     orbiq_status_t st = copy_blob(
-        desc.gw_ptr, desc.gw_bytes, layout_.gw_offset, dst_slot.gw, true, false, m_gu, k_gu);
+        desc.gw_ptr, desc.gw_bytes, layout_.gw_offset, gw_lim, dst_slot.gw, true, false, m_gu, k_gu);
     if (st == ORBIQ_OK) {
-        st = copy_blob(desc.gs_ptr, desc.gs_bytes, layout_.gs_offset, dst_slot.gs, false, true, m_gu, k_gu);
+        st = copy_blob(desc.gs_ptr, desc.gs_bytes, layout_.gs_offset, gs_lim, dst_slot.gs, false, true, m_gu, k_gu);
     }
     if (st == ORBIQ_OK) {
-        st = copy_blob(desc.uw_ptr, desc.uw_bytes, layout_.uw_offset, dst_slot.uw, true, false, m_gu, k_gu);
+        st = copy_blob(desc.uw_ptr, desc.uw_bytes, layout_.uw_offset, uw_lim, dst_slot.uw, true, false, m_gu, k_gu);
     }
     if (st == ORBIQ_OK) {
-        st = copy_blob(desc.us_ptr, desc.us_bytes, layout_.us_offset, dst_slot.us, false, true, m_gu, k_gu);
+        st = copy_blob(desc.us_ptr, desc.us_bytes, layout_.us_offset, us_lim, dst_slot.us, false, true, m_gu, k_gu);
     }
     if (st == ORBIQ_OK) {
-        st = copy_blob(desc.dw_ptr, desc.dw_bytes, layout_.dw_offset, dst_slot.dw, true, false, m_dn, k_dn);
+        st = copy_blob(desc.dw_ptr, desc.dw_bytes, layout_.dw_offset, dw_lim, dst_slot.dw, true, false, m_dn, k_dn);
     }
     if (st == ORBIQ_OK) {
-        st = copy_blob(desc.ds_ptr, desc.ds_bytes, layout_.ds_offset, dst_slot.ds, false, true, m_dn, k_dn);
+        st = copy_blob(desc.ds_ptr, desc.ds_bytes, layout_.ds_offset, ds_lim, dst_slot.ds, false, true, m_dn, k_dn);
     }
     if (st != ORBIQ_OK) {
-        if (err_out) *err_out = "AsyncExpertDma: H2D/repack failed: " + driver_->last_error();
+        if (err_out) *err_out = "AsyncExpertDma: H2D/repack failed or field exceeded sub-slot bounds";
         return st;
     }
 
@@ -609,7 +631,10 @@ orbiq_status_t AsyncExpertDma::upload_expert_sync(
     if (st != ORBIQ_OK) return st;
 
     st = transfer_expert_to_slot_async(desc, dst_slot, 0u, stream, err_out);
-    if (st != ORBIQ_OK) return st;
+    if (st != ORBIQ_OK) {
+        cache.release_expert_slot(desc.layer_idx, desc.expert_idx, stream);
+        return st;
+    }
     return stream ? driver_->stream_synchronize(stream) : driver_->ctx_synchronize();
 }
 
@@ -635,8 +660,27 @@ orbiq_status_t AsyncExpertDma::promote_expert_lfu_async(
         candidate_freq, stream, &dst_slot, &acquired, err_out);
     if (st != ORBIQ_OK || !acquired) return st;
 
-    st = transfer_expert_to_slot_async(desc, dst_slot, 0u, stream, err_out);
-    if (st != ORBIQ_OK) return st;
+    const bool uses_fast_uva_1shot =
+        (desc.is_tiled && desc.uva_slot_host_ptr != nullptr &&
+         desc.uva_slot_bytes == layout_.slot_bytes && dst_slot.gw >= layout_.gw_offset);
+
+    uint32_t sidx = 0u;
+    if (!uses_fast_uva_1shot) {
+        if (stage_cursor_ > 0u && (stage_cursor_ % max_inflight_) == 0u) {
+            st = stream ? driver_->stream_synchronize(stream) : copy_stream_.synchronize();
+            if (st != ORBIQ_OK) {
+                cache.release_expert_slot(desc.layer_idx, desc.expert_idx, stream);
+                return st;
+            }
+        }
+        sidx = stage_cursor_++;
+    }
+
+    st = transfer_expert_to_slot_async(desc, dst_slot, sidx, stream, err_out);
+    if (st != ORBIQ_OK) {
+        cache.release_expert_slot(desc.layer_idx, desc.expert_idx, stream);
+        return st;
+    }
     if (out_promoted) *out_promoted = true;
     return ORBIQ_OK;
 }
@@ -727,7 +771,10 @@ orbiq_status_t AsyncExpertDma::prepare_layer_misses_async(
             if (st != ORBIQ_OK) return st;
         }
         st = transfer_expert_to_slot_async(*desc, dst_slot, stage_idx++, copy_stream_.handle(), err_out);
-        if (st != ORBIQ_OK) return st;
+        if (st != ORBIQ_OK) {
+            cache.release_expert_slot(layer_idx, e, copy_stream_.handle());
+            return st;
+        }
     }
 
     st = copy_done_ev_.record(copy_stream_.handle());
