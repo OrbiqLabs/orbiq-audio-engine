@@ -19,11 +19,29 @@ struct WavInfo {
     size_t   num_frames      = 0u;
 };
 
+struct VoiceRefPreprocessOptions {
+    float    peak_limit_threshold = 0.99f;
+    float    peak_target          = 0.95f;
+    float    rms_silence_floor    = 0.003162f; // -50 dBFS
+    float    rms_lift_threshold   = 0.050119f; // -26 dBFS
+    float    rms_target           = 0.10f;     // -20 dBFS
+    uint32_t hop_align            = 2048u;
+    uint32_t tail_fade_samples    = 220u;      // ~5 ms @ 44.1 kHz
+};
+
 // Zero-dependency WAV reader/writer with automatic downmix to mono and
-// Hann-windowed sinc resampling to 44.1 kHz (`DacDecoder` / `DacEncoder` native rate).
+// polyphase Kaiser-windowed sinc resampling to 44.1 kHz (`DacDecoder` / `DacEncoder` native rate).
 class WavIo {
 public:
     static constexpr uint32_t kTargetSampleRate = 44100u;
+    static constexpr uint32_t kMinSampleRate    = 8000u;
+    static constexpr uint32_t kMaxSampleRate    = 192000u;
+    static constexpr uint32_t kMaxDurationSec   = 60u;
+
+    static void preprocess_voice_reference(
+        std::vector<float>&              pcm,
+        const VoiceRefPreprocessOptions& opts = {}
+    );
 
     static orbiq_status_t read_mono_44k1(
         const std::string&  path_utf8,

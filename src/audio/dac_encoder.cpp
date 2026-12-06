@@ -154,9 +154,11 @@ orbiq_status_t DacEncoder::encode_wav_transient(
     const size_t n_samples = pcm_44k1_mono.size();
 
     constexpr size_t kFrameLen = 2048u;
+    constexpr size_t kMaxSamples30s = 30u * 44100u;
+    constexpr size_t kMaxFrames = 650u;
     const size_t t_frames_sz = (n_samples - 1u) / kFrameLen + 1u;
-    if (t_frames_sz == 0u || t_frames_sz > 65535u) {
-        detail::set_err(err_out, "Out-of-range PCM length for DacEncoder");
+    if (t_frames_sz == 0u || t_frames_sz > kMaxFrames || n_samples > kMaxSamples30s) {
+        detail::set_err(err_out, "DacEncoder: voice reference exceeds 30s / 650-frame limit");
         return ORBIQ_ERR_INVALID_ARG;
     }
     const uint32_t T_frames       = static_cast<uint32_t>(t_frames_sz);
@@ -186,6 +188,7 @@ orbiq_status_t DacEncoder::encode_wav_transient(
     hist_bytes += detail::align_up_256(2u * 1024u * 4u) + 2u * detail::align_up_256(6u * 1024u * 4u);
 
     constexpr size_t kWeightSlabBytes = 40ULL * 1024ULL * 1024ULL;
+    constexpr size_t kRawStageBytes   = 16ULL * 1024ULL * 1024ULL;
     const size_t total_transient =
         detail::align_up_256(32u * sizeof(double)) +
         detail::align_up_256(padded_samples * sizeof(float)) +
@@ -193,6 +196,7 @@ orbiq_status_t DacEncoder::encode_wav_transient(
         detail::align_up_256(static_cast<size_t>(T_frames) * 10u * sizeof(int32_t)) +
         detail::align_up_256(static_cast<size_t>(T_frames) * 8u * sizeof(float)) +
         detail::align_up_256(3u * work_buf_bytes) +
+        detail::align_up_256(kRawStageBytes) +
         detail::align_up_256(hist_bytes) +
         detail::align_up_256(kWeightSlabBytes);
 
@@ -237,13 +241,13 @@ orbiq_status_t DacEncoder::encode_wav_transient(
     cuda::DevicePtr d_codes_out   = top.alloc(static_cast<size_t>(T_frames) * 10u * sizeof(int32_t));
     cuda::DevicePtr d_ze          = top.alloc(static_cast<size_t>(T_frames) * 8u * sizeof(float));
     cuda::DevicePtr d_work_slab   = top.alloc(3u * work_buf_bytes);
+    cuda::DevicePtr d_raw_stage   = top.alloc(kRawStageBytes);
     cuda::DevicePtr d_hist_slab   = top.alloc(hist_bytes);
     cuda::DevicePtr d_weight_slab = top.alloc(kWeightSlabBytes);
 
     cuda::DevicePtr d_work_a    = d_work_slab;
     cuda::DevicePtr d_work_b    = d_work_slab + work_buf_bytes;
     cuda::DevicePtr d_work_c    = d_work_slab + 2u * work_buf_bytes;
-    const cuda::DevicePtr d_raw_stage = d_work_slab;
 
     cuda::DevicePtr cur_h = d_hist_slab;
     const cuda::DevicePtr hist_b0 = cur_h;
@@ -296,6 +300,10 @@ orbiq_status_t DacEncoder::encode_wav_transient(
         std::vector<uint16_t> tmp;
         const uint16_t* ptr = nullptr;
         const size_t elems = static_cast<size_t>(c_out) * c_in * k;
+        if (elems * 2u > kRawStageBytes) {
+            detail::set_err(err_out, "Transient raw stage buffer overflow for " + key);
+            return ORBIQ_ERR_OOM;
+        }
         orbiq_status_t rs = detail::read_dac_tensor_fp16(zip_reader, key, elems, tmp, ptr, err_out);
         if (rs != ORBIQ_OK) return rs;
         out_dev = wslab.alloc(elems * 2u);
