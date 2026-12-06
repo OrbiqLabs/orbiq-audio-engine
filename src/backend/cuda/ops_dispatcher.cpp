@@ -71,7 +71,8 @@ CudaOpsDispatcher::CudaOpsDispatcher(CudaOpsDispatcher&& other) noexcept
       d_y_tmp_(other.d_y_tmp_),
       d_g_log_(other.d_g_log_),
       d_beta_(other.d_beta_),
-      d_q_rot_(other.d_q_rot_) {
+      d_q_rot_(other.d_q_rot_),
+      on_scratch_realloc_(std::move(other.on_scratch_realloc_)) {
     other.reset();
 }
 
@@ -112,6 +113,7 @@ CudaOpsDispatcher& CudaOpsDispatcher::operator=(CudaOpsDispatcher&& other) noexc
         d_g_log_             = other.d_g_log_;
         d_beta_              = other.d_beta_;
         d_q_rot_             = other.d_q_rot_;
+        on_scratch_realloc_  = std::move(other.on_scratch_realloc_);
         other.reset();
     }
     return *this;
@@ -121,6 +123,7 @@ void CudaOpsDispatcher::reset() noexcept {
     workspace_.free();
     driver_ = nullptr;
     ready_  = false;
+    on_scratch_realloc_ = nullptr;
 
     fn_rmsnorm_          = nullptr;
     fn_axpy_             = nullptr;
@@ -269,6 +272,7 @@ orbiq_status_t CudaOpsDispatcher::ensure_scratch(
     d_g_log_    = cur; cur += ab_bytes;
     d_beta_     = cur; cur += ab_bytes;
     d_q_rot_    = cur;
+    if (on_scratch_realloc_) on_scratch_realloc_();
     return ORBIQ_OK;
 }
 
@@ -395,7 +399,8 @@ orbiq_status_t CudaOpsDispatcher::sample_semantic_ras_gpu(
     DevicePtr logits, DevicePtr d_history_ring, DevicePtr d_hist_len_io,
     int32_t hist_len_scalar, uint32_t ring_cap, const RasSampleParams& params,
     DevicePtr d_rng_state, DevicePtr d_out_token,
-    uint32_t batch, uint32_t vocab_slice, StreamHandle stream
+    uint32_t batch, uint32_t vocab_slice, StreamHandle stream,
+    DevicePtr d_sample_params_or_null
 ) const {
     if (!ready_ || !logits || !d_out_token || vocab_slice == 0u) {
         return ORBIQ_ERR_INVALID_ARG;
@@ -417,12 +422,12 @@ orbiq_status_t CudaOpsDispatcher::sample_semantic_ras_gpu(
     int32_t eos_idx   = params.eos_index;
     int32_t upd_ring  = params.update_ring ? 1 : 0;
 
-    void* args[22] = {
+    void* args[23] = {
         &logits, &d_history_ring, &d_hist_len_io, &hist_len_scalar, &ring_cap,
         &batch, &vs, &temp, &top_k, &top_p, &eps_cut,
         &rep_pen, &rep_win, &ras_win, &ras_max,
         &ras_temp, &ras_topk, &ras_topp, &eos_idx, &upd_ring,
-        &d_rng_state, &d_out_token
+        &d_rng_state, &d_out_token, &d_sample_params_or_null
     };
     return driver_->launch_kernel(fn_sample_ras_, batch, 1u, 1u, 256u, 1u, 1u, 0u, stream, args);
 }

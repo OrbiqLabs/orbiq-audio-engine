@@ -299,7 +299,8 @@ void moe_gu_kwt_q4_l16_dev(
     u32 batch_size,
     u32 top_k,
     u32 inter_stride,
-    u32 in_dim
+    u32 in_dim,
+    u32 num_experts
 ) {
     __shared__ float s_icdf[2048];
     __shared__ float s_g[8][32];
@@ -312,7 +313,7 @@ void moe_gu_kwt_q4_l16_dev(
 
     const u32 row = mt * 32u + lane;
     const i32 eid = d_topk_ids[slot];
-    if (eid < 0) {
+    if (eid < 0 || (u32)eid >= num_experts) {
         if (wid == 0u && row < inter_stride) h_out[(size_t)slot * inter_stride + row] = 0.0f;
         return;
     }
@@ -375,7 +376,8 @@ void moe_dn_kwt_q4_l16_dev(
     u32 batch_size,
     u32 top_k,
     u32 out_dim,
-    u32 inter_stride
+    u32 inter_stride,
+    u32 num_experts
 ) {
     __shared__ float s_icdf[2048];
     __shared__ float s_red[8][32];
@@ -394,7 +396,7 @@ void moe_dn_kwt_q4_l16_dev(
     for (u32 a = wid; a < top_k; a += 8u) {
         const u32 slot = b_idx * top_k + a;
         const i32 eid = d_topk_ids[slot];
-        if (eid < 0) continue;
+        if (eid < 0 || (u32)eid >= num_experts) continue;
         const DeviceExpertSlotDev exp = d_layer_table[eid];
         if (exp.n_active == 0u || exp.down_padded_k == 0u || exp.dw == 0ULL || exp.ds == 0ULL) continue;
         const u32 dk = (exp.down_padded_k < inter_stride) ? exp.down_padded_k : inter_stride;

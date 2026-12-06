@@ -43,22 +43,26 @@ CudaCodecBackend::CudaCodecBackend(CudaCodecBackend&& other) noexcept
       scratch_rot_f32_(std::move(other.scratch_rot_f32_)),
       scratch_xi8_(std::move(other.scratch_xi8_)),
       scratch_xsc_(std::move(other.scratch_xsc_)),
-      scratch_xsum_(std::move(other.scratch_xsum_)) {
+      scratch_xsum_(std::move(other.scratch_xsum_)),
+      on_scratch_realloc_(std::move(other.on_scratch_realloc_)) {
     other.driver_   = nullptr;
     other.registry_ = nullptr;
+    other.on_scratch_realloc_ = nullptr;
 }
 
 CudaCodecBackend& CudaCodecBackend::operator=(CudaCodecBackend&& other) noexcept {
     if (this != &other) {
-        driver_          = other.driver_;
-        registry_        = other.registry_;
-        last_error_      = std::move(other.last_error_);
-        scratch_rot_f32_ = std::move(other.scratch_rot_f32_);
-        scratch_xi8_     = std::move(other.scratch_xi8_);
-        scratch_xsc_     = std::move(other.scratch_xsc_);
-        scratch_xsum_    = std::move(other.scratch_xsum_);
-        other.driver_    = nullptr;
-        other.registry_  = nullptr;
+        driver_             = other.driver_;
+        registry_           = other.registry_;
+        last_error_         = std::move(other.last_error_);
+        scratch_rot_f32_    = std::move(other.scratch_rot_f32_);
+        scratch_xi8_        = std::move(other.scratch_xi8_);
+        scratch_xsc_        = std::move(other.scratch_xsc_);
+        scratch_xsum_       = std::move(other.scratch_xsum_);
+        on_scratch_realloc_ = std::move(other.on_scratch_realloc_);
+        other.driver_             = nullptr;
+        other.registry_           = nullptr;
+        other.on_scratch_realloc_ = nullptr;
     }
     return *this;
 }
@@ -86,6 +90,7 @@ orbiq_status_t CudaCodecBackend::ensure_scratch_f32(size_t num_floats) {
     if (scratch_rot_f32_.size() >= need) return ORBIQ_OK;
     const orbiq_status_t st = scratch_rot_f32_.allocate(*driver_, need);
     if (st != ORBIQ_OK) return fail(st, "Failed allocating RHT scratch_rot_f32: " + driver_->last_error());
+    if (on_scratch_realloc_) on_scratch_realloc_();
     return ORBIQ_OK;
 }
 
@@ -95,18 +100,23 @@ orbiq_status_t CudaCodecBackend::ensure_scratch_q2(size_t rows, uint32_t K) {
     const size_t n_b256   = static_cast<size_t>(K >> 8u);
     const size_t need_sc  = rows * n_b256 * sizeof(float);
     const size_t need_sum = rows * n_b256 * sizeof(int32_t);
+    bool reallocated = false;
     if (scratch_xi8_.size() < need_i8) {
         const orbiq_status_t st = scratch_xi8_.allocate(*driver_, need_i8);
         if (st != ORBIQ_OK) return fail(st, "Failed allocating scratch_xi8: " + driver_->last_error());
+        reallocated = true;
     }
     if (scratch_xsc_.size() < need_sc) {
         const orbiq_status_t st = scratch_xsc_.allocate(*driver_, need_sc);
         if (st != ORBIQ_OK) return fail(st, "Failed allocating scratch_xsc: " + driver_->last_error());
+        reallocated = true;
     }
     if (scratch_xsum_.size() < need_sum) {
         const orbiq_status_t st = scratch_xsum_.allocate(*driver_, need_sum);
         if (st != ORBIQ_OK) return fail(st, "Failed allocating scratch_xsum: " + driver_->last_error());
+        reallocated = true;
     }
+    if (reallocated && on_scratch_realloc_) on_scratch_realloc_();
     return ORBIQ_OK;
 }
 
@@ -341,7 +351,8 @@ orbiq_status_t CudaCodecBackend::rht_moe_down_prep_dev(
     uint32_t        inter_stride,
     uint64_t        rht_seed,
     omoe_rht_mode_t rht_mode,
-    StreamHandle    stream
+    StreamHandle    stream,
+    uint32_t        num_experts
 ) {
     if (batch_size == 0u || top_k == 0u) return ORBIQ_OK;
     if (!d_layer_table || !d_topk_ids_i32 || !h_in_f32 || !h_out_data) {
@@ -367,7 +378,7 @@ orbiq_status_t CudaCodecBackend::rht_moe_down_prep_dev(
         void* args[] = {
             &d_layer_table, &d_topk_ids_i32, &h_in_f32,
             &h_out_data, &h_out_scales, &h_out_sum,
-            &n_slots, &inter_stride, &rht_seed, &mode_u32
+            &n_slots, &inter_stride, &rht_seed, &mode_u32, &num_experts
         };
         return driver_->launch_kernel(fn, n_slots, 1u, 1u, small ? 64u : 256u, 1u, 1u, 0u, stream, args);
     }
@@ -377,7 +388,7 @@ orbiq_status_t CudaCodecBackend::rht_moe_down_prep_dev(
         if (!fn) return ORBIQ_ERR_NOT_FOUND;
         void* args[] = {
             &d_layer_table, &d_topk_ids_i32, &h_in_f32, &h_out_data,
-            &n_slots, &inter_stride, &rht_seed, &mode_u32
+            &n_slots, &inter_stride, &rht_seed, &mode_u32, &num_experts
         };
         return driver_->launch_kernel(fn, n_slots, 1u, 1u, small ? 64u : 256u, 1u, 1u, 0u, stream, args);
     }
@@ -1014,7 +1025,8 @@ orbiq_status_t CudaCodecBackend::moe_gate_up_swiglu_dev(
     uint32_t              inter_stride,
     uint32_t              in_dim,
     const CodecLutDevice& lut,
-    StreamHandle          stream
+    StreamHandle          stream,
+    uint32_t              num_experts
 ) {
     if (batch_size == 0u || top_k == 0u || inter_stride == 0u) return ORBIQ_OK;
     if (!d_layer_table || !d_topk_ids_i32 || !x_data || !h_out_f32 ||
@@ -1035,7 +1047,7 @@ orbiq_status_t CudaCodecBackend::moe_gate_up_swiglu_dev(
         DevicePtr lut_ptr = lut.ptr;
         void* args[] = {
             &d_layer_table, &d_topk_ids_i32, &lut_ptr, &x_data, &h_out_f32,
-            &batch_size, &top_k, &inter_stride, &in_dim
+            &batch_size, &top_k, &inter_stride, &in_dim, &num_experts
         };
         return driver_->launch_kernel(fn, gx, gy, 1u, 256u, 1u, 1u, 0u, stream, args);
     }
@@ -1054,7 +1066,7 @@ orbiq_status_t CudaCodecBackend::moe_gate_up_swiglu_dev(
             if (!fn) return ORBIQ_ERR_NOT_FOUND;
             void* args[] = {
                 &d_layer_table, &d_topk_ids_i32, &x_data, &x_scales, &x_sum, &h_out_f32,
-                &batch_size, &top_k, &inter_stride, &in_dim, &gamma
+                &batch_size, &top_k, &inter_stride, &in_dim, &gamma, &num_experts
             };
             return driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
         }
@@ -1063,7 +1075,7 @@ orbiq_status_t CudaCodecBackend::moe_gate_up_swiglu_dev(
         void* args[] = {
             &d_layer_table, &d_topk_ids_i32, &x_data, &x_scales, &x_sum, &h_out_f32,
             &batch_size, &top_k, &inter_stride, &in_dim, &gamma,
-            &tr_mask, &fold_sh, &use_f12, &is_ih4
+            &tr_mask, &fold_sh, &use_f12, &is_ih4, &num_experts
         };
         return driver_->launch_kernel(fn, gx, gy, 1u, 256u, 1u, 1u, 0u, stream, args);
     }
@@ -1085,7 +1097,8 @@ orbiq_status_t CudaCodecBackend::moe_down_reduce_dev(
     uint32_t              out_dim,
     uint32_t              inter_stride,
     const CodecLutDevice& lut,
-    StreamHandle          stream
+    StreamHandle          stream,
+    uint32_t              num_experts
 ) {
     if (batch_size == 0u || out_dim == 0u) return ORBIQ_OK;
     if (top_k == 0u) {
@@ -1105,7 +1118,7 @@ orbiq_status_t CudaCodecBackend::moe_down_reduce_dev(
         DevicePtr lut_ptr = lut.ptr;
         void* args[] = {
             &d_layer_table, &d_topk_ids_i32, &d_topk_w_f32, &lut_ptr, &h_data, &y_out_f32,
-            &batch_size, &top_k, &out_dim, &inter_stride
+            &batch_size, &top_k, &out_dim, &inter_stride, &num_experts
         };
         return driver_->launch_kernel(fn, gx, gy, 1u, 256u, 1u, 1u, 0u, stream, args);
     }
@@ -1124,7 +1137,7 @@ orbiq_status_t CudaCodecBackend::moe_down_reduce_dev(
             if (!fn) return ORBIQ_ERR_NOT_FOUND;
             void* args[] = {
                 &d_layer_table, &d_topk_ids_i32, &d_topk_w_f32, &h_data, &h_scales, &h_sum, &y_out_f32,
-                &batch_size, &top_k, &out_dim, &inter_stride, &gamma
+                &batch_size, &top_k, &out_dim, &inter_stride, &gamma, &num_experts
             };
             return driver_->launch_kernel(fn, gx, gy, 1u, 256u, 1u, 1u, 0u, stream, args);
         }
@@ -1133,7 +1146,7 @@ orbiq_status_t CudaCodecBackend::moe_down_reduce_dev(
         void* args[] = {
             &d_layer_table, &d_topk_ids_i32, &d_topk_w_f32, &h_data, &h_scales, &h_sum, &y_out_f32,
             &batch_size, &top_k, &out_dim, &inter_stride, &gamma,
-            &tr_mask, &fold_sh, &use_f12, &is_ih4
+            &tr_mask, &fold_sh, &use_f12, &is_ih4, &num_experts
         };
         return driver_->launch_kernel(fn, gx, gy, 1u, 256u, 1u, 1u, 0u, stream, args);
     }

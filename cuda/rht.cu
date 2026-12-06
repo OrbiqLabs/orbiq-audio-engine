@@ -542,7 +542,8 @@ void rht_moe_down_prep_q2_512(
     u32 n_slots,
     u32 inter_stride,
     u64 rht_seed,
-    u32 rht_mode // 0=none, 1=rht_256, 2=rht_full
+    u32 rht_mode, // 0=none, 1=rht_256, 2=rht_full
+    u32 num_experts
 ) {
     const u32 slot = blockIdx.x;
     if (slot >= n_slots) return;
@@ -555,7 +556,7 @@ void rht_moe_down_prep_q2_512(
 
     const i32 eid = d_topk_ids[slot];
     u32 dk = 0u;
-    if (eid >= 0) {
+    if (eid >= 0 && (u32)eid < num_experts) {
         const DeviceExpertSlotDev info = d_layer_table[eid];
         if (info.n_active > 0u) {
             dk = info.down_padded_k;
@@ -650,7 +651,8 @@ void rht_moe_down_prep_f32_512(
     u32 n_slots,
     u32 inter_stride,
     u64 rht_seed,
-    u32 rht_mode // 0=none, 1=rht_256, 2=rht_full
+    u32 rht_mode, // 0=none, 1=rht_256, 2=rht_full
+    u32 num_experts
 ) {
     const u32 slot = blockIdx.x;
     if (slot >= n_slots) return;
@@ -662,7 +664,7 @@ void rht_moe_down_prep_f32_512(
 
     const i32 eid = d_topk_ids[slot];
     u32 dk = 0u;
-    if (eid >= 0) {
+    if (eid >= 0 && (u32)eid < num_experts) {
         const DeviceExpertSlotDev info = d_layer_table[eid];
         if (info.n_active > 0u) {
             dk = info.down_padded_k;
@@ -741,7 +743,8 @@ void rht_moe_down_prep_q2_gen(
     u32 n_slots,
     u32 inter_stride,
     u64 rht_seed,
-    u32 rht_mode
+    u32 rht_mode,
+    u32 num_experts
 ) {
     const u32 slot = blockIdx.x;
     if (slot >= n_slots) return;
@@ -754,7 +757,7 @@ void rht_moe_down_prep_q2_gen(
 
     const i32 eid = d_topk_ids[slot];
     u32 dk = 0u;
-    if (eid >= 0) {
+    if (eid >= 0 && (u32)eid < num_experts) {
         const DeviceExpertSlotDev info = d_layer_table[eid];
         if (info.n_active > 0u) dk = info.down_padded_k;
     }
@@ -873,7 +876,8 @@ void rht_moe_down_prep_f32_gen(
     u32 n_slots,
     u32 inter_stride,
     u64 rht_seed,
-    u32 rht_mode
+    u32 rht_mode,
+    u32 num_experts
 ) {
     const u32 slot = blockIdx.x;
     if (slot >= n_slots) return;
@@ -885,7 +889,7 @@ void rht_moe_down_prep_f32_gen(
 
     const i32 eid = d_topk_ids[slot];
     u32 dk = 0u;
-    if (eid >= 0) {
+    if (eid >= 0 && (u32)eid < num_experts) {
         const DeviceExpertSlotDev info = d_layer_table[eid];
         if (info.n_active > 0u) dk = info.down_padded_k;
     }

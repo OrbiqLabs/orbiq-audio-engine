@@ -822,7 +822,8 @@ orbiq_status_t CudaDriver::launch_kernel(
     if (!is_open() || !fn) return ORBIQ_ERR_INVALID_ARG;
     if (grid_x == 0u || grid_y == 0u || grid_z == 0u ||
         block_x == 0u || block_y == 0u || block_z == 0u) {
-        return ORBIQ_OK;
+        last_error_ = "cuLaunchKernel rejected zero grid or block dimension";
+        return ORBIQ_ERR_INVALID_ARG;
     }
     return record_err(
         impl_->cuLaunchKernel(

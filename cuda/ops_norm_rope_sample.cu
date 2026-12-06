@@ -582,6 +582,57 @@ static __device__ __forceinline__ void ops_bitonic_sort_256(float* s_v, i32* s_i
     }
 }
 
+struct alignas(16) DeviceSampleParamsDev {
+    float temperature;
+    float top_p;
+    float eps_cut;
+    float repetition_penalty;
+    i32   top_k;
+    i32   eos_index;
+    u32   rep_window;
+    u32   ras_window;
+    u32   ras_max_repeats;
+    float ras_temperature;
+    i32   ras_top_k;
+    float ras_top_p;
+    u32   flags;
+    u32   pad[3];
+};
+
+static_assert(sizeof(DeviceSampleParamsDev) == 64u, "DeviceSampleParamsDev must be 64 bytes");
+
+static __device__ __forceinline__ u32 ops_float_to_ordered_u32(float f) {
+    u32 u = __float_as_uint(f);
+    if (u == 0x80000000u) u = 0u; // canonicalize -0.0f -> +0.0f
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+static __device__ __forceinline__ float ops_ordered_u32_to_float(u32 o) {
+    const u32 u = (o & 0x80000000u) ? (o ^ 0x80000000u) : ~o;
+    return __uint_as_float(u);
+}
+
+static __device__ __forceinline__ u32 ops_cta_reduce_sum_u32(u32 v, u32 lane, u32 wid, u32* s_red_u) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    if (lane == 0u) s_red_u[wid] = v;
+    __syncthreads();
+    const u32 tot = (s_red_u[0] + s_red_u[1]) + (s_red_u[2] + s_red_u[3])
+                  + (s_red_u[4] + s_red_u[5]) + (s_red_u[6] + s_red_u[7]);
+    __syncthreads();
+    return tot;
+}
+
+static __device__ __forceinline__ float ops_cta_reduce_sum_f32(float v, u32 lane, u32 wid, float* s_red_v) {
+    v = ops_warp_reduce_sum(v);
+    if (lane == 0u) s_red_v[wid] = v;
+    __syncthreads();
+    const float tot = ((s_red_v[0] + s_red_v[1]) + (s_red_v[2] + s_red_v[3]))
+                    + ((s_red_v[4] + s_red_v[5]) + (s_red_v[6] + s_red_v[7]));
+    __syncthreads();
+    return tot;
+}
+
 static __device__ __forceinline__ i32 ops_draw_cta256(
     const float* __restrict__ row,
     i32 vocab_slice,
@@ -605,21 +656,34 @@ static __device__ __forceinline__ i32 ops_draw_cta256(
     const u32 wid  = tid >> 5u;
     const u32 lane = tid & 31u;
 
-    float lmax = -1e38f;
+    float lmax = -3.4028234e38f;
     i32   lidx = 0;
-    float lmin = 1e38f;
+    float lmin =  3.4028234e38f;
+    u32   lfin = 0u;
     for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
         const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
         if (isfinite(v)) {
-            if (v > lmax || (v == lmax && i < lidx)) { lmax = v; lidx = i; }
-            if (v < lmin) lmin = v;
+            if (lfin == 0u || v > lmax || (v == lmax && i < lidx)) { lmax = v; lidx = i; }
+            if (lfin == 0u || v < lmin) lmin = v;
+            ++lfin;
         }
+    }
+    const u32 total_fin = ops_cta_reduce_sum_u32(lfin, lane, wid, s_red_u);
+    if (total_fin == 0u) return 0;
+
+    if (lfin == 0u) {
+        lmax = -3.4028234e38f;
+        lidx = vocab_slice;
+        lmin =  3.4028234e38f;
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         const float ov = __shfl_xor_sync(0xFFFFFFFFu, lmax, off);
         const i32   oi = __shfl_xor_sync(0xFFFFFFFFu, lidx, off);
-        if (ov > lmax || (ov == lmax && oi < lidx)) { lmax = ov; lidx = oi; }
+        if (oi < vocab_slice && (lidx >= vocab_slice || ov > lmax || (ov == lmax && oi < lidx))) {
+            lmax = ov;
+            lidx = oi;
+        }
         lmin = fminf(lmin, __shfl_xor_sync(0xFFFFFFFFu, lmin, off));
     }
     if (lane == 0u) {
@@ -628,10 +692,10 @@ static __device__ __forceinline__ i32 ops_draw_cta256(
     }
     __syncthreads();
 
-    float gmax = s_red_v[0];
-    i32   gidx = s_red_i[0];
-    for (u32 w = 1u; w < 8u; ++w) {
-        if (s_red_v[w] > gmax || (s_red_v[w] == gmax && s_red_i[w] < gidx)) {
+    float gmax = -3.4028234e38f;
+    i32   gidx = vocab_slice;
+    for (u32 w = 0u; w < 8u; ++w) {
+        if (s_red_i[w] < vocab_slice && (gidx >= vocab_slice || s_red_v[w] > gmax || (s_red_v[w] == gmax && s_red_i[w] < gidx))) {
             gmax = s_red_v[w];
             gidx = s_red_i[w];
         }
@@ -643,29 +707,21 @@ static __device__ __forceinline__ i32 ops_draw_cta256(
     for (u32 w = 1u; w < 8u; ++w) gmin = fminf(gmin, s_red_v[w]);
     __syncthreads();
 
-    if (temperature <= 1e-5f || top_k == 1 || vocab_slice <= 1 || !(gmax > -1e37f)) {
+    if (gidx >= vocab_slice) return 0;
+    if (temperature <= 1e-5f || top_k == 1 || vocab_slice <= 1 || total_fin <= 1u) {
         return gidx;
     }
 
     const float inv_t = 1.0f / temperature;
-    float lsum = 0.0f;
-    for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
-        const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
-        if (isfinite(v)) lsum += expf((v - gmax) * inv_t);
-    }
-    lsum = ops_warp_reduce_sum(lsum);
-    if (lane == 0u) s_red_v[wid] = lsum;
-    __syncthreads();
-    const float full_sum = ((s_red_v[0] + s_red_v[1]) + (s_red_v[2] + s_red_v[3]))
-                         + ((s_red_v[4] + s_red_v[5]) + (s_red_v[6] + s_red_v[7]));
-    __syncthreads();
-    if (!(full_sum > 0.0f)) return gidx;
+    i32 eff_k = (top_k > 0 && top_k < vocab_slice) ? top_k : vocab_slice;
+    if ((u32)eff_k > total_fin) eff_k = (i32)total_fin;
 
-    const i32 eff_k = (top_k > 0 && top_k < vocab_slice) ? top_k : vocab_slice;
+    const u32 gmin_u = ops_float_to_ordered_u32(gmin);
+    const u32 gmax_u = ops_float_to_ordered_u32(gmax);
 
     // Exact sorted Top-K + Top-P path (eff_k <= 256): matches CPU FP32 sorted sampling bit-for-bit!
     if (eff_k <= 256) {
-        s_v[tid] = -1e38f;
+        s_v[tid] = -3.4028234e38f;
         s_i[tid] = vocab_slice;
         __syncthreads();
 
@@ -679,55 +735,41 @@ static __device__ __forceinline__ i32 ops_draw_cta256(
             }
             __syncthreads();
         } else {
-            // Exact binary search until lo and hi are adjacent IEEE-754 floats:
-            // Invariants: count(v >= lo) >= eff_k; if hi > lo then count(v >= hi) < eff_k.
-            float lo = gmin;
-            float hi = gmax;
-            for (int it = 0; it < 32; ++it) {
-                const float mid = 0.5f * (lo + hi);
-                if (mid == lo || mid == hi) break;
-                u32 cnt = 0u;
-                for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
-                    const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
-                    if (isfinite(v) && v >= mid) ++cnt;
-                }
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) cnt += __shfl_xor_sync(0xFFFFFFFFu, cnt, off);
-                if (lane == 0u) s_red_u[wid] = cnt;
-                __syncthreads();
-                const u32 tot = (s_red_u[0] + s_red_u[1]) + (s_red_u[2] + s_red_u[3])
-                              + (s_red_u[4] + s_red_u[5]) + (s_red_u[6] + s_red_u[7]);
-                if ((i32)tot == eff_k) {
-                    lo = mid;
-                    hi = mid;
-                    __syncthreads();
-                    break;
-                }
-                if ((i32)tot > eff_k) lo = mid; else hi = mid;
-                __syncthreads();
-            }
+            // Exact IEEE-754 order-preserving 32-step bit-space bisection:
+            // Invariants: count(v >= lo) >= eff_k; if hi_u > lo_u then count(v >= hi) < eff_k.
+            u32 lo_u = gmin_u;
+            u32 hi_u = gmax_u;
 
-            // Handle the boundary case where count(v >= gmax) >= eff_k so lo == hi == gmax.
-            {
-                u32 cnt_hi = 0u;
-                for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
-                    const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
-                    if (isfinite(v) && v >= hi) ++cnt_hi;
-                }
-                #pragma unroll
-                for (int off = 16; off > 0; off >>= 1) cnt_hi += __shfl_xor_sync(0xFFFFFFFFu, cnt_hi, off);
-                if (lane == 0u) s_red_u[wid] = cnt_hi;
-                __syncthreads();
-                const u32 tot_hi = (s_red_u[0] + s_red_u[1]) + (s_red_u[2] + s_red_u[3])
-                                 + (s_red_u[4] + s_red_u[5]) + (s_red_u[6] + s_red_u[7]);
-                if ((i32)tot_hi >= eff_k) lo = hi;
-                __syncthreads();
+            u32 cnt_hi = 0u;
+            for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
+                const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
+                if (isfinite(v) && v >= gmax) ++cnt_hi;
             }
+            const u32 tot_hi = ops_cta_reduce_sum_u32(cnt_hi, lane, wid, s_red_u);
+            if ((i32)tot_hi >= eff_k) {
+                lo_u = gmax_u;
+                hi_u = gmax_u;
+            } else {
+                for (int it = 0; it < 32; ++it) {
+                    if (hi_u - lo_u <= 1u) break;
+                    const u32 mid_u = lo_u + ((hi_u - lo_u) >> 1u);
+                    const float mid = ops_ordered_u32_to_float(mid_u);
+                    u32 cnt = 0u;
+                    for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
+                        const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
+                        if (isfinite(v) && v >= mid) ++cnt;
+                    }
+                    const u32 tot = ops_cta_reduce_sum_u32(cnt, lane, wid, s_red_u);
+                    if ((i32)tot >= eff_k) lo_u = mid_u;
+                    else                   hi_u = mid_u;
+                }
+            }
+            const float lo = ops_ordered_u32_to_float(lo_u);
 
             if (tid == 0u) *s_cnt = 0u;
             __syncthreads();
 
-            // Pass 1: gather all elements strictly > lo (guaranteed < eff_k because no float lies in (lo, hi)).
+            // Pass 1: gather all elements strictly > lo (guaranteed count < eff_k <= 256!)
             for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
                 const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
                 if (isfinite(v) && v > lo) {
@@ -757,8 +799,6 @@ static __device__ __forceinline__ i32 ops_draw_cta256(
                 __syncthreads();
                 u32 warp_off = 0u;
                 for (u32 w = 0u; w < wid; ++w) warp_off += s_red_u[w];
-                const u32 total_chunk = warp_off + wcnt; // only used by last warp below
-                (void)total_chunk;
                 if (match) {
                     const u32 dst = cur_n + warp_off + wrank;
                     if (dst < (u32)eff_k) {
@@ -780,107 +820,240 @@ static __device__ __forceinline__ i32 ops_draw_cta256(
         ops_bitonic_sort_256(s_v, s_i);
 
         if (tid == 0u) {
-            float cum = 0.0f;
-            float kept_sum = 0.0f;
-            i32 kept = 0;
-            const float inv_full = 1.0f / full_sum;
+            float topk_sum = 0.0f;
+            i32 n_valid = 0;
             for (i32 j = 0; j < eff_k; ++j) {
-                if (s_i[j] >= vocab_slice || !(s_v[j] > -1e37f)) break;
-                const float p = expf((s_v[j] - gmax) * inv_t) * inv_full;
-                cum += p;
-                const bool pass_tp = (top_p >= 1.0f || top_p <= 0.0f) || (cum <= top_p);
-                const bool pass_ep = (eps_cut <= 0.0f) || (p >= eps_cut);
-                if (j == 0 || (pass_tp && pass_ep)) {
-                    s_v[j] = p;
-                    kept_sum += p;
-                    ++kept;
-                } else if (!pass_tp) {
-                    break;
-                }
+                if (s_i[j] >= vocab_slice || !isfinite(s_v[j])) break;
+                const float w = expf((s_v[j] - gmax) * inv_t);
+                s_v[j] = w;
+                topk_sum += w;
+                ++n_valid;
             }
-            if (kept <= 1 || !(kept_sum > 0.0f)) {
-                *s_chosen = (kept >= 1) ? s_i[0] : gidx;
+            if (n_valid <= 1 || !(topk_sum > 0.0f)) {
+                *s_chosen = (n_valid >= 1) ? s_i[0] : gidx;
             } else {
-                const u64 h = ops_splitmix64(draw_seed);
-                const float u = (float)(((double)(h >> 11u) + 0.5) * (1.0 / 9007199254740992.0)) * kept_sum;
-                float acc = 0.0f;
-                i32 pick = s_i[kept - 1];
-                for (i32 j = 0; j < kept; ++j) {
-                    acc += s_v[j];
-                    if (u <= acc) { pick = s_i[j]; break; }
+                const float inv_topk = 1.0f / topk_sum;
+                float cum_before = 0.0f;
+                float kept_sum   = 0.0f;
+                i32   kept       = 0;
+                for (i32 j = 0; j < n_valid; ++j) {
+                    const float p = s_v[j] * inv_topk;
+                    const bool pass_tp = (top_p >= 1.0f || top_p <= 0.0f) || (cum_before < top_p);
+                    const bool pass_ep = (eps_cut <= 0.0f) || (p >= eps_cut);
+                    if (j == 0 || (pass_tp && pass_ep)) {
+                        s_v[j] = p;
+                        kept_sum += p;
+                        ++kept;
+                    } else {
+                        break;
+                    }
+                    cum_before += p;
                 }
-                *s_chosen = pick;
+                if (kept <= 1 || !(kept_sum > 0.0f)) {
+                    *s_chosen = s_i[0];
+                } else {
+                    const u64 h = ops_splitmix64(draw_seed);
+                    const float u = (float)(((double)(h >> 11u) + 0.5) * (1.0 / 9007199254740992.0)) * kept_sum;
+                    float acc = 0.0f;
+                    i32 pick = s_i[kept - 1];
+                    for (i32 j = 0; j < kept; ++j) {
+                        acc += s_v[j];
+                        if (u <= acc) { pick = s_i[j]; break; }
+                    }
+                    *s_chosen = pick;
+                }
             }
         }
         __syncthreads();
         return *s_chosen;
     }
 
-    // Large-K / full-vocab fallback (eff_k > 256): binary-search cutoff + exact Gumbel-max draw.
-    float logit_cut = gmin - 1.0f;
-    if (top_k > 0 && top_k < vocab_slice) {
-        float lo = gmin, hi = gmax;
-        for (int it = 0; it < 28; ++it) {
-            const float mid = 0.5f * (lo + hi);
-            if (mid == lo || mid == hi) break;
-            u32 cnt = 0u;
-            for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
-                const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
-                if (isfinite(v) && v >= mid) ++cnt;
-            }
-            #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) cnt += __shfl_xor_sync(0xFFFFFFFFu, cnt, off);
-            if (lane == 0u) s_red_u[wid] = cnt;
-            __syncthreads();
-            const u32 tot = (s_red_u[0] + s_red_u[1]) + (s_red_u[2] + s_red_u[3])
-                          + (s_red_u[4] + s_red_u[5]) + (s_red_u[6] + s_red_u[7]);
-            if ((i32)tot > top_k) lo = mid; else hi = mid;
-            __syncthreads();
+    // Large-K / full-vocab path (eff_k > 256):
+    // 1. Exact IEEE-754 bit-space Top-K cutoff + deterministic index tie-breaking.
+    u32   k_lo_u        = gmin_u;
+    float k_lo          = gmin;
+    i32   k_tie_max_idx = vocab_slice - 1;
+    if (eff_k < (i32)total_fin) {
+        u32 lo_u = gmin_u;
+        u32 hi_u = gmax_u;
+        u32 cnt_hi = 0u;
+        for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
+            const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
+            if (isfinite(v) && v >= gmax) ++cnt_hi;
         }
-        logit_cut = lo;
-    }
-
-    if (top_p > 0.0f && top_p < 1.0f) {
-        const float inv_full = 1.0f / full_sum;
-        float p_lo = 0.0f, p_hi = 1.0f;
-        for (int it = 0; it < 24; ++it) {
-            const float mid = 0.5f * (p_lo + p_hi);
-            float p_mass = 0.0f;
-            for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
-                const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
-                if (isfinite(v) && v >= logit_cut) {
-                    const float pr = expf((v - gmax) * inv_t) * inv_full;
-                    if (pr >= mid) p_mass += pr;
+        if ((i32)ops_cta_reduce_sum_u32(cnt_hi, lane, wid, s_red_u) >= eff_k) {
+            lo_u = gmax_u;
+            hi_u = gmax_u;
+        } else {
+            for (int it = 0; it < 32; ++it) {
+                if (hi_u - lo_u <= 1u) break;
+                const u32 mid_u = lo_u + ((hi_u - lo_u) >> 1u);
+                const float mid = ops_ordered_u32_to_float(mid_u);
+                u32 cnt = 0u;
+                for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
+                    const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
+                    if (isfinite(v) && v >= mid) ++cnt;
                 }
+                const u32 tot = ops_cta_reduce_sum_u32(cnt, lane, wid, s_red_u);
+                if ((i32)tot >= eff_k) lo_u = mid_u;
+                else                   hi_u = mid_u;
             }
-            p_mass = ops_warp_reduce_sum(p_mass);
-            if (lane == 0u) s_red_v[wid] = p_mass;
-            __syncthreads();
-            const float tot_m = ((s_red_v[0] + s_red_v[1]) + (s_red_v[2] + s_red_v[3]))
-                              + ((s_red_v[4] + s_red_v[5]) + (s_red_v[6] + s_red_v[7]));
-            if (tot_m > top_p) p_lo = mid; else p_hi = mid;
-            __syncthreads();
         }
-        const float eff_logit = gmax + logf(fmaxf(p_lo * full_sum, 1e-30f)) / inv_t;
-        if (eff_logit > logit_cut) logit_cut = eff_logit;
+        k_lo_u = lo_u;
+        k_lo   = ops_ordered_u32_to_float(k_lo_u);
+
+        u32 l_gt = 0u, l_eq = 0u;
+        for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
+            const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
+            if (isfinite(v)) {
+                if (v > k_lo) ++l_gt;
+                else if (v == k_lo) ++l_eq;
+            }
+        }
+        const u32 n_gt = ops_cta_reduce_sum_u32(l_gt, lane, wid, s_red_u);
+        const u32 n_eq = ops_cta_reduce_sum_u32(l_eq, lane, wid, s_red_u);
+        if ((i32)(n_gt + n_eq) > eff_k) {
+            const i32 need_ties = eff_k - (i32)n_gt;
+            i32 ilo = 0, ihi = vocab_slice - 1;
+            for (int it = 0; it < 24; ++it) {
+                if (ilo >= ihi) break;
+                const i32 imid = ilo + ((ihi - ilo) >> 1);
+                u32 c = 0u;
+                for (i32 i = (i32)tid; i <= imid; i += 256) {
+                    const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
+                    if (isfinite(v) && v == k_lo) ++c;
+                }
+                if ((i32)ops_cta_reduce_sum_u32(c, lane, wid, s_red_u) >= need_ties) ihi = imid;
+                else ilo = imid + 1;
+            }
+            k_tie_max_idx = ilo;
+        }
     }
 
-    float best_g = -1e38f;
-    i32   best_t = gidx;
+    // 2. Compute exact Top-K probability sum (normalized over retained Top-K mass!)
+    float l_topk_sum = 0.0f;
     for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
         const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
-        if (isfinite(v) && v >= logit_cut) {
+        if (isfinite(v) && (v > k_lo || (v == k_lo && i <= k_tie_max_idx))) {
+            l_topk_sum += expf((v - gmax) * inv_t);
+        }
+    }
+    const float topk_sum = ops_cta_reduce_sum_f32(l_topk_sum, lane, wid, s_red_v);
+    if (!(topk_sum > 0.0f)) return gidx;
+    const float inv_topk = 1.0f / topk_sum;
+
+    // 3. Exact Top-P cutoff in bit-space over Top-K mass (`cum_before < top_p`, including boundary token!)
+    float p_cut         = k_lo;
+    i32   p_tie_max_idx = k_tie_max_idx;
+    if (top_p > 0.0f && top_p < 1.0f) {
+        u32 plo_u = k_lo_u;
+        u32 phi_u = gmax_u;
+        float lm_hi = 0.0f;
+        for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
+            const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
+            if (isfinite(v) && (v > k_lo || (v == k_lo && i <= k_tie_max_idx)) && v >= gmax) {
+                lm_hi += expf((v - gmax) * inv_t) * inv_topk;
+            }
+        }
+        if (ops_cta_reduce_sum_f32(lm_hi, lane, wid, s_red_v) >= top_p) {
+            plo_u = gmax_u;
+            phi_u = gmax_u;
+        } else {
+            for (int it = 0; it < 32; ++it) {
+                if (phi_u - plo_u <= 1u) break;
+                const u32 mid_u = plo_u + ((phi_u - plo_u) >> 1u);
+                const float mid = ops_ordered_u32_to_float(mid_u);
+                float lm = 0.0f;
+                for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
+                    const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
+                    if (isfinite(v) && (v > k_lo || (v == k_lo && i <= k_tie_max_idx)) && v >= mid) {
+                        lm += expf((v - gmax) * inv_t) * inv_topk;
+                    }
+                }
+                if (ops_cta_reduce_sum_f32(lm, lane, wid, s_red_v) >= top_p) plo_u = mid_u;
+                else                                                         phi_u = mid_u;
+            }
+        }
+        p_cut = ops_ordered_u32_to_float(plo_u);
+        if (p_cut > gmax) p_cut = gmax;
+
+        float l_mass_gt = 0.0f;
+        u32   l_eq_p    = 0u;
+        for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
+            const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
+            if (isfinite(v) && (v > k_lo || (v == k_lo && i <= k_tie_max_idx))) {
+                if (v > p_cut)       l_mass_gt += expf((v - gmax) * inv_t) * inv_topk;
+                else if (v == p_cut) ++l_eq_p;
+            }
+        }
+        const float mass_gt = ops_cta_reduce_sum_f32(l_mass_gt, lane, wid, s_red_v);
+        const u32   n_eq_p  = ops_cta_reduce_sum_u32(l_eq_p, lane, wid, s_red_u);
+        if (n_eq_p > 1u) {
+            const float p_each = expf((p_cut - gmax) * inv_t) * inv_topk;
+            const float rem = top_p - mass_gt;
+            i32 need_p = (p_each > 0.0f && rem > 0.0f) ? (i32)ceilf(rem / p_each) : 1;
+            if (need_p < 1) need_p = 1;
+            if ((u32)need_p < n_eq_p) {
+                i32 ilo = 0, ihi = vocab_slice - 1;
+                for (int it = 0; it < 24; ++it) {
+                    if (ilo >= ihi) break;
+                    const i32 imid = ilo + ((ihi - ilo) >> 1);
+                    u32 c = 0u;
+                    for (i32 i = (i32)tid; i <= imid; i += 256) {
+                        const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
+                        if (isfinite(v) && (v > k_lo || (v == k_lo && i <= k_tie_max_idx)) && v == p_cut) ++c;
+                    }
+                    if ((i32)ops_cta_reduce_sum_u32(c, lane, wid, s_red_u) >= need_p) ihi = imid;
+                    else ilo = imid + 1;
+                }
+                p_tie_max_idx = ilo;
+            } else {
+                p_tie_max_idx = (p_cut == k_lo) ? k_tie_max_idx : (vocab_slice - 1);
+            }
+        } else {
+            p_tie_max_idx = (p_cut == k_lo) ? k_tie_max_idx : (vocab_slice - 1);
+        }
+    }
+
+    // 4. Exact Gumbel-max over eligible tokens (always includes argmax `gidx`, applies `eps_cut`, never `exp(> 0)`)
+    float best_g = -3.4028234e38f;
+    i32   best_t = gidx;
+    bool  has_any = false;
+    for (i32 i = (i32)tid; i < vocab_slice; i += 256) {
+        const float v = ops_penalized_logit(row, i, s_rp, n_rp, rep_penalty);
+        if (!isfinite(v)) continue;
+        bool eligible = (i == gidx);
+        if (!eligible) {
+            const bool in_k = (v > k_lo) || (v == k_lo && i <= k_tie_max_idx);
+            const bool in_p = (v > p_cut) || (v == p_cut && i <= p_tie_max_idx);
+            if (in_k && in_p) {
+                const float pr = expf((v - gmax) * inv_t) * inv_topk;
+                eligible = (eps_cut <= 0.0f) || (pr >= eps_cut);
+            }
+        }
+        if (eligible) {
             const u64 h = ops_splitmix64(draw_seed ^ (u64)(u32)i);
             const float uf = fminf(fmaxf((float)(((double)((h >> 11u) | 1ULL)) * (1.0 / 9007199254740992.0)), 1e-7f), 0.99999994f);
             const float sc = (v - gmax) * inv_t - logf(-logf(uf));
-            if (sc > best_g || (sc == best_g && i < best_t)) { best_g = sc; best_t = i; }
+            if (!has_any || sc > best_g || (sc == best_g && i < best_t)) {
+                best_g = sc;
+                best_t = i;
+                has_any = true;
+            }
         }
+    }
+    if (!has_any) {
+        best_g = -3.4028234e38f;
+        best_t = vocab_slice;
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         const float ov = __shfl_xor_sync(0xFFFFFFFFu, best_g, off);
         const i32   oi = __shfl_xor_sync(0xFFFFFFFFu, best_t, off);
-        if (ov > best_g || (ov == best_g && oi < best_t)) { best_g = ov; best_t = oi; }
+        if (oi < vocab_slice && (best_t >= vocab_slice || ov > best_g || (ov == best_g && oi < best_t))) {
+            best_g = ov;
+            best_t = oi;
+        }
     }
     if (lane == 0u) {
         s_red_v[wid] = best_g;
@@ -888,15 +1061,15 @@ static __device__ __forceinline__ i32 ops_draw_cta256(
     }
     __syncthreads();
     if (tid == 0u) {
-        float bg = s_red_v[0];
-        i32   bt = s_red_i[0];
-        for (u32 w = 1u; w < 8u; ++w) {
-            if (s_red_v[w] > bg || (s_red_v[w] == bg && s_red_i[w] < bt)) {
+        float bg = -3.4028234e38f;
+        i32   bt = vocab_slice;
+        for (u32 w = 0u; w < 8u; ++w) {
+            if (s_red_i[w] < vocab_slice && (bt >= vocab_slice || s_red_v[w] > bg || (s_red_v[w] == bg && s_red_i[w] < bt))) {
                 bg = s_red_v[w];
                 bt = s_red_i[w];
             }
         }
-        *s_chosen = bt;
+        *s_chosen = (bt < vocab_slice) ? bt : gidx;
     }
     __syncthreads();
     return *s_chosen;
@@ -925,11 +1098,30 @@ void orbiq_sample_semantic_ras_gpu(
     i32 eos_index,
     i32 update_ring,
     u64* __restrict__ d_rng_state,
-    i32* __restrict__ d_out_token
+    i32* __restrict__ d_out_token,
+    const DeviceSampleParamsDev* __restrict__ d_params
 ) {
     const u32 b = blockIdx.x;
     if (b >= batch || vocab_slice <= 0) return;
     const u32 tid = threadIdx.x;
+
+    // Optional device-scalar parameter override (enables sampling-parameter-invariant CUDA Graphs).
+    if (d_params != nullptr) {
+        const DeviceSampleParamsDev dp = *d_params;
+        temperature     = dp.temperature;
+        top_p           = dp.top_p;
+        eps_cut         = dp.eps_cut;
+        rep_penalty     = dp.repetition_penalty;
+        top_k           = dp.top_k;
+        eos_index       = dp.eos_index;
+        rep_window      = dp.rep_window;
+        ras_window      = dp.ras_window;
+        ras_max_repeats = dp.ras_max_repeats;
+        ras_temp        = dp.ras_temperature;
+        ras_top_k       = dp.ras_top_k;
+        ras_top_p       = dp.ras_top_p;
+        update_ring     = ((dp.flags & 1u) != 0u) ? 1 : 0;
+    }
 
     __shared__ float s_work[4097];
     __shared__ float s_v[256];
@@ -994,7 +1186,6 @@ void orbiq_sample_semantic_ras_gpu(
     const u32 n_ras = s_n_ras;
 
     // Cache logits + apply deduplicated rep_penalty in O(1) in SMEM when vocab_slice <= 4097
-    // (eliminates 32x repeat global reads and 64-entry linear scans on every binary-search pass!).
     const float* row_eff = row;
     u32 n_rp_eff = n_rp;
     if (vocab_slice <= 4097) {
@@ -1018,7 +1209,8 @@ void orbiq_sample_semantic_ras_gpu(
         s_v, s_i, s_red_v, s_red_i, s_red_u, &s_cnt, &s_chosen);
 
     bool triggered_ras = false;
-    if (temperature > 1e-5f && tok != eos_index && n_ras > 0u && ras_max_repeats > 0u) {
+    if (temperature > 1e-5f && top_k != 1 && vocab_slice > 1 &&
+        tok != eos_index && n_ras > 0u && ras_max_repeats > 0u) {
         u32 hits = 0u;
         for (u32 k = 0u; k < n_ras; ++k) {
             if (s_ras[k] == tok) ++hits;
@@ -1026,7 +1218,7 @@ void orbiq_sample_semantic_ras_gpu(
         if (hits >= ras_max_repeats) {
             triggered_ras = true;
             const float fb_temp = fmaxf(temperature, ras_temp);
-            const i32   fb_topk = (top_k > ras_top_k) ? top_k : ras_top_k;
+            const i32   fb_topk = ras_top_k;
             tok = ops_draw_cta256(
                 row_eff, vocab_slice, s_rp, n_rp_eff, rep_penalty,
                 fb_temp, fb_topk, ras_top_p, 0.0f, s_seed1,

@@ -6,6 +6,7 @@
 #include "orbiq/engine.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace orbiq::cuda {
@@ -26,6 +27,46 @@ struct RasSampleParams {
     int32_t  eos_index          = 0;     // < 0 disables EOS exemption from rep-penalty & RAS
     bool     update_ring        = false; // true: append sampled token into d_history_ring on GPU
 };
+
+// Device-resident sampling parameters uploaded per step so captured CUDA Graphs stay
+// sampling-parameter-invariant across arbitrary (temperature, top_p, top_k, ...) changes.
+struct alignas(16) DeviceSampleParams {
+    float    temperature        = 0.7f;
+    float    top_p              = 0.8f;
+    float    eps_cut            = 1e-3f;
+    float    repetition_penalty = 1.1f;
+    int32_t  top_k              = 30;
+    int32_t  eos_index          = 0;
+    uint32_t rep_window         = 32u;
+    uint32_t ras_window         = 16u;
+    uint32_t ras_max_repeats    = 1u;
+    float    ras_temperature    = 0.9f;
+    int32_t  ras_top_k          = 30;
+    float    ras_top_p          = 0.9f;
+    uint32_t flags              = 0u; // bit 0: update_ring
+    uint32_t pad[3]             = {0u, 0u, 0u};
+
+    static DeviceSampleParams from_ras_params(const RasSampleParams& p) noexcept {
+        DeviceSampleParams d{};
+        d.temperature        = p.temperature;
+        d.top_p              = p.top_p;
+        d.eps_cut            = p.eps_cut;
+        d.repetition_penalty = p.repetition_penalty;
+        d.top_k              = p.top_k;
+        d.eos_index          = p.eos_index;
+        d.rep_window         = p.rep_window;
+        d.ras_window         = p.ras_window;
+        d.ras_max_repeats    = p.ras_max_repeats;
+        d.ras_temperature    = p.ras_temperature;
+        d.ras_top_k          = p.ras_top_k;
+        d.ras_top_p          = p.ras_top_p;
+        d.flags              = p.update_ring ? 1u : 0u;
+        return d;
+    }
+};
+
+static_assert(sizeof(DeviceSampleParams) == 64u, "DeviceSampleParams must be 64 bytes");
+static_assert(alignof(DeviceSampleParams) == 16u, "DeviceSampleParams must be 16-byte aligned");
 
 // Gated DeltaNet layer hyperparameters (defaults match Fish Drama-3-35B).
 struct DeltaNetConfig {
@@ -89,6 +130,10 @@ public:
     size_t workspace_bytes() const noexcept { return workspace_.size(); }
 
     orbiq_status_t reserve_workspace(uint32_t max_tokens, std::string* err_out = nullptr);
+
+    void set_scratch_realloc_callback(std::function<void()> cb) {
+        on_scratch_realloc_ = std::move(cb);
+    }
 
     // 1. Norms & elementwise ops
     orbiq_status_t zero_centered_rmsnorm(
@@ -200,7 +245,8 @@ public:
         DevicePtr              d_out_token,
         uint32_t               batch,
         uint32_t               vocab_slice,
-        StreamHandle           stream
+        StreamHandle           stream,
+        DevicePtr              d_sample_params_or_null = 0ULL
     ) const;
 
     // 4. Gated DeltaNet (Recurrent Decode Step + Chunk-64 WY Prefill)
@@ -324,6 +370,8 @@ private:
     DevicePtr d_g_log_    = 0ULL;
     DevicePtr d_beta_     = 0ULL;
     DevicePtr d_q_rot_    = 0ULL;
+
+    std::function<void()> on_scratch_realloc_;
 };
 
 } // namespace orbiq::cuda

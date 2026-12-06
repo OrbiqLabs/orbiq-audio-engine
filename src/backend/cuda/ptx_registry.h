@@ -4,12 +4,26 @@
 #include "backend/cuda/cuda_driver.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
 
 namespace orbiq::cuda {
+
+struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+    size_t operator()(const std::string& s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+    size_t operator()(const char* s) const noexcept {
+        return std::hash<std::string_view>{}(s);
+    }
+};
 
 struct KernelAttributes {
     std::string name;
@@ -70,11 +84,11 @@ public:
     ) const;
 
 private:
-    const CudaDriver*                              driver_ = nullptr;
-    std::vector<ModuleHandle>                      modules_;
-    std::unordered_map<std::string, FunctionHandle> funcs_;
-    std::unordered_map<std::string, size_t>        attr_index_;
-    std::vector<KernelAttributes>                  attrs_;
+    const CudaDriver* driver_ = nullptr;
+    std::vector<ModuleHandle> modules_;
+    std::unordered_map<std::string, FunctionHandle, TransparentStringHash, std::equal_to<>> funcs_;
+    std::unordered_map<std::string, size_t, TransparentStringHash, std::equal_to<>>         attr_index_;
+    std::vector<KernelAttributes> attrs_;
 };
 
 } // namespace orbiq::cuda

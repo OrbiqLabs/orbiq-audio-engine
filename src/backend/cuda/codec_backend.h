@@ -134,7 +134,8 @@ public:
         uint32_t        inter_stride,
         uint64_t        rht_seed,
         omoe_rht_mode_t rht_mode,
-        StreamHandle    stream
+        StreamHandle    stream,
+        uint32_t        num_experts = 256u
     ) = 0;
 
     // GPU row-major `.omoe` payload -> 32-row coalesced `uint4` warp-tile layout.
@@ -231,7 +232,8 @@ public:
         uint32_t              inter_stride,
         uint32_t              in_dim,
         const CodecLutDevice& lut,
-        StreamHandle          stream
+        StreamHandle          stream,
+        uint32_t              num_experts = 256u
     ) = 0;
 
     // Device-driven MoE down-projection + weighted top-k reduction into `y_out_f32[batch, out_dim]`.
@@ -253,7 +255,8 @@ public:
         uint32_t              out_dim,
         uint32_t              inter_stride,
         const CodecLutDevice& lut,
-        StreamHandle          stream
+        StreamHandle          stream,
+        uint32_t              num_experts = 256u
     ) = 0;
 };
 

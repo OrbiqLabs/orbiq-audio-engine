@@ -172,7 +172,8 @@ void moe_gu_##SUFFIX##_dev( \
     u32 top_k, \
     u32 inter_stride, \
     u32 in_dim, \
-    float gamma \
+    float gamma, \
+    u32 num_experts \
 ) { \
     __shared__ i32 s_x[4][64]; \
     __shared__ float s_rg[4][32], s_ru[4][32]; \
@@ -182,7 +183,7 @@ void moe_gu_##SUFFIX##_dev( \
     if (slot >= total_slots || mt >= ((inter_stride + 31u) >> 5u)) return; \
     const u32 row = mt * 32u + lane; \
     const i32 eid = d_topk_ids[slot]; \
-    if (eid < 0) { \
+    if (eid < 0 || (u32)eid >= num_experts) { \
         if (wid == 0u && row < inter_stride) h_out[(size_t)slot * inter_stride + row] = 0.0f; \
         return; \
     } \
@@ -269,7 +270,8 @@ void moe_dn_##SUFFIX##_dev( \
     u32 top_k, \
     u32 out_dim, \
     u32 inter_stride, \
-    float gamma \
+    float gamma, \
+    u32 num_experts \
 ) { \
     __shared__ i32 s_h[8][64]; \
     __shared__ float s_red[8][32]; \
@@ -283,7 +285,7 @@ void moe_dn_##SUFFIX##_dev( \
     for (u32 a = wid; a < top_k; a += 8u) { \
         const u32 slot = b_idx * top_k + a; \
         const i32 eid = d_topk_ids[slot]; \
-        if (eid < 0) continue; \
+        if (eid < 0 || (u32)eid >= num_experts) continue; \
         const DeviceExpertSlotDev exp = d_layer_table[eid]; \
         if (exp.n_active == 0u || exp.down_padded_k == 0u || exp.dw == 0ULL || exp.ds == 0ULL) continue; \
         const u32 dk = (exp.down_padded_k < inter_stride) ? exp.down_padded_k : inter_stride; \
@@ -377,10 +379,23 @@ void gemm_dense_alu_f12(
         }
         if (tid < 8u) {
             const u32 tok = n_base + tid;
-            s_xsc[tid]  = (tok < n_tokens) ? x_sc[(size_t)tok * n_b256 + b] : 0.0f;
-            s_xsum[tid] = (tok < n_tokens && x_sum != nullptr) ? x_sum[(size_t)tok * n_b256 + b] : 0;
+            s_xsc[tid] = (tok < n_tokens) ? x_sc[(size_t)tok * n_b256 + b] : 0.0f;
+            if (x_sum != nullptr) {
+                s_xsum[tid] = (tok < n_tokens) ? x_sum[(size_t)tok * n_b256 + b] : 0;
+            }
         }
         __syncthreads();
+        if (x_sum == nullptr) {
+            const u32 t0 = wid * 2u;
+            const u32 t1 = t0 + 1u;
+            const i32 sum0 = compute_block_sum_warp(s_x[lane][t0], s_x[32u + lane][t0]);
+            const i32 sum1 = compute_block_sum_warp(s_x[lane][t1], s_x[32u + lane][t1]);
+            if (lane == 0u) {
+                s_xsum[t0] = (n_base + t0 < n_tokens) ? sum0 : 0;
+                s_xsum[t1] = (n_base + t1 < n_tokens) ? sum1 : 0;
+            }
+            __syncthreads();
+        }
 
         if (active) {
             const size_t tile_idx = (size_t)mt * n_b256 + b;
@@ -524,10 +539,23 @@ void gemm_dense_alu_generic(
         }
         if (tid < 8u) {
             const u32 tok = n_base + tid;
-            s_xsc[tid]  = (tok < n_tokens) ? x_sc[(size_t)tok * n_b256 + b] : 0.0f;
-            s_xsum[tid] = (tok < n_tokens && x_sum != nullptr) ? x_sum[(size_t)tok * n_b256 + b] : 0;
+            s_xsc[tid] = (tok < n_tokens) ? x_sc[(size_t)tok * n_b256 + b] : 0.0f;
+            if (x_sum != nullptr) {
+                s_xsum[tid] = (tok < n_tokens) ? x_sum[(size_t)tok * n_b256 + b] : 0;
+            }
         }
         __syncthreads();
+        if (x_sum == nullptr) {
+            const u32 t0 = wid * 2u;
+            const u32 t1 = t0 + 1u;
+            const i32 sum0 = compute_block_sum_warp(s_x[lane][t0], s_x[32u + lane][t0]);
+            const i32 sum1 = compute_block_sum_warp(s_x[lane][t1], s_x[32u + lane][t1]);
+            if (lane == 0u) {
+                s_xsum[t0] = (n_base + t0 < n_tokens) ? sum0 : 0;
+                s_xsum[t1] = (n_base + t1 < n_tokens) ? sum1 : 0;
+            }
+            __syncthreads();
+        }
 
         if (active) {
             const size_t tile_idx = (size_t)mt * n_b256 + b;
@@ -582,7 +610,8 @@ void moe_gu_alu_generic_dev(
     u32 tr_mask,
     u32 fold_sh,
     u32 use_f12,
-    u32 is_ih4
+    u32 is_ih4,
+    u32 num_experts
 ) {
     __shared__ i32 s_x[8][64];
     __shared__ float s_rg[8][32], s_ru[8][32];
@@ -592,7 +621,7 @@ void moe_gu_alu_generic_dev(
     if (slot >= total_slots || mt >= ((inter_stride + 31u) >> 5u)) return;
     const u32 row = mt * 32u + lane;
     const i32 eid = d_topk_ids[slot];
-    if (eid < 0) {
+    if (eid < 0 || (u32)eid >= num_experts) {
         if (wid == 0u && row < inter_stride) h_out[(size_t)slot * inter_stride + row] = 0.0f;
         return;
     }
@@ -683,7 +712,8 @@ void moe_dn_alu_generic_dev(
     u32 tr_mask,
     u32 fold_sh,
     u32 use_f12,
-    u32 is_ih4
+    u32 is_ih4,
+    u32 num_experts
 ) {
     __shared__ i32 s_h[8][64];
     __shared__ float s_red[8][32];
@@ -699,7 +729,7 @@ void moe_dn_alu_generic_dev(
     for (u32 a = wid; a < top_k; a += 8u) {
         const u32 slot = b_idx * top_k + a;
         const i32 eid = d_topk_ids[slot];
-        if (eid < 0) continue;
+        if (eid < 0 || (u32)eid >= num_experts) continue;
         const DeviceExpertSlotDev exp = d_layer_table[eid];
         if (exp.n_active == 0u || exp.down_padded_k == 0u || exp.dw == 0ULL || exp.ds == 0ULL) continue;
         const u32 dk = (exp.down_padded_k < inter_stride) ? exp.down_padded_k : inter_stride;

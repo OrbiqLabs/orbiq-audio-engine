@@ -218,7 +218,7 @@ orbiq_status_t PtxKernelRegistry::load_all(
 }
 
 FunctionHandle PtxKernelRegistry::get_func(std::string_view name) const noexcept {
-    auto it = funcs_.find(std::string(name));
+    auto it = funcs_.find(name);
     return (it == funcs_.end()) ? nullptr : it->second;
 }
 
@@ -227,7 +227,7 @@ bool PtxKernelRegistry::has_func(std::string_view name) const noexcept {
 }
 
 const KernelAttributes* PtxKernelRegistry::get_attributes(std::string_view name) const noexcept {
-    auto it = attr_index_.find(std::string(name));
+    auto it = attr_index_.find(name);
     if (it == attr_index_.end()) return nullptr;
     return &attrs_[it->second];
 }

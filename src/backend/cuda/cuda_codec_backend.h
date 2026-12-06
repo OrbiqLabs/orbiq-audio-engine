@@ -6,6 +6,7 @@
 #include "backend/cuda/ptx_registry.h"
 
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace orbiq::cuda {
@@ -30,6 +31,12 @@ public:
     // Pre-allocate internal reusable activation scratch buffers before CUDA Graph capture
     // so `dense_gemv`, `dense_gemm`, and `rht_inverse` (K > 4096) perform 0 `cuMemAlloc` calls.
     orbiq_status_t reserve_scratch(uint32_t max_tokens, uint32_t max_k);
+
+    // Registers a callback fired whenever any internal scratch buffer reallocates (e.g. to
+    // invalidate cached CUDA Graphs whose captured device pointers would otherwise dangle).
+    void set_scratch_realloc_callback(std::function<void()> cb) {
+        on_scratch_realloc_ = std::move(cb);
+    }
 
     const std::string& last_error() const noexcept { return last_error_; }
 
@@ -79,7 +86,8 @@ public:
         uint32_t        inter_stride,
         uint64_t        rht_seed,
         omoe_rht_mode_t rht_mode,
-        StreamHandle    stream
+        StreamHandle    stream,
+        uint32_t        num_experts = 256u
     ) override;
 
     orbiq_status_t repack_tiles(
@@ -163,7 +171,8 @@ public:
         uint32_t              inter_stride,
         uint32_t              in_dim,
         const CodecLutDevice& lut,
-        StreamHandle          stream
+        StreamHandle          stream,
+        uint32_t              num_experts = 256u
     ) override;
 
     orbiq_status_t moe_down_reduce_dev(
@@ -180,7 +189,8 @@ public:
         uint32_t              out_dim,
         uint32_t              inter_stride,
         const CodecLutDevice& lut,
-        StreamHandle          stream
+        StreamHandle          stream,
+        uint32_t              num_experts = 256u
     ) override;
 
     // Pre-rotated / pre-quantized direct dispatch helpers (avoids duplicate RHT on shared inputs).
@@ -337,10 +347,11 @@ private:
     mutable std::string      last_error_;
 
     // Reusable CUDA-Graph-safe scratch arena for external RHT / INT8 activation prep.
-    DeviceBuffer scratch_rot_f32_;
-    DeviceBuffer scratch_xi8_;
-    DeviceBuffer scratch_xsc_;
-    DeviceBuffer scratch_xsum_;
+    DeviceBuffer          scratch_rot_f32_;
+    DeviceBuffer          scratch_xi8_;
+    DeviceBuffer          scratch_xsc_;
+    DeviceBuffer          scratch_xsum_;
+    std::function<void()> on_scratch_realloc_;
 
     orbiq_status_t ensure_scratch_f32(size_t num_floats);
     orbiq_status_t ensure_scratch_q2(size_t rows, uint32_t K);
