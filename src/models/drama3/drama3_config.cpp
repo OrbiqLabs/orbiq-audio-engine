@@ -50,8 +50,17 @@ std::string canonicalize_recipe_name(std::string_view raw) {
     return std::string(raw);
 }
 
+fs::path utf8_path(std::string_view p) {
+    return fs::path(std::u8string_view(reinterpret_cast<const char8_t*>(p.data()), p.size()));
+}
+
+std::string path_to_utf8(const fs::path& p) {
+    const std::u8string u8 = p.u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
 bool read_file_text(const std::string& path, std::string& out) {
-    std::ifstream ifs(path, std::ios::binary);
+    std::ifstream ifs(utf8_path(path), std::ios::binary);
     if (!ifs) return false;
     std::ostringstream oss;
     oss << ifs.rdbuf();
@@ -76,7 +85,7 @@ orbiq_status_t Drama3Config::resolve_paths(
     split_quant_spec(bundle_or_omoe_path, base_path, quant_tag);
 
     std::error_code ec;
-    const fs::path p(base_path);
+    const fs::path p = utf8_path(base_path);
     if (!fs::exists(p, ec)) {
         set_err(err_out, "Drama3Config: path does not exist: " + base_path);
         return ORBIQ_ERR_NOT_FOUND;
@@ -88,7 +97,7 @@ orbiq_status_t Drama3Config::resolve_paths(
         dir = p;
         std::vector<fs::path> omoe_files;
         for (const auto& entry : fs::directory_iterator(dir, ec)) {
-            if (entry.is_regular_file(ec) && ends_with_ci(entry.path().filename().string(), ".omoe")) {
+            if (entry.is_regular_file(ec) && ends_with_ci(path_to_utf8(entry.path().filename()), ".omoe")) {
                 omoe_files.push_back(entry.path());
             }
         }
@@ -97,8 +106,8 @@ orbiq_status_t Drama3Config::resolve_paths(
         if (!quant_tag.empty()) {
             const std::string q_low = to_lower_ascii(quant_tag);
             for (const auto& cand : omoe_files) {
-                const std::string fname = to_lower_ascii(cand.filename().string());
-                const std::string stem  = to_lower_ascii(cand.stem().string());
+                const std::string fname = to_lower_ascii(path_to_utf8(cand.filename()));
+                const std::string stem  = to_lower_ascii(path_to_utf8(cand.stem()));
                 if (fname == q_low || stem == q_low ||
                     ends_with_ci(stem, "-" + q_low) || ends_with_ci(stem, "_" + q_low)) {
                     omoe = cand;
@@ -109,9 +118,9 @@ orbiq_status_t Drama3Config::resolve_paths(
                 std::string avail;
                 for (size_t i = 0u; i < omoe_files.size(); ++i) {
                     if (i > 0u) avail += ", ";
-                    avail += omoe_files[i].filename().string();
+                    avail += path_to_utf8(omoe_files[i].filename());
                 }
-                set_err(err_out, "Drama3Config: quant '" + quant_tag + "' not found in " + dir.string() +
+                set_err(err_out, "Drama3Config: quant '" + quant_tag + "' not found in " + path_to_utf8(dir) +
                                  (avail.empty() ? " (no .omoe files)" : (" (available: " + avail + ")")));
                 return ORBIQ_ERR_NOT_FOUND;
             }
@@ -122,15 +131,15 @@ orbiq_status_t Drama3Config::resolve_paths(
             } else if (omoe_files.size() == 1u) {
                 omoe = omoe_files[0];
             } else if (omoe_files.empty()) {
-                set_err(err_out, "Drama3Config: no .omoe file found inside bundle directory: " + dir.string());
+                set_err(err_out, "Drama3Config: no .omoe file found inside bundle directory: " + path_to_utf8(dir));
                 return ORBIQ_ERR_NOT_FOUND;
             } else {
                 std::string avail;
                 for (size_t i = 0u; i < omoe_files.size(); ++i) {
                     if (i > 0u) avail += ", ";
-                    avail += omoe_files[i].filename().string();
+                    avail += path_to_utf8(omoe_files[i].filename());
                 }
-                set_err(err_out, "Drama3Config: multiple .omoe quants found in " + dir.string() +
+                set_err(err_out, "Drama3Config: multiple .omoe quants found in " + path_to_utf8(dir) +
                                  " (" + avail + "); pass an explicit .omoe path or <dir>:<QUANT>");
                 return ORBIQ_ERR_INVALID_ARG;
             }
@@ -143,18 +152,18 @@ orbiq_status_t Drama3Config::resolve_paths(
         return ORBIQ_ERR_INVALID_ARG;
     }
 
-    out.bundle_dir = dir.string();
-    out.omoe_path  = omoe.string();
+    out.bundle_dir = path_to_utf8(dir);
+    out.omoe_path  = path_to_utf8(omoe);
 
     const fs::path cfg_p = dir / "config.json";
-    if (fs::is_regular_file(cfg_p, ec)) out.config_path = cfg_p.string();
+    if (fs::is_regular_file(cfg_p, ec)) out.config_path = path_to_utf8(cfg_p);
 
     const fs::path tok_p = dir / "tokenizer.json";
-    if (fs::is_regular_file(tok_p, ec)) out.tokenizer_path = tok_p.string();
+    if (fs::is_regular_file(tok_p, ec)) out.tokenizer_path = path_to_utf8(tok_p);
 
     const fs::path dac_p = dir / "codec.pth";
     if (fs::is_regular_file(dac_p, ec)) {
-        out.codec_path      = dac_p.string();
+        out.codec_path      = path_to_utf8(dac_p);
         out.has_audio_codec = true;
     } else {
         out.codec_path.clear();

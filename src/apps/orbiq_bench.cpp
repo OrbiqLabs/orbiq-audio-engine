@@ -235,9 +235,14 @@ std::string resolve_omoe_file(const std::string& path_utf8, bool& has_codec_pth)
             if (q == "Q2_PRO") q = "OQ2_M";
             else if (q == "Q4_STUDIO") q = "OQ4_L";
             for (const auto& fp : omoe_files) {
+                const std::string fname = to_upper(to_utf8(fp.filename()));
                 std::string stem = to_upper(to_utf8(fp.stem()));
                 std::replace(stem.begin(), stem.end(), '-', '_');
-                if (stem == q || stem.find("_" + q) != std::string::npos || stem.find(q) != std::string::npos) {
+                const bool exact_suffix =
+                    (stem.size() > q.size() &&
+                     stem[stem.size() - q.size() - 1u] == '_' &&
+                     stem.compare(stem.size() - q.size(), q.size(), q) == 0);
+                if (fname == q || stem == q || exact_suffix) {
                     return to_utf8(fp);
                 }
             }
@@ -345,21 +350,39 @@ orbiq_status_t run_tensor_family_microbench(
         st = raw_s.copy_from_host(tv->scales.data, tv->scales.size);
         if (st != ORBIQ_OK) { err_out = driver.last_error(); return st; }
 
+        const uint64_t m_tiles = (static_cast<uint64_t>(M) + 31ULL) / 32ULL;
+        const size_t tiled_w_bytes = (tv->codec_id == OMOE_CODEC_RAW)
+            ? tv->payload.size
+            : static_cast<size_t>(
+                  m_tiles * 32ULL * ((tv->codec_id == OMOE_CODEC_Q4_KWT_L16) ? (K / 8ULL) : (K / 16ULL)) * 4ULL);
+        const size_t tiled_s_bytes = (tv->codec_id == OMOE_CODEC_Q4_KWT_L16)
+            ? static_cast<size_t>(m_tiles * (K / 256ULL) * 32ULL * sizeof(uint16_t))
+            : ((tv->codec_id == OMOE_CODEC_Q2_IHT_F12)
+                   ? std::max<size_t>(tv->scales.size, static_cast<size_t>(m_tiles * 32ULL * sizeof(uint16_t)))
+                   : tv->scales.size);
+
         RepackedTensorSlot slot{};
         slot.rht_seed = tv->rht_seed;
         slot.rht_mode = tv->rht_mode;
-        slot.weight_bytes = tv->payload.size + tv->scales.size;
+        slot.weight_bytes = tiled_w_bytes + tiled_s_bytes;
 
-        st = slot.w_tiles.allocate(driver, tv->payload.size);
+        st = slot.w_tiles.allocate(driver, tiled_w_bytes);
         if (st != ORBIQ_OK) { err_out = driver.last_error(); return st; }
         st = backend.repack_tiles(tv->codec_id, raw_w.ptr(), slot.w_tiles.ptr(), M, K, stream.handle());
         if (st != ORBIQ_OK) { err_out = backend.last_error(); return st; }
 
         if (tv->codec_id == OMOE_CODEC_Q4_KWT_L16) {
-            st = slot.scales.allocate(driver, tv->scales.size);
+            st = slot.scales.allocate(driver, tiled_s_bytes);
             if (st != ORBIQ_OK) { err_out = driver.last_error(); return st; }
             st = backend.repack_q4_scales(raw_s.ptr(), slot.scales.ptr(), M, K, stream.handle());
             if (st != ORBIQ_OK) { err_out = backend.last_error(); return st; }
+        } else if (tiled_s_bytes > tv->scales.size) {
+            st = slot.scales.allocate(driver, tiled_s_bytes);
+            if (st != ORBIQ_OK) { err_out = driver.last_error(); return st; }
+            st = slot.scales.zero(stream.handle());
+            if (st != ORBIQ_OK) { err_out = driver.last_error(); return st; }
+            st = driver.memcpy_dtod_async(slot.scales.ptr(), raw_s.ptr(), tv->scales.size, stream.handle());
+            if (st != ORBIQ_OK) { err_out = driver.last_error(); return st; }
         } else {
             slot.scales = std::move(raw_s);
         }
@@ -614,7 +637,27 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (!quant_recipe.empty()) {
-        model_path += ":" + quant_recipe;
+        auto lower_ascii = [](std::string_view s) {
+            std::string out;
+            out.reserve(s.size());
+            for (unsigned char c : s) out.push_back(static_cast<char>(std::tolower(c)));
+            return out;
+        };
+        const size_t colon = model_path.rfind(':');
+        if (colon != std::string::npos && colon > 1u) {
+            const std::string tail = model_path.substr(colon + 1u);
+            if (!tail.empty() && tail.find('/') == std::string::npos && tail.find('\\') == std::string::npos) {
+                if (lower_ascii(tail) != lower_ascii(quant_recipe)) {
+                    std::cerr << "Error: conflicting quant specifiers: --model already specifies ':"
+                              << tail << "' while --quant specifies '" << quant_recipe << "'\n";
+                    return 2;
+                }
+            } else {
+                model_path += ":" + quant_recipe;
+            }
+        } else {
+            model_path += ":" + quant_recipe;
+        }
     }
 
     bool has_codec_pth = false;
@@ -629,13 +672,12 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (custom_warmup) {
-        if (mode == "micro") micro_warmup = custom_warmup_v;
-        else if (mode == "e2e") e2e_warmup = custom_warmup_v;
-        else { micro_warmup = custom_warmup_v; e2e_warmup = custom_warmup_v; }
+        if (run_micro) micro_warmup = custom_warmup_v;
+        if (run_e2e)   e2e_warmup   = custom_warmup_v;
     }
     if (custom_iters) {
-        if (mode == "micro" && !custom_micro_iters) micro_iters = custom_iters_v;
-        else if (!custom_e2e_iters) e2e_iters = custom_iters_v;
+        if (run_micro && !custom_micro_iters) micro_iters = custom_iters_v;
+        if (run_e2e   && !custom_e2e_iters)   e2e_iters   = custom_iters_v;
     }
 
     orbiq_model_info_t inspect_info{};

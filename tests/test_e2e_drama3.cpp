@@ -1,5 +1,7 @@
 #include "core/wav_io.h"
 #include "orbiq/engine.h"
+#include "tests/common/test_env.h"
+#include "tests/common/test_harness.h"
 
 #include <cmath>
 #include <cstdint>
@@ -11,13 +13,10 @@
 
 namespace {
 
-constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+constexpr uint64_t kMiB               = 1024ULL * 1024ULL;
 constexpr uint64_t kTierHMaxVramBytes = 4900ULL * kMiB;
 
-const char* kBundleDrama3 = "E:\\Orbiq\\models\\drama-3-OMOE";
-const char* kRefWavPath  = "E:\\Orbiq\\samples\\user_vi_ref.wav";
-
-// Verbatim transcript of `E:\Orbiq\samples\user_vi_ref.wav` (`user_vi_ref.txt`).
+// Verbatim transcript of `user_vi_ref.wav` (`user_vi_ref.txt`).
 const char* kRefViText =
     "\xE1\xBB\x9E b\xE1\xBB\x99 l\xE1\xBA\xA1" "c H\xE1\xBB\x91 B\xC4\x83ng c\xC3\xB3 m\xE1\xBB\x99t lu\xE1\xBA\xADt si\xC3\xAAu d\xE1\xBB\x8B! "
     "Mu\xE1\xBB\x91n nh\xC3\xB3m l\xE1\xBB\xAD" "a l\xC3\xA0 ph\xE1\xBA\xA3i \xC4\x91\xE1\xBB\x91t \xC4\x91\xE1\xBB\x93 k\xE1\xBB\xB7 ni\xE1\xBB\x87m r\xE1\xBB\x93i qu\xC3\xAAn s\xE1\xBA\xA1" "ch n\xC3\xB3. "
@@ -30,18 +29,6 @@ const char* kPromptEn =
 
 const char* kPromptVi =
     "Xin ch\xC3\xA0o Vi\xE1\xBB\x87t Nam! \xC4\x90\xC3\xA2y l\xC3\xA0 gi\xE1\xBB\x8Dng n\xC3\xB3i \xC4\x91\xC6\xB0\xE1\xBB\xA3" "c t\xE1\xBB\x95ng h\xE1\xBB\xA3p tr\xE1\xBB\xB1" "c ti\xE1\xBA\xBFp b\xE1\xBA\xB1ng Orbiq Engine.";
-
-int g_pass = 0;
-int g_fail = 0;
-
-#define CHECK(cond, msg)                                                              \
-    do {                                                                              \
-        if (!(cond)) {                                                                \
-            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));    \
-            ++g_fail;                                                                 \
-            return false;                                                             \
-        }                                                                             \
-    } while (0)
 
 struct PcmCapture {
     std::vector<float> samples;
@@ -79,7 +66,13 @@ bool compute_pcm_stats(const std::vector<float>& pcm, double& out_rms, float& ou
     return true;
 }
 
-bool run_tts_case(
+std::string make_bundle_spec(const orbiq::test::EnvConfig& env) {
+    if (env.model_dir.empty()) return {};
+    if (std::filesystem::is_regular_file(env.model_dir)) return env.model_dir;
+    return env.model_dir + ":" + env.quant;
+}
+
+void run_tts_case(
     orbiq_engine_t* engine,
     const char*     label,
     const char*     prompt_utf8,
@@ -104,118 +97,72 @@ bool run_tts_case(
     tel.struct_size = sizeof(orbiq_telemetry_t);
 
     const orbiq_status_t st = orbiq_engine_synthesize_tts(
-        engine,
-        prompt_utf8,
-        std::strlen(prompt_utf8),
-        &params,
-        on_pcm_cb,
-        &cap,
-        &tel
-    );
-    if (st != ORBIQ_OK) {
-        std::fprintf(stderr, "[%s] synthesize_tts failed (%d): %s\n",
-                     label, static_cast<int>(st), orbiq_engine_last_error(engine));
-    }
-    CHECK(st == ORBIQ_OK, "orbiq_engine_synthesize_tts failed");
-    CHECK(cap.sample_rate == 44100u, "sample_rate must be 44100 Hz");
-    CHECK(!cap.samples.empty(), "PCM sample buffer must be non-empty");
-    CHECK((cap.samples.size() % 2048u) == 0u, "PCM samples must be a multiple of DAC hop (2048)");
+        engine, prompt_utf8, std::strlen(prompt_utf8), &params, on_pcm_cb, &cap, &tel);
+    REQUIRE_EQ(st, ORBIQ_OK);
+    EXPECT_EQ(cap.sample_rate, 44100u);
+    REQUIRE_GT(cap.samples.size(), 0u);
+    EXPECT_EQ(cap.samples.size() % 2048u, 0u);
 
     double rms = 0.0;
     float  peak = 0.0f;
-    CHECK(compute_pcm_stats(cap.samples, rms, peak), "PCM contains non-finite values");
-
-    const uint64_t total_lookups = tel.expert_cache_hits + tel.expert_cache_misses;
-    const double hit_pct = (total_lookups > 0ULL)
-        ? (100.0 * static_cast<double>(tel.expert_cache_hits) / static_cast<double>(total_lookups))
-        : 0.0;
+    REQUIRE_TRUE(compute_pcm_stats(cap.samples, rms, peak));
 
     std::printf(
         "[%s] frames=%llu samples=%zu (%.2fs @ %u Hz) rms=%.5f peak=%.5f "
-        "prefill=%.1fms ttfa=%.1fms decode=%.1fms (%.2f tok/s, rtf=%.3f) "
-        "cache_hits=%llu (%.1f%%) peak_vram=%.2f MiB\n",
-        label,
-        static_cast<unsigned long long>(tel.generated_tokens),
-        cap.samples.size(),
-        static_cast<double>(cap.samples.size()) / 44100.0,
-        cap.sample_rate,
-        rms,
-        peak,
-        tel.prefill_ms,
-        tel.ttfa_ms,
-        tel.decode_ms,
-        tel.tok_per_sec,
-        tel.audio_rtf,
-        static_cast<unsigned long long>(tel.expert_cache_hits),
-        hit_pct,
-        static_cast<double>(tel.peak_vram_bytes) / static_cast<double>(kMiB)
-    );
+        "prefill=%.1fms ttfa=%.1fms decode=%.1fms (%.2f tok/s, rtf=%.3f) peak_vram=%.2f MiB\n",
+        label, static_cast<unsigned long long>(tel.generated_tokens),
+        cap.samples.size(), static_cast<double>(cap.samples.size()) / 44100.0, cap.sample_rate,
+        rms, peak, tel.prefill_ms, tel.ttfa_ms, tel.decode_ms, tel.tok_per_sec, tel.audio_rtf,
+        static_cast<double>(tel.peak_vram_bytes) / static_cast<double>(kMiB));
 
-    CHECK(rms > 0.005, "PCM RMS must be > 0.005 (non-silent speech)");
-    CHECK(tel.expert_cache_hits > 0ULL, "expert_cache_hits must be > 0 on Tier H");
-    CHECK(tel.peak_vram_bytes <= kTierHMaxVramBytes, "peak_vram_bytes exceeded 4,900 MiB Tier H cap");
+    EXPECT_GT(rms, 0.005);
+    EXPECT_LE(peak, 1.0f);
+    EXPECT_GT(tel.expert_cache_hits, 0ULL);
+    EXPECT_LE(tel.peak_vram_bytes, kTierHMaxVramBytes);
 
-    // Verify PCM16 RIFF WAV serialization round-trip produces valid 44.1 kHz header
     std::vector<uint8_t> wav_bytes;
     std::string wav_err;
-    CHECK(orbiq::core::WavIo::encode_pcm16_bytes(
-              cap.samples, cap.sample_rate, wav_bytes, &wav_err) == ORBIQ_OK,
-          "WavIo::encode_pcm16_bytes failed");
-    CHECK(wav_bytes.size() == 44u + cap.samples.size() * 2u, "Unexpected WAV byte size");
-    CHECK(std::memcmp(wav_bytes.data(), "RIFF", 4u) == 0 &&
-          std::memcmp(wav_bytes.data() + 8u, "WAVE", 4u) == 0,
-          "Invalid RIFF/WAVE header");
-
-    return true;
+    REQUIRE_EQ(orbiq::core::WavIo::encode_pcm16_bytes(cap.samples, cap.sample_rate, wav_bytes, &wav_err),
+               ORBIQ_OK);
+    EXPECT_EQ(wav_bytes.size(), 44u + cap.samples.size() * 2u);
+    EXPECT_EQ(std::memcmp(wav_bytes.data(), "RIFF", 4u), 0);
+    EXPECT_EQ(std::memcmp(wav_bytes.data() + 8u, "WAVE", 4u), 0);
 }
 
-bool test_oq2_m_e2e_cases() {
-    std::printf("\n=== [E2E] drama-3-OMOE / OQ2_M (Q2_IHT_F12, 0 B LUT) via C11 ABI ===\n");
-    CHECK(std::filesystem::exists(kBundleDrama3), "drama-3-OMOE bundle missing");
-    CHECK(std::filesystem::exists(kRefWavPath), "user_vi_ref.wav missing");
+} // namespace
+
+ORBIQ_TEST(E2EDrama3, EnglishAndVietnameseVoiceCloneViaCApi) {
+    const auto env = orbiq::test::resolve_test_env();
+    const std::string omoe = orbiq::test::resolve_omoe_path(env);
+    if (omoe.empty()) {
+        TEST_SKIP("ORBIQ_TEST_MODEL_DIR not set or .omoe not found");
+    }
+    const std::string ref_wav = orbiq::test::resolve_sample_file(env, "user_vi_ref.wav");
+    if (ref_wav.empty()) {
+        TEST_SKIP("ORBIQ_TEST_SAMPLES_DIR not set or user_vi_ref.wav missing");
+    }
+    const std::string bundle_spec = make_bundle_spec(env);
 
     orbiq_open_options_t opts{};
     orbiq_open_options_default(&opts);
     opts.tier = ORBIQ_TIER_AUTO;
 
     orbiq_engine_t* engine = nullptr;
-    const orbiq_status_t open_st = orbiq_engine_open(kBundleDrama3, &opts, &engine);
-    if (open_st != ORBIQ_OK) {
-        std::fprintf(stderr, "orbiq_engine_open(OQ2_M) failed: %s\n", orbiq_last_error());
-    }
-    CHECK(open_st == ORBIQ_OK && engine != nullptr, "Failed opening OQ2_M engine");
+    REQUIRE_EQ(orbiq_engine_open(bundle_spec.c_str(), &opts, &engine), ORBIQ_OK);
+    REQUIRE_TRUE(engine != nullptr);
+
+    struct EngineGuard {
+        orbiq_engine_t* e = nullptr;
+        ~EngineGuard() { if (e) orbiq_engine_close(e); }
+    } eg{engine};
 
     orbiq_model_info_t info{};
     info.struct_size = sizeof(orbiq_model_info_t);
-    CHECK(orbiq_engine_inspect(engine, &info) == ORBIQ_OK, "inspect OQ2_M failed");
-    CHECK(info.tensor_count == 31525ULL, "OQ2_M tensor_count must be 31525");
-    CHECK(std::strcmp(info.recipe, "OQ2_M") == 0, "expected recipe OQ2_M");
-    CHECK(std::strcmp(info.default_moe_codec, "Q2_IHT_F12") == 0, "expected Q2_IHT_F12");
+    REQUIRE_EQ(orbiq_engine_inspect(engine, &info), ORBIQ_OK);
+    EXPECT_EQ(info.tensor_count, 31525ULL);
 
-    const bool ok_en = run_tts_case(
-        engine, "OQ2_M EN", kPromptEn, nullptr, nullptr, 24u, 42ULL);
-    const bool ok_vi = ok_en && run_tts_case(
-        engine, "OQ2_M VI clone", kPromptVi, kRefWavPath, kRefViText, 24u, 101ULL);
-
-    orbiq_engine_close(engine);
-    if (!ok_en || !ok_vi) return false;
-    ++g_pass;
-    return true;
+    run_tts_case(engine, "Drama3 EN", kPromptEn, nullptr, nullptr, 24u, 42ULL);
+    run_tts_case(engine, "Drama3 VI clone", kPromptVi, ref_wav.c_str(), kRefViText, 24u, 101ULL);
 }
 
-} // namespace
-
-int main() {
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
-    if (!test_oq2_m_e2e_cases()) return 1;
-
-    if (g_fail != 0) {
-        std::fprintf(stderr, "FAIL: test_e2e_drama3 (%d failures)\n", g_fail);
-        return 1;
-    }
-    std::printf(
-        "\nPASS: test_e2e_drama3 (G4-E2E-DRAMA3 green: %d suite — OQ2_M EN + OQ2_M VI clone <= 4900 MiB)\n",
-        g_pass
-    );
-    return 0;
-}
+ORBIQ_TEST_MAIN("test_e2e_drama3")

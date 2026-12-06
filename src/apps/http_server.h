@@ -7,6 +7,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -16,11 +17,15 @@
 namespace orbiq::apps {
 
 struct HttpServerConfig {
-    std::string host            = "127.0.0.1";
-    uint16_t    port            = 8080u;                  // 0 = OS ephemeral port
-    std::string model_id;                                 // optional display ID override
-    size_t      max_body_bytes  = 32u * 1024u * 1024u;    // 32 MiB cap for base64 voice refs
-    uint32_t    read_timeout_ms = 30000u;
+    std::string host                   = "127.0.0.1";
+    uint16_t    port                   = 8080u;                  // 0 = OS ephemeral port
+    std::string model_id;                                        // optional display ID override
+    size_t      max_body_bytes         = 32u * 1024u * 1024u;    // 32 MiB cap for base64 voice refs
+    uint32_t    read_timeout_ms        = 30000u;                 // total wall-clock request read deadline
+    uint32_t    max_workers            = 16u;                    // fixed worker thread pool size
+    uint32_t    max_queued_conns       = 64u;                    // bounded pending connection queue (503 on overflow)
+    uint32_t    stream_queue_chunks    = 64u;                    // bounded per-stream PCM chunk queue
+    uint32_t    stream_send_timeout_ms = 5000u;                  // slow-client send / backpressure timeout
 };
 
 // Lightweight zero-dependency HTTP/1.1 server (WinSock2 / POSIX) exposing:
@@ -55,21 +60,22 @@ private:
     orbiq_engine_t*  engine_ = nullptr;
     HttpServerConfig cfg_;
 
-    std::atomic<bool>     running_{false};
-    std::atomic<bool>     stop_requested_{false};
-    std::atomic<uint16_t> bound_port_{0u};
+    std::atomic<bool>         running_{false};
+    std::atomic<bool>         stop_requested_{false};
+    std::atomic<uint16_t>     bound_port_{0u};
     std::atomic<SocketHandle> listen_sock_{kInvalidSocket};
 
-    std::thread accept_thread_;
+    std::thread              accept_thread_;
+    std::vector<std::thread> workers_;
 
-    mutable std::mutex      clients_mu_;
-    std::condition_variable clients_cv_;
+    mutable std::mutex        clients_mu_;
+    std::condition_variable   queue_cv_;
+    std::deque<SocketHandle>  conn_queue_;
     std::vector<SocketHandle> active_client_socks_;
-    size_t                    active_workers_ = 0u;
 
     void accept_loop();
+    void worker_loop();
     void handle_client(SocketHandle client_sock);
-    void register_client(SocketHandle sock);
     void unregister_client(SocketHandle sock);
 
     void handle_health(SocketHandle sock);

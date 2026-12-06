@@ -396,7 +396,21 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (!quant_tag.empty()) {
-        model_path += ":" + quant_tag;
+        const size_t colon = model_path.rfind(':');
+        if (colon != std::string::npos && colon > 1u) {
+            const std::string tail = model_path.substr(colon + 1u);
+            if (!tail.empty() && tail.find('/') == std::string::npos && tail.find('\\') == std::string::npos) {
+                if (to_lower_ascii(tail) != to_lower_ascii(quant_tag)) {
+                    std::cerr << "Error: conflicting quant specifiers: --model already specifies ':"
+                              << tail << "' while --quant specifies '" << quant_tag << "'\n";
+                    return 2;
+                }
+            } else {
+                model_path += ":" + quant_tag;
+            }
+        } else {
+            model_path += ":" + quant_tag;
+        }
     }
 
     if (mode == Mode::Inspect) {

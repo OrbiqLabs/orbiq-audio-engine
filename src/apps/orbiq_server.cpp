@@ -219,7 +219,27 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (!quant_recipe.empty()) {
-        model_path += ":" + quant_recipe;
+        auto lower_ascii = [](std::string_view s) {
+            std::string out;
+            out.reserve(s.size());
+            for (unsigned char c : s) out.push_back(static_cast<char>(std::tolower(c)));
+            return out;
+        };
+        const size_t colon = model_path.rfind(':');
+        if (colon != std::string::npos && colon > 1u) {
+            const std::string tail = model_path.substr(colon + 1u);
+            if (!tail.empty() && tail.find('/') == std::string::npos && tail.find('\\') == std::string::npos) {
+                if (lower_ascii(tail) != lower_ascii(quant_recipe)) {
+                    std::cerr << "Error: conflicting quant specifiers: --model already specifies ':"
+                              << tail << "' while --quant specifies '" << quant_recipe << "'\n";
+                    return 2;
+                }
+            } else {
+                model_path += ":" + quant_recipe;
+            }
+        } else {
+            model_path += ":" + quant_recipe;
+        }
     }
 
     orbiq_engine_t* engine = nullptr;

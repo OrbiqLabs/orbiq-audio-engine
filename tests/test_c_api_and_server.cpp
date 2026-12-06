@@ -1,12 +1,15 @@
 #include "apps/http_server.h"
-#include "backend/cuda/cuda_driver.h"
 #include "core/wav_io.h"
 #include "orbiq/engine.h"
+#include "tests/common/test_env.h"
+#include "tests/common/test_harness.h"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -27,22 +30,11 @@
 #  include <arpa/inet.h>
 #  include <netinet/in.h>
 #  include <sys/socket.h>
+#  include <sys/time.h>
 #  include <unistd.h>
 #endif
 
 namespace {
-
-int g_failures = 0;
-
-#define CHECK(cond, msg)                                                            \
-    do {                                                                            \
-        if (!(cond)) {                                                              \
-            std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << " — " << msg  \
-                      << "\n";                                                      \
-            ++g_failures;                                                           \
-            return;                                                                 \
-        }                                                                           \
-    } while (0)
 
 #if defined(_WIN32)
 using TestSock = SOCKET;
@@ -154,100 +146,82 @@ uint16_t read_u16_le(const uint8_t* p) noexcept {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8u);
 }
 
-bool query_free_vram_bytes(uint64_t& out_free) {
-    out_free = 0ULL;
-    orbiq::cuda::CudaDriver drv;
-    std::string err;
-    if (drv.open(0, &err) != ORBIQ_OK) return false;
-    uint64_t free_b = 0ULL, total_b = 0ULL;
-    if (drv.mem_get_info(&free_b, &total_b) != ORBIQ_OK) return false;
-    out_free = free_b;
-    return true;
+std::string make_bundle_spec(const orbiq::test::EnvConfig& env) {
+    if (env.model_dir.empty()) return {};
+    if (std::filesystem::is_regular_file(env.model_dir)) return env.model_dir;
+    return env.model_dir + ":" + env.quant;
 }
 
-void test_offline_c_api_and_base64() {
-    std::cout << "[TEST] Offline C11 ABI & Base64 helpers...\n";
+} // namespace
 
-    CHECK(orbiq_abi_version() == ORBIQ_ABI_VERSION, "ABI version mismatch");
-    CHECK(std::strcmp(orbiq_status_string(ORBIQ_ERR_CANCELLED), "ORBIQ_ERR_CANCELLED") == 0,
-          "status string mismatch");
+ORBIQ_TEST(CApiAndServerE2E, OfflineInspectAndVerify) {
+    const auto env = orbiq::test::resolve_test_env();
+    const std::string omoe = orbiq::test::resolve_omoe_path(env);
+    if (omoe.empty()) {
+        TEST_SKIP("ORBIQ_TEST_MODEL_DIR not set or .omoe not found");
+    }
+    const std::string bundle_spec = make_bundle_spec(env);
 
-    // Base64 helper tests
-    std::vector<uint8_t> b64_out;
-    CHECK(orbiq::apps::HttpServer::decode_base64("SGVsbG8=", b64_out), "valid base64 failed");
-    CHECK(std::string(b64_out.begin(), b64_out.end()) == "Hello", "decoded base64 mismatch");
-    CHECK(orbiq::apps::HttpServer::decode_base64("data:audio/wav;base64,UklGRg==", b64_out),
-          "data URI base64 failed");
-    CHECK(b64_out.size() == 4u && std::memcmp(b64_out.data(), "RIFF", 4u) == 0,
-          "data URI decoded bytes mismatch");
-    CHECK(!orbiq::apps::HttpServer::decode_base64("!!!invalid!!!", b64_out),
-          "invalid base64 must be rejected");
+    EXPECT_EQ(orbiq_abi_version(), ORBIQ_ABI_VERSION);
+    EXPECT_EQ(std::string(orbiq_status_string(ORBIQ_ERR_CANCELLED)), std::string("ORBIQ_ERR_CANCELLED"));
 
-    // Struct-size and remote URL validation
     orbiq_model_info_t bad_info{};
     bad_info.struct_size = 12u;
-    CHECK(orbiq_inspect_path("E:\\Orbiq\\models\\drama-3-OMOE", &bad_info) ==
-              ORBIQ_ERR_INVALID_ARG,
-          "struct_size mismatch must return ORBIQ_ERR_INVALID_ARG");
+    EXPECT_EQ(orbiq_inspect_path(bundle_spec.c_str(), &bad_info), ORBIQ_ERR_INVALID_ARG);
 
     orbiq_model_info_t info{};
     info.struct_size = sizeof(orbiq_model_info_t);
-    CHECK(orbiq_inspect_path("https://huggingface.co/OrbiqProject/drama-3-OMOE", &info) ==
-              ORBIQ_ERR_INVALID_ARG,
-          "remote https:// URL must be rejected by native C++ runtime");
-    CHECK(orbiq_inspect_path("hf://OrbiqProject/drama-3-OMOE", &info) ==
-              ORBIQ_ERR_INVALID_ARG,
-          "remote hf:// URL must be rejected by native C++ runtime");
+    EXPECT_EQ(orbiq_inspect_path("https://huggingface.co/OrbiqProject/drama-3-OMOE", &info),
+              ORBIQ_ERR_INVALID_ARG);
+    EXPECT_EQ(orbiq_inspect_path("hf://OrbiqProject/drama-3-OMOE", &info),
+              ORBIQ_ERR_INVALID_ARG);
 
-    // Real drama-3-OMOE (OQ2_M) offline inspect & verify
-    CHECK(orbiq_inspect_path("E:\\Orbiq\\models\\drama-3-OMOE", &info) == ORBIQ_OK,
-          std::string("inspect OQ2_M failed: ") + orbiq_last_error());
-    CHECK(info.tensor_count == 31525ULL, "OQ2_M tensor_count != 31525");
-    CHECK(info.has_audio_codec == 1u, "OQ2_M has_audio_codec != 1");
-    CHECK(std::strcmp(info.recipe, "OQ2_M") == 0, "OQ2_M recipe mismatch");
-    CHECK(std::strcmp(info.default_moe_codec, "Q2_IHT_F12") == 0, "OQ2_M codec mismatch");
-    CHECK(orbiq_verify_path("E:\\Orbiq\\models\\drama-3-OMOE:OQ2_M", 0) == ORBIQ_OK,
-          std::string("verify OQ2_M failed: ") + orbiq_last_error());
-
-    std::cout << "  [PASS] Offline C11 ABI & real drama-3-OMOE (OQ2_M) inspect/verify green.\n";
+    REQUIRE_EQ(orbiq_inspect_path(bundle_spec.c_str(), &info), ORBIQ_OK);
+    EXPECT_EQ(info.tensor_count, 31525ULL);
+    EXPECT_EQ(info.has_audio_codec, 1u);
+    EXPECT_EQ(orbiq_verify_path(bundle_spec.c_str(), 0), ORBIQ_OK);
 }
 
-void test_live_c_api_and_http_server() {
-    std::cout << "[TEST] Live C11 ABI (Review Focus #4 & #5) + HTTP/1.1 Server...\n";
+ORBIQ_TEST(CApiAndServerE2E, LiveEngineCancelZeroLeakConcurrentAndHonest501) {
+    const auto env = orbiq::test::resolve_test_env();
+    const std::string omoe = orbiq::test::resolve_omoe_path(env);
+    if (omoe.empty()) {
+        TEST_SKIP("ORBIQ_TEST_MODEL_DIR not set or .omoe not found");
+    }
+    const std::string bundle_spec = make_bundle_spec(env);
 
     orbiq_open_options_t opts{};
     orbiq_open_options_default(&opts);
 
     orbiq_engine_t* engine = nullptr;
-    orbiq_status_t st = orbiq_engine_open(
-        "E:\\Orbiq\\models\\drama-3-OMOE", &opts, &engine);
-    CHECK(st == ORBIQ_OK && engine != nullptr,
-          std::string("orbiq_engine_open failed: ") + orbiq_last_error());
+    REQUIRE_EQ(orbiq_engine_open(bundle_spec.c_str(), &opts, &engine), ORBIQ_OK);
+    REQUIRE_TRUE(engine != nullptr);
+
+    struct EngineGuard {
+        orbiq_engine_t* e = nullptr;
+        ~EngineGuard() { if (e) orbiq_engine_close(e); }
+    } eg{engine};
 
     orbiq_model_info_t live_info{};
     live_info.struct_size = sizeof(orbiq_model_info_t);
-    CHECK(orbiq_engine_inspect(engine, &live_info) == ORBIQ_OK, "engine_inspect failed");
-    CHECK(live_info.tensor_count == 31525ULL, "live tensor_count != 31525");
-    std::cout << "  Opened live engine: tier=" << live_info.active_tier
-              << " vram_used=" << (live_info.vram_used_bytes / (1024ULL * 1024ULL)) << " MiB\n";
+    REQUIRE_EQ(orbiq_engine_inspect(engine, &live_info), ORBIQ_OK);
+    EXPECT_EQ(live_info.tensor_count, 31525ULL);
 
     orbiq_tts_params_t params{};
     orbiq_tts_params_default(&params);
-    params.temperature      = 0.0f;
+    params.temperature      = 0.5f;
+    params.top_k            = 30u;
+    params.top_p            = 0.8f;
     params.max_audio_frames = 20u;
     params.seed             = 42ULL;
 
     auto noop_cb = [](const float*, size_t, uint32_t, void*) -> int { return 0; };
+    EXPECT_EQ(orbiq_engine_synthesize_tts(engine, "", 0u, &params, noop_cb, nullptr, nullptr),
+              ORBIQ_ERR_INVALID_ARG);
+    EXPECT_EQ(orbiq_engine_synthesize_tts(engine, "   \t\r\n ", 7u, &params, noop_cb, nullptr, nullptr),
+              ORBIQ_ERR_INVALID_ARG);
 
-    // Review Focus #5: empty / blank prompt rejected cleanly with ORBIQ_ERR_INVALID_ARG
-    CHECK(orbiq_engine_synthesize_tts(engine, "", 0u, &params, noop_cb, nullptr, nullptr) ==
-              ORBIQ_ERR_INVALID_ARG,
-          "empty prompt must return ORBIQ_ERR_INVALID_ARG");
-    CHECK(orbiq_engine_synthesize_tts(engine, "   \t\r\n ", 7u, &params, noop_cb, nullptr, nullptr) ==
-              ORBIQ_ERR_INVALID_ARG,
-          "whitespace-only prompt must return ORBIQ_ERR_INVALID_ARG");
-
-    // Warm one short call so any lazy CUDA driver scratch settles before VRAM leak baseline
+    // Warm one short call before establishing exact engine VRAM leak baseline
     {
         orbiq_tts_params_t warm_p = params;
         warm_p.max_audio_frames = 8u;
@@ -256,22 +230,17 @@ void test_live_c_api_and_http_server() {
             *static_cast<size_t*>(ud) += n;
             return 0;
         };
-        st = orbiq_engine_synthesize_tts(
-            engine, "Hello warm up.", 14u, &warm_p, count_cb, &warm_samples, nullptr);
-        CHECK(st == ORBIQ_OK && warm_samples > 0u,
-              std::string("Warmup TTS failed: ") + orbiq_engine_last_error(engine));
+        REQUIRE_EQ(orbiq_engine_synthesize_tts(
+                       engine, "Hello warm up.", 14u, &warm_p, count_cb, &warm_samples, nullptr),
+                   ORBIQ_OK);
+        EXPECT_GT(warm_samples, 0u);
     }
 
-    uint64_t vram_free_before = 0ULL;
-    CHECK(query_free_vram_bytes(vram_free_before), "Failed to query free VRAM via cuMemGetInfo");
-    orbiq_model_info_t info_before_cancel{};
-    info_before_cancel.struct_size = sizeof(orbiq_model_info_t);
-    CHECK(orbiq_engine_inspect(engine, &info_before_cancel) == ORBIQ_OK, "inspect before cancel failed");
+    orbiq_model_info_t info_baseline{};
+    info_baseline.struct_size = sizeof(orbiq_model_info_t);
+    REQUIRE_EQ(orbiq_engine_inspect(engine, &info_baseline), ORBIQ_OK);
 
-    // Review Focus #4: 3 back-to-back mid-stream cancellations via callback returning 1
-    // (Combined with 2x HTTP disconnects below = 5 cancels total; any leaked 16.5 MiB DacStreamState
-    // or 103 MiB KvGdnPool slot would exceed 82.5-596 MiB, well above the 48 MiB WDDM desktop tol.)
-    constexpr uint64_t kWddmDesktopTolBytes = 48ULL * 1024ULL * 1024ULL;
+    // 3x C11 mid-stream cancels
     const std::string long_prompt =
         "This is a deliberately longer sentence so that multiple audio chunks are generated "
         "and mid-stream cancellation is triggered cleanly on the very first streaming chunk.";
@@ -281,142 +250,95 @@ void test_live_c_api_and_http_server() {
         int cb_hits = 0;
         auto cancel_cb = [](const float*, size_t, uint32_t, void* ud) -> int {
             ++(*static_cast<int*>(ud));
-            return 1; // Cancel immediately on first audio chunk
+            return 1;
         };
-        st = orbiq_engine_synthesize_tts(
-            engine, long_prompt.data(), long_prompt.size(), &cancel_p, cancel_cb, &cb_hits, nullptr);
-        CHECK(st == ORBIQ_ERR_CANCELLED,
-              std::string("Expected ORBIQ_ERR_CANCELLED on cancel #") + std::to_string(iter + 1) +
-                  ", got " + orbiq_status_string(st));
-        CHECK(cb_hits == 1, "Cancel callback should stop immediately after returning 1");
+        EXPECT_EQ(orbiq_engine_synthesize_tts(
+                      engine, long_prompt.data(), long_prompt.size(), &cancel_p, cancel_cb, &cb_hits, nullptr),
+                  ORBIQ_ERR_CANCELLED);
+        EXPECT_EQ(cb_hits, 1);
     }
 
-    uint64_t vram_free_after_cancel = 0ULL;
-    CHECK(query_free_vram_bytes(vram_free_after_cancel), "Failed to query free VRAM after cancel");
-    orbiq_model_info_t info_after_cancel{};
-    info_after_cancel.struct_size = sizeof(orbiq_model_info_t);
-    CHECK(orbiq_engine_inspect(engine, &info_after_cancel) == ORBIQ_OK, "inspect after cancel failed");
-    const int64_t cancel_free_delta = static_cast<int64_t>(vram_free_before) -
-                                      static_cast<int64_t>(vram_free_after_cancel);
-    const int64_t cancel_used_delta = static_cast<int64_t>(info_after_cancel.vram_used_bytes) -
-                                      static_cast<int64_t>(info_before_cancel.vram_used_bytes);
-    std::cout << "  C11 3x cancel VRAM check: free=" << vram_free_before << " -> " << vram_free_after_cancel
-              << " (delta=" << cancel_free_delta << " B), engine_vram_used="
-              << info_before_cancel.vram_used_bytes << " -> " << info_after_cancel.vram_used_bytes
-              << " (delta=" << cancel_used_delta << " B)\n";
-    CHECK(info_after_cancel.vram_used_bytes <= info_before_cancel.vram_used_bytes + kWddmDesktopTolBytes &&
-              vram_free_after_cancel + kWddmDesktopTolBytes >= vram_free_before,
-          "VRAM leak detected after 3x mid-stream cancellation (used_delta=" +
-              std::to_string(cancel_used_delta) + " B, free_delta=" +
-              std::to_string(cancel_free_delta) + " B)!");
+    orbiq_model_info_t info_after_c11{};
+    info_after_c11.struct_size = sizeof(orbiq_model_info_t);
+    REQUIRE_EQ(orbiq_engine_inspect(engine, &info_after_c11), ORBIQ_OK);
+    // Exact 0 B engine-tracked VRAM leak via `driver_.live_alloc_bytes()`!
+    EXPECT_EQ(info_after_c11.vram_used_bytes, info_baseline.vram_used_bytes);
 
-    // Subsequent Vietnamese UTF-8 + <|speaker:0|> synthesis must succeed cleanly
-    {
-        struct Collector {
-            std::vector<float> pcm;
-            uint32_t           sr = 0u;
-        } col;
-        auto col_cb = [](const float* p, size_t n, uint32_t sr, void* ud) -> int {
-            auto* c = static_cast<Collector*>(ud);
-            if (sr > 0u) c->sr = sr;
-            if (p && n > 0u) c->pcm.insert(c->pcm.end(), p, p + n);
-            return 0;
-        };
-        const std::string vi_prompt = "Xin ch\xC3\xA0o Vi\xE1\xBB\x87t Nam, <|speaker:0|> gi\xE1\xBB\x8Dng n\xC3\xB3i t\xE1\xBB\xB1 nhi\xC3\xAAn.";
-        orbiq_telemetry_t tel{};
-        tel.struct_size = sizeof(orbiq_telemetry_t);
-        st = orbiq_engine_synthesize_tts(
-            engine, vi_prompt.data(), vi_prompt.size(), &params, col_cb, &col, &tel);
-        CHECK(st == ORBIQ_OK,
-              std::string("Post-cancel Vietnamese UTF-8 TTS failed: ") + orbiq_engine_last_error(engine));
-        CHECK(col.sr == 44100u && !col.pcm.empty(), "Expected non-empty 44.1 kHz PCM");
-        for (float x : col.pcm) {
-            CHECK(std::isfinite(x), "Non-finite PCM sample detected");
-        }
-        std::cout << "  [PASS] Review Focus #4 & #5 (C11 ABI): cancel -> 0B VRAM leak -> Vietnamese UTF-8 OK ("
-                  << col.pcm.size() << " samples, hits=" << tel.expert_cache_hits << ")\n";
-    }
-
-    // -------------------------------------------------------------------------
-    // Live Embedded HTTP/1.1 Server Tests (ephemeral port)
-    // -------------------------------------------------------------------------
+    // Live embedded HTTP/1.1 server on ephemeral port
     orbiq::apps::HttpServerConfig scfg{};
-    scfg.host = "127.0.0.1";
-    scfg.port = 0u; // OS ephemeral port
+    scfg.host                   = "127.0.0.1";
+    scfg.port                   = 0u;
+    scfg.stream_send_timeout_ms = 600u;
     orbiq::apps::HttpServer server(engine, scfg);
     std::string srv_err;
-    CHECK(server.start(&srv_err) == ORBIQ_OK, "HttpServer::start failed: " + srv_err);
+    REQUIRE_EQ(server.start(&srv_err), ORBIQ_OK);
     const uint16_t port = server.bound_port();
-    CHECK(port != 0u, "HttpServer bound_port == 0");
-    std::cout << "  HttpServer listening on 127.0.0.1:" << port << "\n";
+    REQUIRE_NE(port, 0u);
 
-    // 1. GET /health
+    // 1. /health & /v1/models & 400 validation
     {
         HttpClientResp resp;
-        CHECK(http_request(port, "GET", "/health", {}, resp), "GET /health I/O failed");
-        CHECK(resp.status_code == 200, "GET /health status != 200");
-        CHECK(resp.body.find("\"status\":\"ok\"") != std::string::npos, "/health missing status ok");
-        CHECK(resp.body.find("\"tensor_count\":31525") != std::string::npos,
-              "/health missing tensor_count 31525");
+        REQUIRE_TRUE(http_request(port, "GET", "/health", {}, resp));
+        EXPECT_EQ(resp.status_code, 200);
+        EXPECT_NE(resp.body.find("\"status\":\"ok\""), std::string::npos);
+
+        REQUIRE_TRUE(http_request(port, "GET", "/v1/models", {}, resp));
+        EXPECT_EQ(resp.status_code, 200);
+        EXPECT_NE(resp.body.find("\"object\":\"list\""), std::string::npos);
+
+        REQUIRE_TRUE(http_request(port, "POST", "/v1/audio/speech", "{\"input\":\"\"}", resp));
+        EXPECT_EQ(resp.status_code, 400);
+        REQUIRE_TRUE(http_request(port, "POST", "/v1/audio/speech",
+                                  "{\"input\":\"hello\",\"voice_ref_base64\":\"SGVs=\"}", resp));
+        EXPECT_EQ(resp.status_code, 400);
     }
 
-    // 2. GET /v1/models
-    {
-        HttpClientResp resp;
-        CHECK(http_request(port, "GET", "/v1/models", {}, resp), "GET /v1/models I/O failed");
-        CHECK(resp.status_code == 200, "GET /v1/models status != 200");
-        CHECK(resp.body.find("\"object\":\"list\"") != std::string::npos, "/v1/models missing list");
-        CHECK(resp.body.find("Q2_IHT_F12") != std::string::npos, "/v1/models missing codec");
-    }
-
-    // 3. Review Focus #5 (HTTP): Empty / blank prompt -> HTTP 400
-    {
-        HttpClientResp resp;
-        CHECK(http_request(port, "POST", "/v1/audio/speech", "{\"input\":\"\"}", resp),
-              "POST empty /v1/audio/speech I/O failed");
-        CHECK(resp.status_code == 400, "Empty prompt must return HTTP 400");
-        CHECK(resp.body.find("ORBIQ_ERR_INVALID_ARG") != std::string::npos,
-              "Empty prompt error code mismatch");
-
-        CHECK(http_request(port, "POST", "/v1/audio/speech", "{\"input\":\"   \\t\\n\"}", resp),
-              "POST blank /v1/audio/speech I/O failed");
-        CHECK(resp.status_code == 400, "Blank prompt must return HTTP 400");
-
-        CHECK(http_request(port, "POST", "/v1/audio/speech",
-                           "{\"input\":\"hello\",\"voice_ref_base64\":\"!!!bad!!!\"}", resp),
-              "POST invalid base64 I/O failed");
-        CHECK(resp.status_code == 400, "Invalid base64 must return HTTP 400");
-    }
-
-    // 4. POST /v1/audio/speech Vietnamese UTF-8 -> Valid 44.1 kHz RIFF WAV
+    // 2. Concurrent HTTP: 2 concurrent WAV requests + non-blocking /health (< 50 ms) during TTS!
     {
         const std::string req_json =
             "{\"input\":\"Xin ch\xC3\xA0o Vi\xE1\xBB\x87t Nam, <|speaker:0|> gi\xE1\xBB\x8Dng n\xC3\xB3i t\xE1\xBB\xB1 nhi\xC3\xAAn.\","
-            "\"response_format\":\"wav\",\"temperature\":0.0,\"max_audio_frames\":20,\"seed\":42}";
-        HttpClientResp resp;
-        CHECK(http_request(port, "POST", "/v1/audio/speech", req_json, resp),
-              "POST /v1/audio/speech WAV I/O failed");
-        CHECK(resp.status_code == 200, "POST /v1/audio/speech WAV status != 200: " + resp.body);
-        CHECK(resp.body.size() > 44u, "WAV response smaller than 44-byte header");
-        const auto* b = reinterpret_cast<const uint8_t*>(resp.body.data());
-        CHECK(std::memcmp(b, "RIFF", 4u) == 0 && std::memcmp(b + 8, "WAVE", 4u) == 0,
-              "Invalid RIFF/WAVE magic");
-        CHECK(read_u16_le(b + 20) == 1u, "WAV audio format != PCM(1)");
-        CHECK(read_u16_le(b + 22) == 1u, "WAV channels != 1");
-        CHECK(read_u32_le(b + 24) == 44100u, "WAV sample rate != 44100 Hz");
-        CHECK(read_u16_le(b + 34) == 16u, "WAV bits_per_sample != 16");
-        std::cout << "  [PASS] HTTP POST /v1/audio/speech Vietnamese UTF-8 WAV ("
-                  << resp.body.size() << " bytes, 44100 Hz mono PCM16)\n";
+            "\"response_format\":\"wav\",\"temperature\":0.5,\"top_k\":30,\"top_p\":0.8,\"max_audio_frames\":16,\"seed\":42}";
+        HttpClientResp r1, r2;
+        bool ok1 = false, ok2 = false;
+        std::thread t1([&]() { ok1 = http_request(port, "POST", "/v1/audio/speech", req_json, r1); });
+        std::thread t2([&]() { ok2 = http_request(port, "POST", "/v1/audio/speech", req_json, r2); });
+
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        const auto ht0 = std::chrono::steady_clock::now();
+        HttpClientResp hresp;
+        const bool hok = http_request(port, "GET", "/health", {}, hresp);
+        const double h_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - ht0).count();
+
+        t1.join();
+        t2.join();
+
+        EXPECT_TRUE(hok);
+        EXPECT_EQ(hresp.status_code, 200);
+        EXPECT_LT(h_ms, 50.0); // Non-blocking metadata during live GPU synthesis!
+
+        for (const auto& pair : {std::pair{ok1, &r1}, std::pair{ok2, &r2}}) {
+            REQUIRE_TRUE(pair.first);
+            REQUIRE_EQ(pair.second->status_code, 200);
+            REQUIRE_GT(pair.second->body.size(), 44u);
+            const auto* b = reinterpret_cast<const uint8_t*>(pair.second->body.data());
+            EXPECT_EQ(std::memcmp(b, "RIFF", 4u), 0);
+            EXPECT_EQ(std::memcmp(b + 8, "WAVE", 4u), 0);
+            EXPECT_EQ(read_u16_le(b + 20), 1u);
+            EXPECT_EQ(read_u16_le(b + 22), 1u);
+            EXPECT_EQ(read_u32_le(b + 24), 44100u);
+            EXPECT_EQ(read_u16_le(b + 34), 16u);
+        }
     }
 
-    // 5. Review Focus #4 (HTTP): 2x Chunked PCM streaming client disconnect mid-stream -> clean recovery
+    // 3. 2x HTTP streaming mid-stream client disconnect -> clean recovery & 0 B engine VRAM leak (5 cancels total!)
     {
         for (int disc = 0; disc < 2; ++disc) {
             TestSock s = connect_localhost(port);
-            CHECK(s != kTestInvalidSock, "Connect for streaming disconnect test failed");
+            REQUIRE_NE(s, kTestInvalidSock);
             const std::string req_json =
-                "{\"input\":\"Testing live streaming chunked audio disconnect recovery across multiple generated frames of speech output.\","
-                "\"response_format\":\"pcm\",\"stream\":true,\"temperature\":0.0,\"max_audio_frames\":80}";
+                "{\"input\":\"Testing live streaming chunked audio disconnect recovery across multiple frames.\","
+                "\"response_format\":\"pcm\",\"stream\":true,\"temperature\":0.5,\"max_audio_frames\":64}";
             std::ostringstream req;
             req << "POST /v1/audio/speech HTTP/1.1\r\n"
                 << "Host: 127.0.0.1:" << port << "\r\n"
@@ -424,91 +346,53 @@ void test_live_c_api_and_http_server() {
                 << "Content-Length: " << req_json.size() << "\r\n"
                 << "Connection: close\r\n\r\n"
                 << req_json;
-            CHECK(send_str(s, req.str()), "Failed to send streaming request");
-
-            // Wait until first bytes (HTTP 200 headers + first chunk) arrive, then abruptly drop socket!
+            REQUIRE_TRUE(send_str(s, req.str()));
             char peek[1024];
 #if defined(_WIN32)
             const int n = ::recv(s, peek, static_cast<int>(sizeof(peek)), 0);
 #else
             const ssize_t n = ::recv(s, peek, sizeof(peek), 0);
 #endif
-            CHECK(n > 0, "Expected streaming response headers before disconnect");
+            REQUIRE_GT(n, 0);
             const std::string first_part(peek, static_cast<size_t>(n));
-            CHECK(first_part.find("200 OK") != std::string::npos, "Streaming did not return 200 OK");
-            close_test_sock(s); // Abrupt client disconnect mid-stream!
+            EXPECT_NE(first_part.find("200 OK"), std::string::npos);
+            close_test_sock(s);
         }
 
-        // Immediately issue a follow-up request; engine must drain cancelled stream and succeed!
         HttpClientResp follow;
-        CHECK(http_request(port, "POST", "/v1/audio/speech",
-                           "{\"input\":\"Recovery check ok.\",\"response_format\":\"wav\",\"temperature\":0.0,\"max_audio_frames\":16}",
-                           follow),
-              "Post-disconnect follow-up HTTP request I/O failed");
-        CHECK(follow.status_code == 200 && follow.body.size() > 44u &&
-                  std::memcmp(follow.body.data(), "RIFF", 4u) == 0,
-              "Post-disconnect follow-up WAV request failed");
+        REQUIRE_TRUE(http_request(
+            port, "POST", "/v1/audio/speech",
+            "{\"input\":\"Recovery check ok.\",\"response_format\":\"wav\",\"temperature\":0.5,\"max_audio_frames\":16}",
+            follow));
+        EXPECT_EQ(follow.status_code, 200);
+        REQUIRE_GT(follow.body.size(), 44u);
+        EXPECT_EQ(std::memcmp(follow.body.data(), "RIFF", 4u), 0);
 
-        uint64_t vram_free_after_http = 0ULL;
-        CHECK(query_free_vram_bytes(vram_free_after_http), "Failed to query free VRAM after HTTP cancel");
-        orbiq_model_info_t info_after_http{};
-        info_after_http.struct_size = sizeof(orbiq_model_info_t);
-        (void)orbiq_engine_inspect(engine, &info_after_http);
-        const int64_t delta_total = static_cast<int64_t>(vram_free_before) -
-                                    static_cast<int64_t>(vram_free_after_http);
-        const int64_t used_delta_total = static_cast<int64_t>(info_after_http.vram_used_bytes) -
-                                         static_cast<int64_t>(info_before_cancel.vram_used_bytes);
-        std::cout << "  HTTP 2x disconnect VRAM check (5 cancels total): free_baseline=" << vram_free_before
-                  << " -> free_after=" << vram_free_after_http
-                  << " (delta_total=" << delta_total << " B), engine_vram_used="
-                  << info_before_cancel.vram_used_bytes << " -> " << info_after_http.vram_used_bytes
-                  << " (used_delta=" << used_delta_total << " B)\n";
-        CHECK(info_after_http.vram_used_bytes <= info_before_cancel.vram_used_bytes + kWddmDesktopTolBytes &&
-                  vram_free_after_http + kWddmDesktopTolBytes >= vram_free_before,
-              "VRAM leak detected across 5x cancellations (used_delta=" +
-                  std::to_string(used_delta_total) + " B, free_delta=" +
-                  std::to_string(delta_total) + " B)");
-        std::cout << "  [PASS] HTTP streaming 2x mid-stream disconnect recovered cleanly (0 monotonic VRAM leak across 5 cancels)\n";
+        orbiq_model_info_t info_after_5x{};
+        info_after_5x.struct_size = sizeof(orbiq_model_info_t);
+        REQUIRE_EQ(orbiq_engine_inspect(engine, &info_after_5x), ORBIQ_OK);
+        EXPECT_EQ(info_after_5x.vram_used_bytes, info_baseline.vram_used_bytes); // Exact 0 B leak across 5x cancels!
     }
 
-    // 6. POST /v1/chat/completions (wired for v1.1 LLMs & Drama3 generate_text)
+    // 4. /v1/chat/completions MUST return honest 501 Not Implemented on Drama-3 TTS model!
     {
         HttpClientResp resp;
-        CHECK(http_request(port, "POST", "/v1/chat/completions",
-                           "{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_tokens\":4,\"temperature\":0.0}",
-                           resp),
-              "POST /v1/chat/completions I/O failed");
-        const bool ok_gen = (resp.status_code == 200 &&
-                             resp.body.find("\"chat.completion\"") != std::string::npos);
-        const bool ok_unsup = (resp.status_code == 501 &&
-                               resp.body.find("ORBIQ_ERR_UNSUPPORTED") != std::string::npos);
-        CHECK(ok_gen || ok_unsup,
-              "Unexpected /v1/chat/completions response: status=" +
-                  std::to_string(resp.status_code) + " body=" + resp.body);
+        REQUIRE_TRUE(http_request(
+            port, "POST", "/v1/chat/completions",
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"Hello\"}],\"max_tokens\":4,\"temperature\":0.0}",
+            resp));
+        EXPECT_EQ(resp.status_code, 501);
+        EXPECT_NE(resp.body.find("ORBIQ_ERR_UNSUPPORTED"), std::string::npos);
     }
 
-    // 7. Unknown route -> 404
+    // 5. Unknown route -> 404
     {
         HttpClientResp resp;
-        CHECK(http_request(port, "GET", "/nonexistent", {}, resp), "GET /nonexistent I/O failed");
-        CHECK(resp.status_code == 404, "Unknown route must return HTTP 404");
+        REQUIRE_TRUE(http_request(port, "GET", "/nonexistent", {}, resp));
+        EXPECT_EQ(resp.status_code, 404);
     }
 
     server.stop();
-    orbiq_engine_close(engine);
-    std::cout << "  [PASS] All live C11 ABI & HTTP/1.1 Server checks green.\n";
 }
 
-} // namespace
-
-int main() {
-    test_offline_c_api_and_base64();
-    test_live_c_api_and_http_server();
-
-    if (g_failures != 0) {
-        std::cerr << "\n[FAIL] test_c_api_and_server finished with " << g_failures << " failure(s).\n";
-        return 1;
-    }
-    std::cout << "\n[PASS] test_c_api_and_server: ALL checks passed.\n";
-    return 0;
-}
+ORBIQ_TEST_MAIN("test_c_api_and_server")

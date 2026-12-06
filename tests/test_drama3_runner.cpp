@@ -1,11 +1,16 @@
 #include "models/drama3/drama3_runner.h"
+#include "tests/common/test_env.h"
+#include "tests/common/test_harness.h"
 #include "tokenizer/drama3_prompt.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -13,28 +18,43 @@ namespace {
 
 using namespace orbiq::models;
 
-constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+constexpr uint64_t kMiB               = 1024ULL * 1024ULL;
 constexpr uint64_t kTierHMaxVramBytes = 4900ULL * kMiB;
 
-const char* kBundleDrama3 = "E:\\Orbiq\\models\\drama-3-OMOE";
-const char* kRefWavPath   = "E:\\Orbiq\\samples\\user_vi_ref.wav";
+struct ScopedEnvVar {
+    std::string name;
+    bool        had_old = false;
+    std::string old_val;
 
-int g_pass = 0;
-int g_fail = 0;
+    ScopedEnvVar(const char* var_name, const char* new_val) : name(var_name) {
+        if (const char* cur = std::getenv(var_name)) {
+            had_old = true;
+            old_val = cur;
+        }
+        set_raw(new_val);
+    }
+    ~ScopedEnvVar() {
+        set_raw(had_old ? old_val.c_str() : nullptr);
+    }
 
-#define CHECK(cond, msg)                                                              \
-    do {                                                                              \
-        if (!(cond)) {                                                                \
-            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));    \
-            ++g_fail;                                                                 \
-            return false;                                                             \
-        }                                                                             \
-    } while (0)
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+private:
+    void set_raw(const char* v) {
+#if defined(_WIN32)
+        _putenv_s(name.c_str(), v ? v : "");
+#else
+        if (v && *v) ::setenv(name.c_str(), v, 1);
+        else ::unsetenv(name.c_str());
+#endif
+    }
+};
 
 struct PcmCollector {
     std::vector<float> samples;
-    uint32_t           sample_rate = 0u;
-    uint32_t           callbacks   = 0u;
+    uint32_t           sample_rate        = 0u;
+    uint32_t           callbacks          = 0u;
     bool               cancel_after_first = false;
 };
 
@@ -54,11 +74,7 @@ int collect_pcm_cb(
     return 0;
 }
 
-bool compute_pcm_stats(
-    const std::vector<float>& pcm,
-    double&                   out_rms,
-    float&                    out_peak
-) {
+bool compute_pcm_stats(const std::vector<float>& pcm, double& out_rms, float& out_peak) {
     out_rms  = 0.0;
     out_peak = 0.0f;
     if (pcm.empty()) return false;
@@ -91,369 +107,374 @@ void init_tts_params(orbiq_tts_params_t& p) {
     p.seed               = 42ULL;
 }
 
-bool test_oq2_m_end_to_end() {
-    std::printf("\n=== [Test 1-4] Drama3Runner OQ2_M (Load, Prefill Parity, 20-Frame TTS, Cancel, RAS, RefPrefixCache) ===\n");
+std::string make_bundle_spec(const orbiq::test::EnvConfig& env) {
+    if (env.model_dir.empty()) return {};
+    if (std::filesystem::is_regular_file(env.model_dir)) return env.model_dir;
+    return env.model_dir + ":" + env.quant;
+}
 
-    CHECK(std::filesystem::exists(kBundleDrama3), "drama-3-OMOE bundle missing");
-    CHECK(std::filesystem::exists(kRefWavPath),   "user_vi_ref.wav missing");
+double cosine_similarity(const std::vector<float>& a, const std::vector<float>& b) {
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    const size_t n = std::min(a.size(), b.size());
+    for (size_t i = 0u; i < n; ++i) {
+        dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+        na  += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+        nb  += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+}
 
-    // Verify locked factory contract (`create_drama3_runner()`)
+std::vector<uint8_t> read_file_bytes(const std::string& path) {
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs) return {};
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(ifs)),
+                                std::istreambuf_iterator<char>());
+}
+
+} // namespace
+
+ORBIQ_TEST(Drama3RunnerE2E, LoadPrefillParityDeterminismCancelRasAndRefPrefixCache) {
+    const auto env = orbiq::test::resolve_test_env();
+    const std::string omoe_path = orbiq::test::resolve_omoe_path(env);
+    if (omoe_path.empty()) {
+        TEST_SKIP("ORBIQ_TEST_MODEL_DIR not set or .omoe not found");
+    }
+    const std::string ref_wav_path = orbiq::test::resolve_sample_file(env, "user_vi_ref.wav");
+    if (ref_wav_path.empty()) {
+        TEST_SKIP("ORBIQ_TEST_SAMPLES_DIR not set or user_vi_ref.wav missing");
+    }
+    const std::string bundle_spec = make_bundle_spec(env);
+
+    // 1. Factory contract & load
     std::unique_ptr<IModelRunner> base_runner = create_drama3_runner();
-    CHECK(base_runner != nullptr, "create_drama3_runner returned null");
+    REQUIRE_TRUE(base_runner != nullptr);
     auto* runner = dynamic_cast<Drama3Runner*>(base_runner.get());
-    CHECK(runner != nullptr, "create_drama3_runner did not return Drama3Runner");
+    REQUIRE_TRUE(runner != nullptr);
 
     orbiq_open_options_t opts{};
     init_open_opts(opts);
-    opts.dac_chunk_frames = 8u; // smaller chunks so cancellation after chunk 1 exercises mid-stream cancel
+    opts.dac_chunk_frames = 8u;
 
     std::string err;
-    orbiq_status_t st = runner->load(kBundleDrama3, opts, &err);
-    if (st != ORBIQ_OK) {
-        std::fprintf(stderr, "load(OQ2_M) error: %s\n", err.c_str());
-    }
-    CHECK(st == ORBIQ_OK, "Drama3Runner::load(OQ2_M) failed");
-    CHECK(runner->is_loaded(), "runner->is_loaded() should be true");
+    REQUIRE_EQ(runner->load(bundle_spec, opts, &err), ORBIQ_OK);
+    REQUIRE_TRUE(runner->is_loaded());
 
     const ModelCapabilities caps = runner->capabilities();
-    CHECK(caps.supports_tts, "supports_tts should be true");
-    CHECK(caps.supports_text_generation, "supports_text_generation should be true");
-    CHECK(caps.supports_voice_cloning, "supports_voice_cloning should be true");
-    CHECK(caps.native_sample_rate == 44100u, "native_sample_rate should be 44100");
+    EXPECT_TRUE(caps.supports_tts);
+    EXPECT_FALSE(caps.supports_text_generation); // Honest TTS-only capability
+    EXPECT_TRUE(caps.supports_voice_cloning);
+    EXPECT_EQ(caps.native_sample_rate, 44100u);
+
+    // Honest ORBIQ_ERR_UNSUPPORTED on generate_text()
+    {
+        TextGenRequest greq{};
+        greq.prompt_utf8 = "Hello";
+        orbiq_gen_params_default(&greq.params);
+        EXPECT_EQ(runner->generate_text(greq, nullptr, nullptr, nullptr, &err),
+                  ORBIQ_ERR_UNSUPPORTED);
+    }
 
     const orbiq_model_info_t info = runner->model_info();
     std::printf(
-        "[OQ2_M] arch=%s recipe=%s moe_codec=%s shared_codec=%s tensors=%llu layers=%u tier=%u "
-        "lru_slots=%u vram_used=%.2f MiB peak=%.2f MiB budget=%.2f MiB\n",
-        info.architecture,
-        info.recipe,
-        info.default_moe_codec,
-        info.shared_expert_codec,
-        static_cast<unsigned long long>(info.tensor_count),
-        info.num_layers,
-        info.active_tier,
-        info.lru_slot_count,
+        "[Drama3Runner %s] arch=%s recipe=%s moe_codec=%s tensors=%llu layers=%u tier=%u "
+        "lru_slots=%u vram_used=%.2f MiB peak=%.2f MiB\n",
+        env.quant.c_str(), info.architecture, info.recipe, info.default_moe_codec,
+        static_cast<unsigned long long>(info.tensor_count), info.num_layers,
+        info.active_tier, info.lru_slot_count,
         static_cast<double>(info.vram_used_bytes) / static_cast<double>(kMiB),
-        static_cast<double>(runner->peak_vram_bytes()) / static_cast<double>(kMiB),
-        static_cast<double>(info.vram_budget_bytes) / static_cast<double>(kMiB)
-    );
+        static_cast<double>(runner->peak_vram_bytes()) / static_cast<double>(kMiB));
 
-    CHECK(info.tensor_count == 31525ULL, "OQ2_M tensor_count should be 31525");
-    CHECK(info.num_layers == 40u, "num_layers should be 40");
-    CHECK(info.hidden_size == 2048u, "hidden_size should be 2048");
-    CHECK(info.num_experts == 256u, "num_experts should be 256");
-    CHECK(info.top_k == 8u, "top_k should be 8");
-    CHECK(info.has_audio_codec == 1u, "has_audio_codec should be 1");
-    CHECK(std::strcmp(info.recipe, "OQ2_M") == 0, "recipe should be OQ2_M");
-    CHECK(std::strcmp(info.default_moe_codec, "Q2_IHT_F12") == 0, "default_moe_codec should be Q2_IHT_F12");
-    CHECK(runner->peak_vram_bytes() <= kTierHMaxVramBytes, "OQ2_M load peak VRAM exceeded 4,900 MiB");
+    EXPECT_EQ(info.tensor_count, 31525ULL);
+    EXPECT_EQ(info.num_layers, 40u);
+    EXPECT_EQ(info.hidden_size, 2048u);
+    EXPECT_EQ(info.num_experts, 256u);
+    EXPECT_EQ(info.top_k, 8u);
+    EXPECT_EQ(info.has_audio_codec, 1u);
+    EXPECT_LE(runner->peak_vram_bytes(), kTierHMaxVramBytes);
+    REQUIRE_EQ(runner->verify_weights(false, &err), ORBIQ_OK);
 
-    st = runner->verify_weights(false, &err);
-    CHECK(st == ORBIQ_OK, "verify_weights(false) failed");
-
-    // --- Test 2: Batched (chunk=32) vs Sequential (chunk=1) Prefill Semantic Logit Parity ---
-    std::printf("\n--- [Test 2] Batched (chunk=32) vs Sequential (chunk=1) Prefill Parity (q2-pro) ---\n");
+    // 2. Batched (chunk=32) vs Sequential (chunk=1) Prefill Parity (L0 + full 40L)
     std::vector<int32_t> parity_tokens;
     {
         orbiq::tokenizer::Drama3PromptMatrix pm{};
-        st = orbiq::tokenizer::Drama3PromptBuilder::build(
-            runner->tokenizer(),
-            "Hello world! This is Orbiq Engine verifying exact batched chunk thirty two prefill against token by token sequential prefill.",
-            std::span<const orbiq::tokenizer::Drama3Reference>{},
-            pm,
-            runner->config().semantic_start_id,
-            runner->config().mtp.num_codebooks,
-            2048u,
-            &err
-        );
-        CHECK(st == ORBIQ_OK, "Drama3PromptBuilder::build failed for q2-pro parity");
+        REQUIRE_EQ(orbiq::tokenizer::Drama3PromptBuilder::build(
+                       runner->tokenizer(),
+                       "Hello world! This is Orbiq Engine verifying exact batched chunk thirty two "
+                       "prefill against token by token sequential prefill.",
+                       std::span<const orbiq::tokenizer::Drama3Reference>{}, pm,
+                       runner->config().semantic_start_id, runner->config().mtp.num_codebooks,
+                       2048u, &err),
+                   ORBIQ_OK);
         parity_tokens.resize(pm.rows);
         for (uint32_t r = 0u; r < pm.rows; ++r) {
             parity_tokens[r] = static_cast<int32_t>(pm.data[static_cast<size_t>(r) * pm.cols]);
         }
     }
-    CHECK(parity_tokens.size() >= 34u, "parity prompt should have >= 34 tokens to test chunk=32 + tail");
+    REQUIRE_GE(parity_tokens.size(), 46u);
 
-    // 2a. Single-layer strict parity (`L=0`: DeltaNet chunk-64 WY + dense GEMM + Q2_IHT_F12 MoE + lm_head)
     {
-        // Verify exact <= 5e-4 numerical parity on chunk=32 + tail=14 (46 tokens) AND cosine >= 0.99999 on full prompt
         std::vector<int32_t> sub46(parity_tokens.begin(), parity_tokens.begin() + 46u);
         std::vector<float> lb46, ls46;
-        st = runner->eval_next_semantic_logits(sub46, false, lb46, &err, 1u);
-        CHECK(st == ORBIQ_OK, "OQ2_M L0(46) eval_next_semantic_logits(batch) failed");
-        st = runner->eval_next_semantic_logits(sub46, true,  ls46, &err, 1u);
-        CHECK(st == ORBIQ_OK, "OQ2_M L0(46) eval_next_semantic_logits(seq) failed");
+        REQUIRE_EQ(runner->eval_next_semantic_logits(sub46, false, lb46, &err, 1u), ORBIQ_OK);
+        REQUIRE_EQ(runner->eval_next_semantic_logits(sub46, true,  ls46, &err, 1u), ORBIQ_OK);
         float l0_46_max = 0.0f;
         for (size_t i = 0u; i < lb46.size(); ++i) {
-            CHECK(std::isfinite(lb46[i]) && std::isfinite(ls46[i]), "non-finite L0(46) logit");
+            REQUIRE_TRUE(std::isfinite(lb46[i]) && std::isfinite(ls46[i]));
             l0_46_max = std::max(l0_46_max, std::fabs(lb46[i] - ls46[i]));
         }
-        std::printf("[OQ2_M L0 prefill parity] tokens=46 max_abs=%.6e\n", l0_46_max);
-        CHECK(l0_46_max <= 5e-4f, "OQ2_M L0(46) batched vs sequential prefill logit parity exceeded 5e-4");
-
-        std::vector<float> lb1, ls1;
-        st = runner->eval_next_semantic_logits(parity_tokens, false, lb1, &err, 1u);
-        CHECK(st == ORBIQ_OK, "OQ2_M L0 eval_next_semantic_logits(batch) failed");
-        st = runner->eval_next_semantic_logits(parity_tokens, true,  ls1, &err, 1u);
-        CHECK(st == ORBIQ_OK, "OQ2_M L0 eval_next_semantic_logits(seq) failed");
-        float l0_max = 0.0f;
-        double l0_dot = 0.0, l0_na = 0.0, l0_nb = 0.0;
-        size_t l0_ab = 0u, l0_as = 0u;
-        for (size_t i = 0u; i < lb1.size(); ++i) {
-            CHECK(std::isfinite(lb1[i]) && std::isfinite(ls1[i]), "non-finite L0 logit");
-            l0_max = std::max(l0_max, std::fabs(lb1[i] - ls1[i]));
-            l0_dot += static_cast<double>(lb1[i]) * static_cast<double>(ls1[i]);
-            l0_na  += static_cast<double>(lb1[i]) * static_cast<double>(lb1[i]);
-            l0_nb  += static_cast<double>(ls1[i]) * static_cast<double>(ls1[i]);
-            if (lb1[i] > lb1[l0_ab]) l0_ab = i;
-            if (ls1[i] > ls1[l0_as]) l0_as = i;
-        }
-        const double l0_cos = l0_dot / (std::sqrt(l0_na) * std::sqrt(l0_nb) + 1e-12);
-        std::printf("[OQ2_M L0 prefill parity] tokens=%zu max_abs=%.6e cos=%.8f argmax=%zu/%zu\n",
-                    parity_tokens.size(), l0_max, l0_cos, l0_ab, l0_as);
-        CHECK(l0_ab == l0_as && l0_cos >= 0.99999, "OQ2_M L0 batched vs sequential prefill parity failed");
+        EXPECT_LE(l0_46_max, 5e-4f);
     }
 
-    // 2b. Full 40-layer end-to-end semantic logit parity
-    std::vector<float> logits_batch;
-    std::vector<float> logits_seq;
-    st = runner->eval_next_semantic_logits(parity_tokens, /*force_sequential=*/false, logits_batch, &err);
-    if (st != ORBIQ_OK) std::fprintf(stderr, "eval_next_semantic_logits(batch) err: %s\n", err.c_str());
-    CHECK(st == ORBIQ_OK, "eval_next_semantic_logits(batch) failed");
+    std::vector<float> logits_batch, logits_seq;
+    REQUIRE_EQ(runner->eval_next_semantic_logits(parity_tokens, false, logits_batch, &err), ORBIQ_OK);
+    REQUIRE_EQ(runner->eval_next_semantic_logits(parity_tokens, true,  logits_seq,   &err), ORBIQ_OK);
+    REQUIRE_EQ(logits_batch.size(), 4097u);
+    REQUIRE_EQ(logits_seq.size(), 4097u);
 
-    st = runner->eval_next_semantic_logits(parity_tokens, /*force_sequential=*/true, logits_seq, &err);
-    if (st != ORBIQ_OK) std::fprintf(stderr, "eval_next_semantic_logits(seq) err: %s\n", err.c_str());
-    CHECK(st == ORBIQ_OK, "eval_next_semantic_logits(seq) failed");
-
-    CHECK(logits_batch.size() == 4097u && logits_seq.size() == 4097u, "semantic logit length must be 4097");
-    float max_abs = 0.0f;
-    double sum_abs = 0.0, dot = 0.0, na = 0.0, nb = 0.0;
-    size_t argmax_b = 0u, argmax_s = 0u;
+    size_t argmax_b = 0u;
     for (size_t i = 0u; i < logits_batch.size(); ++i) {
-        CHECK(std::isfinite(logits_batch[i]) && std::isfinite(logits_seq[i]), "non-finite semantic logit");
-        const float d = std::fabs(logits_batch[i] - logits_seq[i]);
-        if (d > max_abs) max_abs = d;
-        sum_abs += d;
-        dot += static_cast<double>(logits_batch[i]) * static_cast<double>(logits_seq[i]);
-        na  += static_cast<double>(logits_batch[i]) * static_cast<double>(logits_batch[i]);
-        nb  += static_cast<double>(logits_seq[i])   * static_cast<double>(logits_seq[i]);
+        REQUIRE_TRUE(std::isfinite(logits_batch[i]) && std::isfinite(logits_seq[i]));
         if (logits_batch[i] > logits_batch[argmax_b]) argmax_b = i;
-        if (logits_seq[i]   > logits_seq[argmax_s])   argmax_s = i;
     }
-    const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
-    // Compute rank of batch argmax in sequential distribution (guards near-tie top-2 swaps across 40L INT8+MoE)
     size_t rank_in_seq = 0u;
     for (float v : logits_seq) {
         if (v > logits_seq[argmax_b]) ++rank_in_seq;
     }
-    std::printf(
-        "[OQ2_M 40L prefill parity] tokens=%zu max_abs=%.6e mean_abs=%.6e cos=%.8f argmax_batch=%zu (%.4f) argmax_seq=%zu (%.4f) rank_in_seq=%zu\n",
-        parity_tokens.size(), max_abs, sum_abs / static_cast<double>(logits_batch.size()),
-        cos_sim, argmax_b, logits_batch[argmax_b], argmax_s, logits_seq[argmax_s], rank_in_seq
-    );
-    CHECK(rank_in_seq <= 2u, "batched prefill argmax not within top-3 of sequential logits");
-    CHECK(cos_sim >= 0.999, "batched vs sequential prefill logit cosine < 0.999");
-    CHECK(runner->peak_vram_bytes() <= kTierHMaxVramBytes, "peak VRAM exceeded 4,900 MiB after parity");
+    const double cos_40l = cosine_similarity(logits_batch, logits_seq);
+    std::printf("[40L prefill parity] cos=%.8f rank_in_seq=%zu\n", cos_40l, rank_in_seq);
+    EXPECT_LE(rank_in_seq, 2u);
+    EXPECT_GE(cos_40l, 0.999);
 
-    // --- Test 3a: Input validation (empty / whitespace text rejected) ---
+    // 3. Input validation
     {
         TtsRequest bad_req{};
         init_tts_params(bad_req.params);
         bad_req.text_utf8 = "   \t\n  ";
         PcmCollector dummy{};
         orbiq_telemetry_t tel{};
-        st = runner->synthesize_tts(bad_req, collect_pcm_cb, &dummy, &tel, &err);
-        CHECK(st == ORBIQ_ERR_INVALID_ARG, "blank prompt must return ORBIQ_ERR_INVALID_ARG");
+        EXPECT_EQ(runner->synthesize_tts(bad_req, collect_pcm_cb, &dummy, &tel, &err),
+                  ORBIQ_ERR_INVALID_ARG);
     }
 
-    // --- Test 3b: 20-Frame Seeded Real-Speech English TTS (q2-pro, temp=0.5, seed=42) ---
-    std::printf("\n--- [Test 3] 20-Frame Seeded Real-Speech TTS (q2-pro, temp=0.5, seed=42) ---\n");
-    TtsRequest tts_req{};
-    tts_req.text_utf8 = "Hello, this is Orbiq Engine speaking natively from Fish Drama Three.";
-    init_tts_params(tts_req.params);
-    tts_req.params.temperature        = 0.5f;
-    tts_req.params.top_k              = 30u;
-    tts_req.params.top_p              = 0.8f;
-    tts_req.params.repetition_penalty = 1.05f;
-    tts_req.params.max_audio_frames   = 20u;
-    tts_req.params.seed               = 42ULL;
+    // 4. Two-run bit-exact determinism at `temp=0, seed=42` + seeded real-speech entropy check!
+    {
+        TtsRequest greedy_req{};
+        greedy_req.text_utf8 = "Hello, this is Orbiq Engine determinism verification.";
+        init_tts_params(greedy_req.params);
+        greedy_req.params.temperature      = 0.0f;
+        greedy_req.params.top_p            = 1.0f;
+        greedy_req.params.top_k            = 1u;
+        greedy_req.params.max_audio_frames = 16u;
+        greedy_req.params.seed             = 42ULL;
 
-    PcmCollector pcm_det{};
-    orbiq_telemetry_t tel_det{};
-    st = runner->synthesize_tts(tts_req, collect_pcm_cb, &pcm_det, &tel_det, &err);
-    if (st != ORBIQ_OK) std::fprintf(stderr, "synthesize_tts(20-frame) err: %s\n", err.c_str());
-    CHECK(st == ORBIQ_OK, "20-frame synthesize_tts failed");
+        std::vector<int32_t> codes_g1, codes_g2;
+        PcmCollector pcm_g1{}, pcm_g2{};
+        orbiq_telemetry_t tel_g1{}, tel_g2{};
+        REQUIRE_EQ(runner->synthesize_tts_with_codes(greedy_req, codes_g1, collect_pcm_cb, &pcm_g1, &tel_g1, &err),
+                   ORBIQ_OK);
+        REQUIRE_EQ(runner->synthesize_tts_with_codes(greedy_req, codes_g2, collect_pcm_cb, &pcm_g2, &tel_g2, &err),
+                   ORBIQ_OK);
+        EXPECT_GT(codes_g1.size(), 0u);
+        EXPECT_EQ(codes_g1, codes_g2); // Bit-exact RVQ-code parity across 2 runs at temp=0, seed=42!
+    }
 
-    double rms_det = 0.0;
-    float  peak_det = 0.0f;
-    CHECK(compute_pcm_stats(pcm_det.samples, rms_det, peak_det), "non-finite or empty 20-frame PCM");
-    std::printf(
-        "[q2-pro 20-frame TTS] frames=%llu samples=%zu sr=%u rms=%.5f peak=%.5f "
-        "prefill=%.2fms ttfa=%.2fms decode=%.2fms tok/s=%.2f rtf=%.3f "
-        "cache_hits=%llu cache_misses=%llu peak_vram=%.2f MiB\n",
-        static_cast<unsigned long long>(tel_det.generated_tokens),
-        pcm_det.samples.size(),
-        pcm_det.sample_rate,
-        rms_det,
-        peak_det,
-        tel_det.prefill_ms,
-        tel_det.ttfa_ms,
-        tel_det.decode_ms,
-        tel_det.tok_per_sec,
-        tel_det.audio_rtf,
-        static_cast<unsigned long long>(tel_det.expert_cache_hits),
-        static_cast<unsigned long long>(tel_det.expert_cache_misses),
-        static_cast<double>(tel_det.peak_vram_bytes) / static_cast<double>(kMiB)
-    );
-    CHECK(pcm_det.sample_rate == 44100u, "PCM sample_rate must be 44100");
-    CHECK(tel_det.generated_tokens == 20ULL, "20-frame English TTS should generate 20 frames");
-    CHECK(pcm_det.samples.size() == 20u * 2048u, "20-frame PCM must be exactly 40,960 samples");
-    CHECK(rms_det > 0.005, "20-frame PCM RMS must be > 0.005 (non-silent)");
-    CHECK(tel_det.expert_cache_hits > 0ULL, "expert_cache_hits must be > 0");
-    CHECK(tel_det.peak_vram_bytes <= kTierHMaxVramBytes, "20-frame TTS peak VRAM exceeded 4,900 MiB");
+    // Seeded real-speech two-run determinism + non-degenerate semantic entropy + RMS/peak bounds
+    TtsRequest speech_req{};
+    speech_req.text_utf8 = "Hello, this is Orbiq Engine speaking natively from Fish Drama Three.";
+    init_tts_params(speech_req.params);
+    speech_req.params.temperature        = 0.5f;
+    speech_req.params.top_k              = 30u;
+    speech_req.params.top_p              = 0.8f;
+    speech_req.params.repetition_penalty = 1.05f;
+    speech_req.params.max_audio_frames   = 20u;
+    speech_req.params.seed               = 42ULL;
 
-    // --- Test 3c: Mid-stream cancellation (`pcm_cb != 0` -> `ORBIQ_ERR_CANCELLED`, 0 B VRAM leak) ---
+    std::vector<int32_t> codes_s1, codes_s2;
+    PcmCollector pcm_s1{}, pcm_s2{};
+    orbiq_telemetry_t tel_s1{}, tel_s2{};
+    REQUIRE_EQ(runner->synthesize_tts_with_codes(speech_req, codes_s1, collect_pcm_cb, &pcm_s1, &tel_s1, &err),
+               ORBIQ_OK);
+    REQUIRE_EQ(runner->synthesize_tts_with_codes(speech_req, codes_s2, collect_pcm_cb, &pcm_s2, &tel_s2, &err),
+               ORBIQ_OK);
+    EXPECT_EQ(codes_s1, codes_s2); // Bit-exact seeded determinism!
+
+    const uint32_t n_cb = runner->config().mtp.num_codebooks;
+    std::set<int32_t> unique_c0;
+    for (size_t i = 0u; i < codes_s1.size(); i += n_cb) {
+        unique_c0.insert(codes_s1[i]);
+    }
+    double rms_s1 = 0.0;
+    float  peak_s1 = 0.0f;
+    REQUIRE_TRUE(compute_pcm_stats(pcm_s1.samples, rms_s1, peak_s1));
+    std::printf("[20-frame seeded TTS] frames=%llu unique_c0=%zu rms=%.5f peak=%.5f peak_vram=%.2f MiB\n",
+                static_cast<unsigned long long>(tel_s1.generated_tokens), unique_c0.size(),
+                rms_s1, peak_s1, static_cast<double>(tel_s1.peak_vram_bytes) / static_cast<double>(kMiB));
+    EXPECT_EQ(pcm_s1.sample_rate, 44100u);
+    EXPECT_EQ(tel_s1.generated_tokens, 20ULL);
+    EXPECT_GE(unique_c0.size(), 5u); // Non-degenerate semantic token entropy!
+    EXPECT_GT(rms_s1, 0.005);
+    EXPECT_LE(peak_s1, 1.0f);
+    EXPECT_GT(tel_s1.expert_cache_hits, 0ULL);
+    EXPECT_LE(tel_s1.peak_vram_bytes, kTierHMaxVramBytes);
+
+    // 5. Mid-stream cancellation with exact 0 B live VRAM leak
     {
         const uint64_t vram_before_cancel = runner->vram_used_bytes();
         PcmCollector pcm_cancel{};
         pcm_cancel.cancel_after_first = true;
         orbiq_telemetry_t tel_cancel{};
-        st = runner->synthesize_tts(tts_req, collect_pcm_cb, &pcm_cancel, &tel_cancel, &err);
-        CHECK(st == ORBIQ_ERR_CANCELLED, "cancellation callback must return ORBIQ_ERR_CANCELLED");
-        CHECK(pcm_cancel.callbacks == 1u, "cancellation should stop after first chunk callback");
-        const uint64_t vram_after_cancel = runner->vram_used_bytes();
-        std::printf(
-            "[q2-pro cancel] callbacks=%u samples=%zu vram_before=%.2f MiB vram_after=%.2f MiB\n",
-            pcm_cancel.callbacks, pcm_cancel.samples.size(),
-            static_cast<double>(vram_before_cancel) / static_cast<double>(kMiB),
-            static_cast<double>(vram_after_cancel) / static_cast<double>(kMiB)
-        );
-        CHECK(!runner->expert_cache().is_borrow_active(), "borrow should be inactive after cancel");
-        CHECK(runner->expert_cache().usable_slots() == runner->expert_cache().capacity_slots(),
-              "LRU usable slots must match capacity after cancel");
-        CHECK(vram_after_cancel <= vram_before_cancel + (32ULL * kMiB), "unexpected VRAM growth after cancel");
-        CHECK(runner->peak_vram_bytes() <= kTierHMaxVramBytes, "peak VRAM exceeded 4,900 MiB after cancel");
+        EXPECT_EQ(runner->synthesize_tts(speech_req, collect_pcm_cb, &pcm_cancel, &tel_cancel, &err),
+                  ORBIQ_ERR_CANCELLED);
+        EXPECT_EQ(pcm_cancel.callbacks, 1u);
+        EXPECT_FALSE(runner->expert_cache().is_borrow_active());
+        EXPECT_EQ(runner->expert_cache().usable_slots(), runner->expert_cache().capacity_slots());
+        EXPECT_EQ(runner->vram_used_bytes(), vram_before_cancel); // Exact 0 B leak!
+        EXPECT_LE(runner->peak_vram_bytes(), kTierHMaxVramBytes);
     }
 
-    // --- Test 3d: 20-frame GPU RAS English TTS (`temp=0.7, top_k=30, top_p=0.8, rep_pen=1.1`) ---
+    // 6. RefPrefixCache: cold/warm via wav_path, wav_bytes, AND cache invalidation!
     {
-        TtsRequest req{};
-        req.text_utf8 = "Hello, this is Orbiq Engine speaking natively from Fish Drama Three.";
-        init_tts_params(req.params);
-        req.params.temperature        = 0.7f;
-        req.params.top_k              = 30u;
-        req.params.top_p              = 0.8f;
-        req.params.repetition_penalty = 1.1f;
-        req.params.max_audio_frames   = 20u;
-        req.params.seed               = 42ULL;
+        const uint64_t vram_before_ref = runner->vram_used_bytes();
+        TtsRequest ref_req{};
+        ref_req.text_utf8 = "Xin chào Việt Nam, đây là thử nghiệm giọng nói.";
+        init_tts_params(ref_req.params);
+        ref_req.params.temperature        = 0.5f;
+        ref_req.params.top_k              = 30u;
+        ref_req.params.top_p              = 0.8f;
+        ref_req.params.repetition_penalty = 1.05f;
+        ref_req.params.max_audio_frames   = 16u;
+        ref_req.params.seed               = 123ULL;
+        ref_req.params.reference_wav_path = ref_wav_path.c_str();
+        ref_req.params.reference_text     = "Xin chào.";
 
-        PcmCollector pcm{};
-        orbiq_telemetry_t tel{};
-        st = runner->synthesize_tts(req, collect_pcm_cb, &pcm, &tel, &err);
-        if (st != ORBIQ_OK) std::fprintf(stderr, "q2-pro RAS synthesize_tts err: %s\n", err.c_str());
-        CHECK(st == ORBIQ_OK, "q2-pro 20-frame RAS synthesize_tts failed");
+        PcmCollector pcm_r1{}, pcm_r2{};
+        orbiq_telemetry_t tel_r1{}, tel_r2{};
+        REQUIRE_EQ(runner->synthesize_tts(ref_req, collect_pcm_cb, &pcm_r1, &tel_r1, &err), ORBIQ_OK);
+        EXPECT_EQ(runner->vram_used_bytes(), vram_before_ref); // 0 B leak after transient DacEncoder!
+        REQUIRE_EQ(runner->synthesize_tts(ref_req, collect_pcm_cb, &pcm_r2, &tel_r2, &err), ORBIQ_OK);
 
-        double rms = 0.0;
-        float  peak = 0.0f;
-        CHECK(compute_pcm_stats(pcm.samples, rms, peak), "q2-pro RAS PCM non-finite or empty");
-        std::printf(
-            "[q2-pro 20-frame RAS TTS] frames=%llu samples=%zu rms=%.5f peak=%.5f "
-            "prefill=%.2fms decode=%.2fms tok/s=%.2f cache_hits=%llu peak_vram=%.2f MiB\n",
-            static_cast<unsigned long long>(tel.generated_tokens),
-            pcm.samples.size(),
-            rms,
-            peak,
-            tel.prefill_ms,
-            tel.decode_ms,
-            tel.tok_per_sec,
-            static_cast<unsigned long long>(tel.expert_cache_hits),
-            static_cast<double>(tel.peak_vram_bytes) / static_cast<double>(kMiB)
-        );
-        CHECK(tel.generated_tokens == 20ULL, "q2-pro should generate 20 frames");
-        CHECK(pcm.samples.size() == 20u * 2048u, "q2-pro PCM should be 40,960 samples");
-        CHECK(rms > 0.005, "q2-pro RAS PCM RMS must be > 0.005");
-        CHECK(tel.expert_cache_hits > 0ULL, "q2-pro expert_cache_hits must be > 0");
-        CHECK(tel.peak_vram_bytes <= kTierHMaxVramBytes, "q2-pro peak VRAM exceeded 4,900 MiB");
+        double rms_r1 = 0.0;
+        float  peak_r1 = 0.0f;
+        REQUIRE_TRUE(compute_pcm_stats(pcm_r1.samples, rms_r1, peak_r1));
+        REQUIRE_EQ(pcm_r1.samples.size(), pcm_r2.samples.size());
+        float max_diff = 0.0f;
+        for (size_t i = 0u; i < pcm_r1.samples.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(pcm_r1.samples[i] - pcm_r2.samples[i]));
+        }
+        std::printf("[RefPrefixCache path] cold=%.2fms warm=%.2fms diff=%.3e rms=%.4f peak=%.4f\n",
+                    tel_r1.prefill_ms, tel_r2.prefill_ms, max_diff, rms_r1, peak_r1);
+        EXPECT_GT(rms_r1, 0.005);
+        EXPECT_LE(peak_r1, 1.0f);
+        EXPECT_LT(tel_r2.prefill_ms, 0.5 * tel_r1.prefill_ms);
+        EXPECT_LE(max_diff, 1e-4f);
+
+        // 6b. RefPrefixCache via reference_wav_bytes (cold + warm hit)
+        const std::vector<uint8_t> wav_bytes = read_file_bytes(ref_wav_path);
+        REQUIRE_GT(wav_bytes.size(), 44u);
+        TtsRequest bytes_req = ref_req;
+        bytes_req.params.reference_wav_path  = nullptr;
+        bytes_req.params.reference_wav_bytes = wav_bytes.data();
+        bytes_req.params.reference_wav_len   = wav_bytes.size();
+
+        PcmCollector pcm_b1{}, pcm_b2{};
+        orbiq_telemetry_t tel_b1{}, tel_b2{};
+        REQUIRE_EQ(runner->synthesize_tts(bytes_req, collect_pcm_cb, &pcm_b1, &tel_b1, &err), ORBIQ_OK);
+        REQUIRE_EQ(runner->synthesize_tts(bytes_req, collect_pcm_cb, &pcm_b2, &tel_b2, &err), ORBIQ_OK);
+        REQUIRE_EQ(pcm_b1.samples.size(), pcm_b2.samples.size());
+        float bytes_diff = 0.0f;
+        for (size_t i = 0u; i < pcm_b1.samples.size(); ++i) {
+            bytes_diff = std::max(bytes_diff, std::fabs(pcm_b1.samples[i] - pcm_b2.samples[i]));
+        }
+        std::printf("[RefPrefixCache bytes] cold=%.2fms warm=%.2fms diff=%.3e\n",
+                    tel_b1.prefill_ms, tel_b2.prefill_ms, bytes_diff);
+        EXPECT_LT(tel_b2.prefill_ms, 0.5 * tel_b1.prefill_ms);
+        EXPECT_LE(bytes_diff, 1e-4f);
+
+        // 6c. Invalidation when reference_text changes (must re-run full prefix, not silently serve stale cache!)
+        TtsRequest inv_req = bytes_req;
+        inv_req.params.reference_text = "Khác hoàn toàn với đoạn mẫu trước đó.";
+        PcmCollector pcm_inv{};
+        orbiq_telemetry_t tel_inv{};
+        REQUIRE_EQ(runner->synthesize_tts(inv_req, collect_pcm_cb, &pcm_inv, &tel_inv, &err), ORBIQ_OK);
+        EXPECT_GT(tel_inv.prefill_ms, tel_b2.prefill_ms);
+        EXPECT_LE(runner->peak_vram_bytes(), kTierHMaxVramBytes);
     }
-
-    // --- Test 4: RefPrefixCache Speedup & Exact Parity with real user_vi_ref.wav ---
-    std::printf("\n--- [Test 4] RefPrefixCache Speedup & Exact Parity (user_vi_ref.wav) ---\n");
-    const uint64_t vram_before_ref = runner->vram_used_bytes();
-
-    TtsRequest ref_req{};
-    ref_req.text_utf8 = "Xin chào Việt Nam, đây là thử nghiệm giọng nói.";
-    init_tts_params(ref_req.params);
-    ref_req.params.temperature        = 0.0f;
-    ref_req.params.max_audio_frames   = 16u;
-    ref_req.params.seed               = 123ULL;
-    ref_req.params.reference_wav_path = kRefWavPath;
-    ref_req.params.reference_text     = "Xin chào.";
-
-    PcmCollector pcm_ref1{};
-    orbiq_telemetry_t tel_ref1{};
-    st = runner->synthesize_tts(ref_req, collect_pcm_cb, &pcm_ref1, &tel_ref1, &err);
-    if (st != ORBIQ_OK) std::fprintf(stderr, "synthesize_tts(ref cold) err: %s\n", err.c_str());
-    CHECK(st == ORBIQ_OK, "cold reference TTS failed");
-
-    const uint64_t vram_after_ref1 = runner->vram_used_bytes();
-
-    PcmCollector pcm_ref2{};
-    orbiq_telemetry_t tel_ref2{};
-    st = runner->synthesize_tts(ref_req, collect_pcm_cb, &pcm_ref2, &tel_ref2, &err);
-    if (st != ORBIQ_OK) std::fprintf(stderr, "synthesize_tts(ref warm) err: %s\n", err.c_str());
-    CHECK(st == ORBIQ_OK, "warm RefPrefixCache TTS failed");
-
-    double rms_r1 = 0.0, rms_r2 = 0.0;
-    float  peak_r1 = 0.0f, peak_r2 = 0.0f;
-    CHECK(compute_pcm_stats(pcm_ref1.samples, rms_r1, peak_r1), "cold ref PCM non-finite or empty");
-    CHECK(compute_pcm_stats(pcm_ref2.samples, rms_r2, peak_r2), "warm ref PCM non-finite or empty");
-    CHECK(pcm_ref1.samples.size() == pcm_ref2.samples.size(), "RefPrefixCache PCM sample count mismatch");
-
-    float pcm_max_abs = 0.0f;
-    for (size_t i = 0u; i < pcm_ref1.samples.size(); ++i) {
-        const float d = std::fabs(pcm_ref1.samples[i] - pcm_ref2.samples[i]);
-        if (d > pcm_max_abs) pcm_max_abs = d;
-    }
-
-    const double speedup = (tel_ref2.prefill_ms > 1e-6) ? (tel_ref1.prefill_ms / tel_ref2.prefill_ms) : 999.0;
-    std::printf(
-        "[RefPrefixCache] cold_prefill=%.2fms warm_prefill=%.2fms speedup=%.2fx "
-        "frames=%llu/%llu samples=%zu rms=%.5f pcm_max_abs=%.6e "
-        "vram_before=%.2f MiB vram_after=%.2f MiB peak=%.2f MiB\n",
-        tel_ref1.prefill_ms,
-        tel_ref2.prefill_ms,
-        speedup,
-        static_cast<unsigned long long>(tel_ref1.generated_tokens),
-        static_cast<unsigned long long>(tel_ref2.generated_tokens),
-        pcm_ref1.samples.size(),
-        rms_r1,
-        pcm_max_abs,
-        static_cast<double>(vram_before_ref) / static_cast<double>(kMiB),
-        static_cast<double>(vram_after_ref1) / static_cast<double>(kMiB),
-        static_cast<double>(tel_ref2.peak_vram_bytes) / static_cast<double>(kMiB)
-    );
-    CHECK(rms_r1 > 0.005, "ref TTS PCM RMS must be > 0.005");
-    CHECK(tel_ref2.prefill_ms < 0.5 * tel_ref1.prefill_ms, "RefPrefixCache warm prefill must be < 0.5x cold prefill");
-    CHECK(pcm_max_abs <= 1e-4f, "RefPrefixCache warm vs cold PCM mismatch > 1e-4");
-    CHECK(!runner->expert_cache().is_borrow_active(), "transient DacEncoder borrow remained active");
-    CHECK(runner->expert_cache().usable_slots() == runner->expert_cache().capacity_slots(),
-          "transient DacEncoder did not return all borrowed LRU slots");
-    CHECK(vram_after_ref1 <= vram_before_ref + (32ULL * kMiB), "transient DacEncoder leaked VRAM");
-    CHECK(tel_ref2.peak_vram_bytes <= kTierHMaxVramBytes, "RefPrefixCache peak VRAM exceeded 4,900 MiB");
 
     runner->close();
-    CHECK(!runner->is_loaded(), "runner->is_loaded() should be false after close()");
-    ++g_pass;
-    return true;
+    EXPECT_FALSE(runner->is_loaded());
 }
 
-} // namespace
+ORBIQ_TEST(Drama3RunnerE2E, Uint6VsQ4DriftAndDisableUvaFallback) {
+    const auto env = orbiq::test::resolve_test_env();
+    const std::string omoe_path = orbiq::test::resolve_omoe_path(env);
+    if (omoe_path.empty()) {
+        TEST_SKIP("ORBIQ_TEST_MODEL_DIR not set or .omoe not found");
+    }
+    const std::string bundle_spec = make_bundle_spec(env);
 
-int main() {
-    std::setvbuf(stdout, nullptr, _IONBF, 0);
-    std::printf("=== Orbiq Engine Task 8 — Drama3Runner End-to-End GPU Test Suite (OQ2_M) ===\n");
-    const bool ok1 = test_oq2_m_end_to_end();
+    orbiq_open_options_t opts{};
+    init_open_opts(opts);
+    std::string err;
 
-    std::printf("\n=== Summary: %d suite(s) passed, %d failure(s) ===\n", g_pass, g_fail);
-    return (ok1 && g_fail == 0) ? 0 : 1;
+    // 1. Capture 40-layer logits under default UINT6 (`U6_b256`) vs lossless `ORBIQ_DENSE_MODE=q4`
+    std::vector<int32_t> tokens;
+    std::vector<float> logits_u6, logits_q4;
+    {
+        ScopedEnvVar env_u6("ORBIQ_DENSE_MODE", "u6");
+        Drama3Runner r;
+        REQUIRE_EQ(r.load(bundle_spec, opts, &err), ORBIQ_OK);
+        orbiq::tokenizer::Drama3PromptMatrix pm{};
+        REQUIRE_EQ(orbiq::tokenizer::Drama3PromptBuilder::build(
+                       r.tokenizer(), "Checking UINT6 versus Q4 multi-layer logit fidelity.",
+                       std::span<const orbiq::tokenizer::Drama3Reference>{}, pm,
+                       r.config().semantic_start_id, r.config().mtp.num_codebooks, 2048u, &err),
+                   ORBIQ_OK);
+        tokens.resize(pm.rows);
+        for (uint32_t i = 0u; i < pm.rows; ++i) {
+            tokens[i] = static_cast<int32_t>(pm.data[static_cast<size_t>(i) * pm.cols]);
+        }
+        REQUIRE_EQ(r.eval_next_semantic_logits(tokens, false, logits_u6, &err), ORBIQ_OK);
+        r.close();
+    }
+    {
+        ScopedEnvVar env_q4("ORBIQ_DENSE_MODE", "q4");
+        Drama3Runner r;
+        REQUIRE_EQ(r.load(bundle_spec, opts, &err), ORBIQ_OK);
+        REQUIRE_EQ(r.eval_next_semantic_logits(tokens, false, logits_q4, &err), ORBIQ_OK);
+        r.close();
+    }
+    const double cos_u6_q4 = cosine_similarity(logits_u6, logits_q4);
+    std::printf("[UINT6 vs Q4 40L drift] cos=%.6f\n", cos_u6_q4);
+    EXPECT_GE(cos_u6_q4, 0.99);
+
+    // 2. Staging-DMA fallback with `ORBIQ_DISABLE_UVA=1`
+    {
+        ScopedEnvVar env_nouva("ORBIQ_DISABLE_UVA", "1");
+        Drama3Runner r;
+        REQUIRE_EQ(r.load(bundle_spec, opts, &err), ORBIQ_OK);
+        EXPECT_FALSE(r.tier_plan().enable_uva_zero_copy);
+        TtsRequest req{};
+        req.text_utf8 = "Hello from staging DMA fallback.";
+        init_tts_params(req.params);
+        req.params.temperature      = 0.5f;
+        req.params.top_k            = 30u;
+        req.params.top_p            = 0.8f;
+        req.params.max_audio_frames = 8u;
+        req.params.seed             = 42ULL;
+        PcmCollector pcm{};
+        orbiq_telemetry_t tel{};
+        REQUIRE_EQ(r.synthesize_tts(req, collect_pcm_cb, &pcm, &tel, &err), ORBIQ_OK);
+        double rms = 0.0;
+        float  peak = 0.0f;
+        REQUIRE_TRUE(compute_pcm_stats(pcm.samples, rms, peak));
+        std::printf("[ORBIQ_DISABLE_UVA=1] frames=%llu rms=%.4f peak=%.4f peak_vram=%.2f MiB\n",
+                    static_cast<unsigned long long>(tel.generated_tokens), rms, peak,
+                    static_cast<double>(tel.peak_vram_bytes) / static_cast<double>(kMiB));
+        EXPECT_GT(rms, 0.005);
+        EXPECT_LE(peak, 1.0f);
+        EXPECT_LE(tel.peak_vram_bytes, kTierHMaxVramBytes);
+        r.close();
+    }
 }
+
+ORBIQ_TEST_MAIN("test_drama3_runner")

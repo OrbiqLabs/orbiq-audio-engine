@@ -21,19 +21,19 @@ namespace {
 #define CHECK(expr) EXPECT_TRUE(static_cast<bool>(expr))
 
 std::string resolve_required_omoe() {
-    std::string err;
-    std::string p = orbiq::test::resolve_omoe_path(&err);
+    const auto env = orbiq::test::resolve_test_env();
+    std::string p = orbiq::test::resolve_omoe_path(env);
     if (p.empty()) {
-        TEST_SKIP(err);
+        TEST_SKIP("ORBIQ_TEST_MODEL_DIR not configured or .omoe file not found");
     }
     return p;
 }
 
 std::string resolve_required_model_file(std::string_view fname) {
-    std::string err;
-    std::string p = orbiq::test::resolve_model_file(fname, &err);
+    const auto env = orbiq::test::resolve_test_env();
+    std::string p = orbiq::test::resolve_model_file(env, std::string(fname));
     if (p.empty()) {
-        TEST_SKIP(err);
+        TEST_SKIP(std::string("ORBIQ_TEST_MODEL_DIR missing required file: ") + std::string(fname));
     }
     return p;
 }

@@ -5,9 +5,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <limits>
 #include <memory>
 #include <sstream>
@@ -28,7 +30,7 @@
 #  include <netdb.h>
 #  include <netinet/in.h>
 #  include <netinet/tcp.h>
-#  include <sys/select.h>
+#  include <poll.h>
 #  include <sys/socket.h>
 #  include <sys/time.h>
 #  include <sys/types.h>
@@ -38,6 +40,8 @@
 namespace orbiq::apps {
 
 namespace {
+
+using SteadyClock = std::chrono::steady_clock;
 
 #if defined(_WIN32)
 using NativeSocket = SOCKET;
@@ -78,10 +82,11 @@ bool ensure_winsock_initialized(std::string* err_out) {
     }
     return state.ok;
 }
-void set_socket_timeouts(NativeSocket s, uint32_t timeout_ms) noexcept {
-    const DWORD tv = static_cast<DWORD>(timeout_ms);
-    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
-    ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+void set_socket_timeouts(NativeSocket s, uint32_t rcv_ms, uint32_t snd_ms) noexcept {
+    const DWORD rtv = static_cast<DWORD>(rcv_ms);
+    const DWORD stv = static_cast<DWORD>(snd_ms);
+    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&rtv), sizeof(rtv));
+    ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&stv), sizeof(stv));
 }
 constexpr int kSendFlags = 0;
 #else
@@ -107,12 +112,15 @@ void shutdown_socket(NativeSocket s) noexcept {
 bool ensure_winsock_initialized(std::string*) {
     return true;
 }
-void set_socket_timeouts(NativeSocket s, uint32_t timeout_ms) noexcept {
-    struct timeval tv{};
-    tv.tv_sec  = static_cast<long>(timeout_ms / 1000u);
-    tv.tv_usec = static_cast<long>((timeout_ms % 1000u) * 1000u);
-    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+void set_socket_timeouts(NativeSocket s, uint32_t rcv_ms, uint32_t snd_ms) noexcept {
+    struct timeval rtv{};
+    rtv.tv_sec  = static_cast<long>(rcv_ms / 1000u);
+    rtv.tv_usec = static_cast<long>((rcv_ms % 1000u) * 1000u);
+    ::setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+    struct timeval stv{};
+    stv.tv_sec  = static_cast<long>(snd_ms / 1000u);
+    stv.tv_usec = static_cast<long>((snd_ms % 1000u) * 1000u);
+    ::setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
 }
 #  if defined(MSG_NOSIGNAL)
 constexpr int kSendFlags = MSG_NOSIGNAL;
@@ -161,40 +169,84 @@ bool send_http_chunk(NativeSocket sock, const void* data, size_t len) noexcept {
     return send_all(sock, "\r\n", 2u);
 }
 
-// Non-blocking peer disconnect probe for buffered responses (Review Focus #4).
-bool is_peer_disconnected(NativeSocket sock) noexcept {
-#if !defined(_WIN32)
-    if (sock < 0 || sock >= FD_SETSIZE) return false;
-#endif
-    fd_set rfds;
-    FD_ZERO(&rfds);
-    FD_SET(sock, &rfds);
-    struct timeval tv{};
-    tv.tv_sec  = 0;
-    tv.tv_usec = 0;
+// Wall-clock deadline-aware recv (Slowloris protection using WSAPoll/poll).
+int recv_with_deadline(
+    NativeSocket           sock,
+    char*                  buf,
+    size_t                 cap,
+    SteadyClock::time_point deadline
+) noexcept {
+    for (;;) {
+        const auto now = SteadyClock::now();
+        if (now >= deadline) return -1;
+        const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        const int wait_ms = static_cast<int>(std::clamp<long long>(rem_ms, 1LL, 250LL));
 #if defined(_WIN32)
-    const int ready = ::select(0, &rfds, nullptr, nullptr, &tv);
+        WSAPOLLFD pfd{};
+        pfd.fd     = sock;
+        pfd.events = POLLRDNORM;
+        const int pr = ::WSAPoll(&pfd, 1u, wait_ms);
+        if (pr < 0) return -1;
+        if (pr == 0) continue;
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) return -1;
+        const int n = ::recv(sock, buf, static_cast<int>(cap), 0);
+        return n;
 #else
-    const int ready = ::select(sock + 1, &rfds, nullptr, nullptr, &tv);
+        struct pollfd pfd{};
+        pfd.fd     = sock;
+        pfd.events = POLLIN;
+        const int pr = ::poll(&pfd, 1u, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (pr == 0) continue;
+        if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) return -1;
+        const ssize_t n = ::recv(sock, buf, cap, 0);
+        if (n < 0 && errno == EINTR) continue;
+        return static_cast<int>(n);
 #endif
+    }
+}
+
+// Non-blocking peer disconnect probe without FD_SETSIZE limit (WSAPoll / poll).
+bool is_peer_disconnected(NativeSocket sock) noexcept {
+#if defined(_WIN32)
+    if (sock == INVALID_SOCKET) return true;
+    WSAPOLLFD pfd{};
+    pfd.fd     = sock;
+    pfd.events = POLLRDNORM;
+    const int ready = ::WSAPoll(&pfd, 1u, 0);
     if (ready < 0) return true;
     if (ready == 0) return false;
+    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return true;
+    if ((pfd.revents & POLLRDNORM) == 0) return false;
     char peek_buf = 0;
-#if defined(_WIN32)
     const int n = ::recv(sock, &peek_buf, 1, MSG_PEEK);
     if (n == 0) return true;
     if (n < 0) {
         const int err = ::WSAGetLastError();
         return (err != WSAEWOULDBLOCK);
     }
+    return false;
 #else
+    if (sock < 0) return true;
+    struct pollfd pfd{};
+    pfd.fd     = sock;
+    pfd.events = POLLIN;
+    const int ready = ::poll(&pfd, 1u, 0);
+    if (ready < 0) return (errno != EINTR);
+    if (ready == 0) return false;
+    if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) return true;
+    if ((pfd.revents & POLLIN) == 0) return false;
+    char peek_buf = 0;
     const ssize_t n = ::recv(sock, &peek_buf, 1u, MSG_PEEK);
     if (n == 0) return true;
     if (n < 0) {
         return (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR);
     }
-#endif
     return false;
+#endif
 }
 
 std::string to_lower_ascii(std::string_view s) {
@@ -224,6 +276,12 @@ bool is_blank_utf8(std::string_view s) noexcept {
         }
     }
     return true;
+}
+
+uint32_t clamp_u32_from_i64(int64_t v, uint32_t lo, uint32_t hi) noexcept {
+    if (v < static_cast<int64_t>(lo)) return lo;
+    if (v > static_cast<int64_t>(hi)) return hi;
+    return static_cast<uint32_t>(v);
 }
 
 const char* http_reason_phrase(int status_code) noexcept {
@@ -324,36 +382,28 @@ enum class ReadReqResult {
 };
 
 bool decode_chunked_body(
-    NativeSocket       sock,
-    std::string&       buf,
-    size_t             body_start,
-    size_t             max_body_bytes,
-    std::string&       out_body,
-    ReadReqResult&     out_err
+    NativeSocket            sock,
+    std::string&            buf,
+    size_t                  body_start,
+    size_t                  max_body_bytes,
+    SteadyClock::time_point deadline,
+    std::string&            out_body,
+    ReadReqResult&          out_err
 ) {
     out_body.clear();
-    size_t pos = body_start;
+    if (body_start > 0u) {
+        buf.erase(0u, body_start);
+    }
+    size_t pos = 0u;
+
     auto ensure_bytes = [&](size_t needed_end) -> bool {
         char tmp[4096];
         while (buf.size() < needed_end) {
-#if defined(_WIN32)
-            const int n = ::recv(sock, tmp, static_cast<int>(sizeof(tmp)), 0);
+            const int n = recv_with_deadline(sock, tmp, sizeof(tmp), deadline);
             if (n <= 0) {
                 out_err = ReadReqResult::IoError;
                 return false;
             }
-#else
-            const ssize_t n = ::recv(sock, tmp, sizeof(tmp), 0);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                out_err = ReadReqResult::IoError;
-                return false;
-            }
-            if (n == 0) {
-                out_err = ReadReqResult::IoError;
-                return false;
-            }
-#endif
             buf.append(tmp, static_cast<size_t>(n));
             if (buf.size() > max_body_bytes + 128u * 1024u) {
                 out_err = ReadReqResult::BodyTooLarge;
@@ -364,10 +414,19 @@ bool decode_chunked_body(
     };
 
     for (;;) {
+        // Compact consumed prefix so `buf` stays bounded across many small chunks.
+        if (pos > 0u) {
+            buf.erase(0u, pos);
+            pos = 0u;
+        }
         size_t line_end = std::string::npos;
         for (;;) {
             line_end = buf.find("\r\n", pos);
             if (line_end != std::string::npos) break;
+            if (buf.size() > 8192u) {
+                out_err = ReadReqResult::BadRequest;
+                return false;
+            }
             if (!ensure_bytes(buf.size() + 1u)) return false;
         }
         std::string_view size_line = trim_ascii(std::string_view(buf).substr(pos, line_end - pos));
@@ -395,7 +454,23 @@ bool decode_chunked_body(
         }
         pos = line_end + 2u;
         if (chunk_len == 0u) {
-            return true;
+            // Consume optional chunked trailer headers up to terminating empty line `\r\n`.
+            buf.erase(0u, pos);
+            constexpr size_t kMaxTrailerBytes = 64u * 1024u;
+            for (;;) {
+                if (buf.size() >= 2u && buf[0] == '\r' && buf[1] == '\n') {
+                    return true;
+                }
+                const size_t t_end = buf.find("\r\n\r\n");
+                if (t_end != std::string::npos) {
+                    return true;
+                }
+                if (buf.size() > kMaxTrailerBytes) {
+                    out_err = ReadReqResult::HeaderTooLarge;
+                    return false;
+                }
+                if (!ensure_bytes(buf.size() + 1u)) return false;
+            }
         }
         if (out_body.size() + chunk_len > max_body_bytes) {
             out_err = ReadReqResult::BodyTooLarge;
@@ -414,26 +489,21 @@ bool decode_chunked_body(
 ReadReqResult read_http_request(
     NativeSocket sock,
     size_t       max_body_bytes,
+    uint32_t     read_timeout_ms,
     HttpRequest& out_req
 ) {
     constexpr size_t kMaxHeaderBytes = 64u * 1024u;
+    const auto deadline = SteadyClock::now() + std::chrono::milliseconds(
+        std::max<uint32_t>(100u, read_timeout_ms));
+
     std::string raw;
     raw.reserve(4096u);
     char tmp[4096];
 
     size_t header_end = std::string::npos;
     while (header_end == std::string::npos) {
-#if defined(_WIN32)
-        const int n = ::recv(sock, tmp, static_cast<int>(sizeof(tmp)), 0);
+        const int n = recv_with_deadline(sock, tmp, sizeof(tmp), deadline);
         if (n <= 0) return ReadReqResult::IoError;
-#else
-        const ssize_t n = ::recv(sock, tmp, sizeof(tmp), 0);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            return ReadReqResult::IoError;
-        }
-        if (n == 0) return ReadReqResult::IoError;
-#endif
         raw.append(tmp, static_cast<size_t>(n));
         header_end = raw.find("\r\n\r\n");
         if (header_end == std::string::npos && raw.size() > kMaxHeaderBytes) {
@@ -457,6 +527,12 @@ ReadReqResult read_http_request(
     if (qpos != std::string_view::npos) target = target.substr(0u, qpos);
     out_req.path.assign(target);
 
+    bool   has_te             = false;
+    bool   te_chunked         = false;
+    bool   has_cl             = false;
+    size_t content_length     = 0u;
+    bool   expect_continue    = false;
+
     if (first_crlf != std::string_view::npos) {
         size_t pos = first_crlf + 2u;
         while (pos < hdr_block.size()) {
@@ -464,57 +540,86 @@ ReadReqResult read_http_request(
             if (next == std::string_view::npos) next = hdr_block.size();
             const std::string_view line = hdr_block.substr(pos, next - pos);
             const size_t colon = line.find(':');
-            if (colon != std::string_view::npos) {
-                std::string k = to_lower_ascii(trim_ascii(line.substr(0u, colon)));
-                std::string v(trim_ascii(line.substr(colon + 1u)));
-                out_req.headers.emplace_back(std::move(k), std::move(v));
+            if (colon == std::string_view::npos) {
+                return ReadReqResult::BadRequest;
             }
+            std::string k = to_lower_ascii(trim_ascii(line.substr(0u, colon)));
+            std::string v(trim_ascii(line.substr(colon + 1u)));
+
+            if (k == "transfer-encoding") {
+                has_te = true;
+                const std::string v_low = to_lower_ascii(v);
+                // RFC 9112: only `chunked` is supported and must be the final coding.
+                if (v_low == "chunked") {
+                    te_chunked = true;
+                } else {
+                    return ReadReqResult::BadRequest;
+                }
+            } else if (k == "content-length") {
+                if (v.empty()) return ReadReqResult::BadRequest;
+                size_t parsed_cl = 0u;
+                for (char c : v) {
+                    if (c < '0' || c > '9') return ReadReqResult::BadRequest;
+                    const size_t d = static_cast<size_t>(c - '0');
+                    if (d > max_body_bytes || parsed_cl > (max_body_bytes - d) / 10u) {
+                        return ReadReqResult::BodyTooLarge;
+                    }
+                    parsed_cl = parsed_cl * 10u + d;
+                }
+                if (has_cl && parsed_cl != content_length) {
+                    // Reject duplicate conflicting Content-Length (HTTP request smuggling).
+                    return ReadReqResult::BadRequest;
+                }
+                has_cl = true;
+                content_length = parsed_cl;
+            } else if (k == "expect") {
+                if (to_lower_ascii(v) == "100-continue") {
+                    expect_continue = true;
+                }
+            }
+
+            out_req.headers.emplace_back(std::move(k), std::move(v));
             pos = next + 2u;
         }
     }
 
+    // RFC 9112 §6.3: reject simultaneous Transfer-Encoding and Content-Length.
+    if (has_te && has_cl) {
+        return ReadReqResult::BadRequest;
+    }
+
     const size_t body_start = header_end + 4u;
-    const std::string te = to_lower_ascii(out_req.header("transfer-encoding"));
-    if (te.find("chunked") != std::string::npos) {
+    if (has_te && te_chunked) {
+        if (expect_continue && raw.size() == body_start) {
+            if (!send_all(sock, "HTTP/1.1 100 Continue\r\n\r\n")) {
+                return ReadReqResult::IoError;
+            }
+        }
         ReadReqResult err = ReadReqResult::Ok;
-        if (!decode_chunked_body(sock, raw, body_start, max_body_bytes, out_req.body, err)) {
+        if (!decode_chunked_body(sock, raw, body_start, max_body_bytes, deadline, out_req.body, err)) {
             return err;
         }
         return ReadReqResult::Ok;
     }
 
-    const std::string_view cl_sv = out_req.header("content-length");
-    if (!cl_sv.empty()) {
-        size_t content_length = 0u;
-        for (char c : cl_sv) {
-            if (c < '0' || c > '9') return ReadReqResult::BadRequest;
-            const size_t d = static_cast<size_t>(c - '0');
-            if (d > max_body_bytes || content_length > (max_body_bytes - d) / 10u) {
-                return ReadReqResult::BodyTooLarge;
-            }
-            content_length = content_length * 10u + d;
-        }
+    if (has_cl) {
         if (content_length > max_body_bytes) {
             return ReadReqResult::BodyTooLarge;
         }
-        out_req.body.reserve(content_length);
         const size_t avail = raw.size() - body_start;
+        if (expect_continue && avail < content_length) {
+            if (!send_all(sock, "HTTP/1.1 100 Continue\r\n\r\n")) {
+                return ReadReqResult::IoError;
+            }
+        }
+        out_req.body.reserve(content_length);
         if (avail > 0u) {
             out_req.body.append(raw, body_start, std::min(avail, content_length));
         }
         while (out_req.body.size() < content_length) {
             const size_t want = std::min(sizeof(tmp), content_length - out_req.body.size());
-#if defined(_WIN32)
-            const int n = ::recv(sock, tmp, static_cast<int>(want), 0);
+            const int n = recv_with_deadline(sock, tmp, want, deadline);
             if (n <= 0) return ReadReqResult::IoError;
-#else
-            const ssize_t n = ::recv(sock, tmp, want, 0);
-            if (n < 0) {
-                if (errno == EINTR) continue;
-                return ReadReqResult::IoError;
-            }
-            if (n == 0) return ReadReqResult::IoError;
-#endif
             out_req.body.append(tmp, static_cast<size_t>(n));
         }
     }
@@ -592,22 +697,35 @@ bool HttpServer::decode_base64(std::string_view b64, std::vector<uint8_t>& out) 
     };
 
     out.reserve((b64.size() * 3u) / 4u + 4u);
-    uint32_t accum = 0u;
-    int bits = 0;
-    bool seen_pad = false;
-    int pad_count = 0;
+    uint32_t accum      = 0u;
+    int      bits       = 0;
+    size_t   data_chars = 0u;
+    size_t   pad_chars  = 0u;
+    bool     seen_pad   = false;
+    int      last_val   = 0;
 
     for (unsigned char c : b64) {
         if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
         if (c == '=') {
             seen_pad = true;
-            ++pad_count;
-            if (pad_count > 2) return false;
+            ++pad_chars;
+            if (pad_chars > 2u) {
+                out.clear();
+                return false;
+            }
             continue;
         }
-        if (seen_pad) return false;
+        if (seen_pad) {
+            out.clear();
+            return false;
+        }
         const int v = decode_char(c);
-        if (v < 0) return false;
+        if (v < 0) {
+            out.clear();
+            return false;
+        }
+        ++data_chars;
+        last_val = v;
         accum = (accum << 6u) | static_cast<uint32_t>(v);
         bits += 6;
         if (bits >= 8) {
@@ -615,12 +733,37 @@ bool HttpServer::decode_base64(std::string_view b64, std::vector<uint8_t>& out) 
             out.push_back(static_cast<uint8_t>((accum >> bits) & 0xFFu));
         }
     }
-    if (bits == 6) return false; // Invalid trailing single sextet
+
+    if (data_chars == 0u) {
+        out.clear();
+        return false;
+    }
+    const size_t rem = data_chars % 4u;
+    if (rem == 1u) {
+        out.clear();
+        return false;
+    }
+    if (pad_chars > 0u) {
+        // Strict RFC 4648 padding: total length must be a multiple of 4.
+        if (((data_chars + pad_chars) % 4u) != 0u) {
+            out.clear();
+            return false;
+        }
+    }
+    // Enforce zero unused canonical trailing bits (RFC 4648 §3.5).
+    if (rem == 2u && (last_val & 0x0F) != 0) {
+        out.clear();
+        return false;
+    }
+    if (rem == 3u && (last_val & 0x03) != 0) {
+        out.clear();
+        return false;
+    }
     return true;
 }
 
 // =============================================================================
-// HttpServer lifecycle
+// HttpServer lifecycle (bounded worker pool + safe FD lifecycle)
 // =============================================================================
 
 HttpServer::HttpServer(orbiq_engine_t* engine, HttpServerConfig cfg)
@@ -680,7 +823,8 @@ orbiq_status_t HttpServer::start(std::string* err_out) {
         return ORBIQ_ERR_IO;
     }
 
-    if (::listen(sock, 64) != 0) {
+    const int backlog = static_cast<int>(std::max<uint32_t>(64u, cfg_.max_queued_conns));
+    if (::listen(sock, backlog) != 0) {
         close_socket(sock);
         if (err_out) *err_out = "Failed to listen on HTTP socket";
         return ORBIQ_ERR_IO;
@@ -698,6 +842,11 @@ orbiq_status_t HttpServer::start(std::string* err_out) {
     listen_sock_.store(from_native(sock), std::memory_order_release);
     running_.store(true, std::memory_order_release);
 
+    const uint32_t n_workers = std::max<uint32_t>(1u, cfg_.max_workers);
+    workers_.reserve(n_workers);
+    for (uint32_t i = 0u; i < n_workers; ++i) {
+        workers_.emplace_back(&HttpServer::worker_loop, this);
+    }
     accept_thread_ = std::thread(&HttpServer::accept_loop, this);
     return ORBIQ_OK;
 }
@@ -715,28 +864,36 @@ void HttpServer::stop() noexcept {
         accept_thread_.join();
     }
 
-    // Wake any blocked active client sockets so their handlers exit cleanly.
+    // Wake every queued or active client socket safely while holding `clients_mu_`
+    // (workers always call `unregister_client(ch)` BEFORE `close_socket`, preventing FD races).
     {
         std::lock_guard<std::mutex> lk(clients_mu_);
         for (SocketHandle cs : active_client_socks_) {
             shutdown_socket(to_native(cs));
         }
     }
+    queue_cv_.notify_all();
 
-    // Wait for every active request worker to finish before returning (zero dangling engine_).
+    for (auto& w : workers_) {
+        if (w.joinable()) w.join();
+    }
+    workers_.clear();
+
+    // Close any sockets that were never popped before shutdown.
+    std::vector<SocketHandle> leftover;
     {
-        std::unique_lock<std::mutex> lk(clients_mu_);
-        clients_cv_.wait(lk, [&]() { return active_workers_ == 0u; });
+        std::lock_guard<std::mutex> lk(clients_mu_);
+        while (!conn_queue_.empty()) {
+            conn_queue_.pop_front();
+        }
+        leftover.swap(active_client_socks_);
+    }
+    for (SocketHandle cs : leftover) {
+        close_socket(to_native(cs));
     }
 
     running_.store(false, std::memory_order_release);
     bound_port_.store(0u, std::memory_order_release);
-}
-
-void HttpServer::register_client(SocketHandle sock) {
-    std::lock_guard<std::mutex> lk(clients_mu_);
-    active_client_socks_.push_back(sock);
-    ++active_workers_;
 }
 
 void HttpServer::unregister_client(SocketHandle sock) {
@@ -745,11 +902,10 @@ void HttpServer::unregister_client(SocketHandle sock) {
     if (it != active_client_socks_.end()) {
         active_client_socks_.erase(it);
     }
-    if (active_workers_ > 0u) --active_workers_;
-    if (active_workers_ == 0u) clients_cv_.notify_all();
 }
 
 void HttpServer::accept_loop() {
+    const size_t max_q = std::max<uint32_t>(1u, cfg_.max_queued_conns);
     while (!stop_requested_.load(std::memory_order_acquire)) {
         const SocketHandle ls = listen_sock_.load(std::memory_order_acquire);
         if (ls == kInvalidSocket) break;
@@ -766,27 +922,67 @@ void HttpServer::accept_loop() {
         const int nodelay = 1;
         ::setsockopt(client, IPPROTO_TCP, TCP_NODELAY,
                      reinterpret_cast<const char*>(&nodelay), sizeof(nodelay));
-        set_socket_timeouts(client, cfg_.read_timeout_ms);
+        set_socket_timeouts(client, cfg_.read_timeout_ms, cfg_.read_timeout_ms);
 
         const SocketHandle ch = from_native(client);
-        register_client(ch);
-        try {
-            std::thread([this, ch]() {
-                this->handle_client(ch);
-                close_socket(to_native(ch));
-                this->unregister_client(ch);
-            }).detach();
-        } catch (...) {
-            close_socket(client);
-            unregister_client(ch);
+        bool saturated = false;
+        bool stopping  = false;
+        {
+            std::lock_guard<std::mutex> lk(clients_mu_);
+            if (stop_requested_.load(std::memory_order_acquire)) {
+                stopping = true;
+            } else if (conn_queue_.size() >= max_q) {
+                saturated = true;
+            } else {
+                active_client_socks_.push_back(ch);
+                conn_queue_.push_back(ch);
+            }
         }
+        if (stopping) {
+            close_socket(client);
+            break;
+        }
+        if (saturated) {
+            set_socket_timeouts(client, 250u, 250u);
+            send_json_error(client, 503, "server_error", "ORBIQ_ERR_OOM",
+                            "Server busy: connection queue saturated");
+            shutdown_socket(client);
+            close_socket(client);
+            continue;
+        }
+        queue_cv_.notify_one();
+    }
+}
+
+void HttpServer::worker_loop() {
+    for (;;) {
+        SocketHandle ch = kInvalidSocket;
+        {
+            std::unique_lock<std::mutex> lk(clients_mu_);
+            queue_cv_.wait(lk, [&]() {
+                return !conn_queue_.empty() || stop_requested_.load(std::memory_order_acquire);
+            });
+            if (conn_queue_.empty() && stop_requested_.load(std::memory_order_acquire)) {
+                return;
+            }
+            if (conn_queue_.empty()) continue;
+            ch = conn_queue_.front();
+            conn_queue_.pop_front();
+        }
+        if (!stop_requested_.load(std::memory_order_acquire)) {
+            handle_client(ch);
+        }
+        // Always unregister BEFORE closing FD so `stop()` can never call `shutdown()` on a closed/reused FD.
+        unregister_client(ch);
+        close_socket(to_native(ch));
     }
 }
 
 void HttpServer::handle_client(SocketHandle client_sock) {
     const NativeSocket sock = to_native(client_sock);
     HttpRequest req;
-    const ReadReqResult rres = read_http_request(sock, cfg_.max_body_bytes, req);
+    const ReadReqResult rres = read_http_request(
+        sock, cfg_.max_body_bytes, cfg_.read_timeout_ms, req);
     if (rres != ReadReqResult::Ok) {
         switch (rres) {
             case ReadReqResult::HeaderTooLarge:
@@ -978,15 +1174,15 @@ void HttpServer::handle_audio_speech(SocketHandle client_sock, std::string_view 
         params.top_p = static_cast<float>(v->as_double());
     }
     if (const auto* v = root.find("top_k"); v && v->is_int()) {
-        params.top_k = static_cast<uint32_t>(std::max<int64_t>(0, v->as_int()));
+        params.top_k = clamp_u32_from_i64(v->as_int(), 0u, std::numeric_limits<uint32_t>::max());
     }
     if (const auto* v = root.find("repetition_penalty"); v && v->is_number()) {
         params.repetition_penalty = static_cast<float>(v->as_double());
     }
     if (const auto* v = root.find("max_audio_frames"); v && v->is_int()) {
-        params.max_audio_frames = static_cast<uint32_t>(std::max<int64_t>(1, v->as_int()));
+        params.max_audio_frames = clamp_u32_from_i64(v->as_int(), 1u, std::numeric_limits<uint32_t>::max());
     } else if (const auto* v2 = root.find("max_frames"); v2 && v2->is_int()) {
-        params.max_audio_frames = static_cast<uint32_t>(std::max<int64_t>(1, v2->as_int()));
+        params.max_audio_frames = clamp_u32_from_i64(v2->as_int(), 1u, std::numeric_limits<uint32_t>::max());
     }
     if (const auto* v = root.find("seed"); v && v->is_int()) {
         params.seed = v->as_uint64();
@@ -1030,72 +1226,168 @@ void HttpServer::handle_audio_speech(SocketHandle client_sock, std::string_view 
     tel.struct_size = sizeof(orbiq_telemetry_t);
 
     if (stream_chunks) {
-        struct StreamCtx {
-            HttpServer*          server = nullptr;
-            NativeSocket         sock   = kNativeInvalid;
-            bool                 as_f32 = false;
-            bool                 headers_sent = false;
-            bool                 cancelled = false;
-            std::vector<uint8_t> scratch;
-        };
-        StreamCtx ctx;
-        ctx.server = this;
-        ctx.sock   = sock;
-        ctx.as_f32 = (response_format == "pcm_f32");
+        // Bounded per-request streaming queue decouples slow TCP socket writes from the GPU
+        // synthesis callback (which holds `EngineImpl::exec_mu_`), guaranteeing bounded backpressure
+        // and prompt cancellation on stalled clients.
+        struct StreamQueue {
+            HttpServer*                      server          = nullptr;
+            NativeSocket                     sock            = kNativeInvalid;
+            bool                             as_f32          = false;
+            size_t                           max_chunks      = 64u;
+            uint32_t                         send_timeout_ms = 5000u;
 
-        auto cb = [](const float* samples, size_t n, uint32_t sample_rate, void* ud) -> int {
-            auto* c = static_cast<StreamCtx*>(ud);
-            if (c->server->is_stopping()) {
-                c->cancelled = true;
-                return 1;
-            }
-            if (!c->headers_sent) {
+            std::mutex                       mu;
+            std::condition_variable          cv_not_empty;
+            std::condition_variable          cv_not_full;
+            std::deque<std::vector<uint8_t>> queue;
+            uint32_t                         sample_rate         = 44100u;
+            bool                             producer_done       = false;
+            bool                             abort_no_headers    = false;
+            bool                             headers_sent        = false;
+            bool                             writer_failed       = false;
+            bool                             cancelled           = false;
+        };
+
+        StreamQueue sq;
+        sq.server          = this;
+        sq.sock            = sock;
+        sq.as_f32          = (response_format == "pcm_f32");
+        sq.max_chunks      = std::max<uint32_t>(1u, cfg_.stream_queue_chunks);
+        sq.send_timeout_ms = std::max<uint32_t>(100u, cfg_.stream_send_timeout_ms);
+
+        set_socket_timeouts(sock, cfg_.read_timeout_ms, sq.send_timeout_ms);
+
+        std::thread writer_thr([&sq]() {
+            auto emit_headers = [&](uint32_t sr) -> bool {
                 std::ostringstream hdr;
                 hdr << "HTTP/1.1 200 OK\r\n"
-                    << "Content-Type: " << (c->as_f32 ? "application/octet-stream" : "audio/pcm") << "\r\n"
+                    << "Content-Type: " << (sq.as_f32 ? "application/octet-stream" : "audio/pcm") << "\r\n"
                     << "Transfer-Encoding: chunked\r\n"
-                    << "X-Orbiq-Sample-Rate: " << (sample_rate > 0u ? sample_rate : 44100u) << "\r\n"
+                    << "X-Orbiq-Sample-Rate: " << (sr > 0u ? sr : 44100u) << "\r\n"
                     << "Access-Control-Allow-Origin: *\r\n"
                     << "Connection: close\r\n\r\n";
-                if (!send_all(c->sock, hdr.str())) {
-                    c->cancelled = true;
-                    return 1;
-                }
-                c->headers_sent = true;
-            }
-            if (n == 0u || !samples) return 0;
+                return send_all(sq.sock, hdr.str());
+            };
 
-            bool ok = false;
-            if (c->as_f32) {
-                ok = send_http_chunk(c->sock, samples, n * sizeof(float));
-            } else {
-                float_to_pcm16_le(samples, n, c->scratch);
-                ok = send_http_chunk(c->sock, c->scratch.data(), c->scratch.size());
+            bool sent_hdr = false;
+            for (;;) {
+                std::vector<uint8_t> chunk;
+                uint32_t sr = 44100u;
+                bool done = false;
+                bool abort_hdr = false;
+                {
+                    std::unique_lock<std::mutex> lk(sq.mu);
+                    sq.cv_not_empty.wait(lk, [&]() {
+                        return !sq.queue.empty() || sq.producer_done || sq.writer_failed;
+                    });
+                    if (sq.writer_failed) return;
+                    sr = sq.sample_rate;
+                    if (!sq.queue.empty()) {
+                        chunk = std::move(sq.queue.front());
+                        sq.queue.pop_front();
+                        sq.cv_not_full.notify_one();
+                    } else if (sq.producer_done) {
+                        done      = true;
+                        abort_hdr = sq.abort_no_headers;
+                    }
+                }
+                if (done) {
+                    if (!abort_hdr) {
+                        if (!sent_hdr) {
+                            if (emit_headers(sr)) {
+                                sent_hdr = true;
+                                std::lock_guard<std::mutex> lk(sq.mu);
+                                sq.headers_sent = true;
+                            }
+                        }
+                        if (sent_hdr) {
+                            (void)send_all(sq.sock, "0\r\n\r\n", 5u);
+                        }
+                    }
+                    return;
+                }
+                if (!sent_hdr) {
+                    if (!emit_headers(sr)) {
+                        std::lock_guard<std::mutex> lk(sq.mu);
+                        sq.writer_failed = true;
+                        sq.cv_not_full.notify_all();
+                        return;
+                    }
+                    sent_hdr = true;
+                    {
+                        std::lock_guard<std::mutex> lk(sq.mu);
+                        sq.headers_sent = true;
+                    }
+                }
+                if (!chunk.empty() && !send_http_chunk(sq.sock, chunk.data(), chunk.size())) {
+                    std::lock_guard<std::mutex> lk(sq.mu);
+                    sq.writer_failed = true;
+                    sq.cv_not_full.notify_all();
+                    return;
+                }
             }
-            if (!ok) {
-                c->cancelled = true;
-                return 1; // Review Focus #4: immediately trigger ORBIQ_ERR_CANCELLED
+        });
+
+        auto cb = [](const float* samples, size_t n, uint32_t sample_rate, void* ud) -> int {
+            auto* q = static_cast<StreamQueue*>(ud);
+            if (q->server->is_stopping()) {
+                std::lock_guard<std::mutex> lk(q->mu);
+                q->cancelled = true;
+                return 1;
             }
+            std::vector<uint8_t> encoded;
+            if (samples && n > 0u) {
+                if (q->as_f32) {
+                    encoded.resize(n * sizeof(float));
+                    std::memcpy(encoded.data(), samples, encoded.size());
+                } else {
+                    float_to_pcm16_le(samples, n, encoded);
+                }
+            }
+
+            std::unique_lock<std::mutex> lk(q->mu);
+            if (sample_rate > 0u) q->sample_rate = sample_rate;
+            if (q->writer_failed) {
+                q->cancelled = true;
+                return 1;
+            }
+            const bool space_ok = q->cv_not_full.wait_for(
+                lk, std::chrono::milliseconds(q->send_timeout_ms), [&]() {
+                    return q->queue.size() < q->max_chunks ||
+                           q->writer_failed ||
+                           q->server->is_stopping();
+                });
+            if (!space_ok || q->writer_failed || q->server->is_stopping()) {
+                q->cancelled     = true;
+                q->writer_failed = true;
+                lk.unlock();
+                shutdown_socket(q->sock);
+                q->cv_not_empty.notify_all();
+                return 1;
+            }
+            q->queue.push_back(std::move(encoded));
+            lk.unlock();
+            q->cv_not_empty.notify_one();
             return 0;
         };
 
         st = orbiq_session_synthesize_tts(
-            session.handle, input_text.data(), input_text.size(), &params, cb, &ctx, &tel);
-        if (st == ORBIQ_OK) {
-            if (!ctx.headers_sent) {
-                std::ostringstream hdr;
-                hdr << "HTTP/1.1 200 OK\r\n"
-                    << "Content-Type: " << (ctx.as_f32 ? "application/octet-stream" : "audio/pcm") << "\r\n"
-                    << "Transfer-Encoding: chunked\r\n"
-                    << "X-Orbiq-Sample-Rate: 44100\r\n"
-                    << "Access-Control-Allow-Origin: *\r\n"
-                    << "Connection: close\r\n\r\n";
-                (void)send_all(sock, hdr.str());
+            session.handle, input_text.data(), input_text.size(), &params, cb, &sq, &tel);
+        const std::string synth_err = orbiq_last_error();
+
+        {
+            std::lock_guard<std::mutex> lk(sq.mu);
+            sq.producer_done = true;
+            if (st != ORBIQ_OK && !sq.headers_sent && sq.queue.empty()) {
+                sq.abort_no_headers = true;
             }
-            (void)send_all(sock, "0\r\n\r\n", 5u);
-        } else if (!ctx.headers_sent && !ctx.cancelled) {
+        }
+        sq.cv_not_empty.notify_all();
+        if (writer_thr.joinable()) writer_thr.join();
+
+        if (st != ORBIQ_OK && !sq.headers_sent && !sq.cancelled) {
             send_json_error(sock, status_to_http_code(st), "inference_error",
-                            orbiq_status_string(st), orbiq_engine_last_error(engine_));
+                            orbiq_status_string(st), synth_err);
         }
         return;
     }
@@ -1132,7 +1424,7 @@ void HttpServer::handle_audio_speech(SocketHandle client_sock, std::string_view 
     }
     if (st != ORBIQ_OK) {
         send_json_error(sock, status_to_http_code(st), "inference_error",
-                        orbiq_status_string(st), orbiq_engine_last_error(engine_));
+                        orbiq_status_string(st), orbiq_last_error());
         return;
     }
 
@@ -1202,7 +1494,7 @@ void HttpServer::handle_chat_completions(SocketHandle client_sock, std::string_v
     orbiq_gen_params_t params{};
     orbiq_gen_params_default(&params);
     if (const auto* v = root.find("max_tokens"); v && v->is_int()) {
-        params.max_new_tokens = static_cast<uint32_t>(std::max<int64_t>(1, v->as_int()));
+        params.max_new_tokens = clamp_u32_from_i64(v->as_int(), 1u, std::numeric_limits<uint32_t>::max());
     }
     if (const auto* v = root.find("temperature"); v && v->is_number()) {
         params.temperature = static_cast<float>(v->as_double());
@@ -1211,7 +1503,7 @@ void HttpServer::handle_chat_completions(SocketHandle client_sock, std::string_v
         params.top_p = static_cast<float>(v->as_double());
     }
     if (const auto* v = root.find("top_k"); v && v->is_int()) {
-        params.top_k = static_cast<uint32_t>(std::max<int64_t>(0, v->as_int()));
+        params.top_k = clamp_u32_from_i64(v->as_int(), 0u, std::numeric_limits<uint32_t>::max());
     }
     if (const auto* v = root.find("seed"); v && v->is_int()) {
         params.seed = v->as_uint64();
@@ -1237,7 +1529,7 @@ void HttpServer::handle_chat_completions(SocketHandle client_sock, std::string_v
         engine_, prompt.data(), prompt.size(), &params, tok_cb, &gctx, &tel);
     if (st != ORBIQ_OK) {
         send_json_error(sock, status_to_http_code(st), "inference_error",
-                        orbiq_status_string(st), orbiq_engine_last_error(engine_));
+                        orbiq_status_string(st), orbiq_last_error());
         return;
     }
 
@@ -1252,7 +1544,8 @@ void HttpServer::handle_chat_completions(SocketHandle client_sock, std::string_v
         << json_escape(gctx.text) << "\"},\"finish_reason\":\"stop\"}]"
         << ",\"usage\":{\"prompt_tokens\":" << tel.prompt_tokens
         << ",\"completion_tokens\":" << tel.generated_tokens
-        << ",\"total_tokens\":" << (tel.prompt_tokens + tel.generated_tokens) << "}}";
+        << ",\"total_tokens\":" << (tel.prompt_tokens + tel.generated_tokens)
+        << "}}";
     send_json_response(sock, 200, oss.str());
 }
 
