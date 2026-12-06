@@ -1,3 +1,5 @@
+#include "api/engine_impl.h"
+#include "models/model_runner.h"
 #include "runtime/memory_planner.h"
 #include "runtime/scheduler.h"
 #include "tests/common/synthetic_fixtures.h"
@@ -5,6 +7,9 @@
 #include "tests/common/test_harness.h"
 
 #include <atomic>
+#include <chrono>
+#include <cstring>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -247,6 +252,186 @@ ORBIQ_TEST(RuntimeCpu, SchedulerReapsOldRequestsAndConcurrentStress) {
     EXPECT_EQ(st.active_slots, 0u);
     EXPECT_EQ(st.queued_count, 0u);
     EXPECT_LE(sched.tracked_request_count(), 64u);
+}
+
+namespace {
+
+class MockTtsRunner final : public orbiq::models::IModelRunner {
+public:
+    std::atomic<bool> in_synth{false};
+    std::atomic<bool> allow_finish{false};
+    std::atomic<int>  gen_calls{0};
+    bool              loaded = true;
+    uint64_t          vram_used = 123456789ULL;
+
+    orbiq_status_t load(const std::string&, const orbiq_open_options_t&, std::string*) override {
+        loaded = true;
+        return ORBIQ_OK;
+    }
+    void close() noexcept override { loaded = false; }
+    bool is_loaded() const noexcept override { return loaded; }
+
+    orbiq::models::ModelCapabilities capabilities() const noexcept override {
+        orbiq::models::ModelCapabilities c{};
+        c.supports_tts             = loaded;
+        c.supports_text_generation = false;
+        c.supports_voice_cloning   = loaded;
+        c.native_sample_rate       = 44100u;
+        return c;
+    }
+
+    orbiq_model_info_t model_info() const noexcept override {
+        orbiq_model_info_t info{};
+        info.struct_size      = sizeof(info);
+        info.format_version   = 1u;
+        info.active_tier      = ORBIQ_TIER_H;
+        info.vram_used_bytes  = vram_used;
+        std::strncpy(info.architecture, "mock-drama3", sizeof(info.architecture) - 1u);
+        return info;
+    }
+
+    orbiq_telemetry_t last_telemetry() const noexcept override {
+        orbiq_telemetry_t t{};
+        t.struct_size = sizeof(t);
+        return t;
+    }
+
+    orbiq_status_t verify_weights(bool, std::string*) const override { return ORBIQ_OK; }
+
+    orbiq_status_t synthesize_tts(
+        const orbiq::models::TtsRequest&,
+        orbiq_pcm_callback_t pcm_cb,
+        void*                user_data,
+        orbiq_telemetry_t*   out_telemetry,
+        std::string*
+    ) override {
+        in_synth.store(true, std::memory_order_release);
+        while (!allow_finish.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        vram_used = 222222222ULL;
+        const float sample = 0.25f;
+        if (pcm_cb) (void)pcm_cb(&sample, 1u, 44100u, user_data);
+        if (out_telemetry) {
+            out_telemetry->struct_size = sizeof(orbiq_telemetry_t);
+            out_telemetry->audio_samples = 1ULL;
+        }
+        return ORBIQ_OK;
+    }
+
+    orbiq_status_t generate_text(
+        const orbiq::models::TextGenRequest&,
+        orbiq_token_callback_t,
+        void*,
+        orbiq_telemetry_t*,
+        std::string* err_out
+    ) override {
+        gen_calls.fetch_add(1, std::memory_order_relaxed);
+        if (err_out) *err_out = "Text generation is not supported by this TTS model";
+        return ORBIQ_ERR_UNSUPPORTED;
+    }
+};
+
+} // namespace
+
+ORBIQ_TEST(RuntimeCpu, EngineImplNonBlockingMetadataAndValidation) {
+    using namespace orbiq::api;
+
+    auto mock_up = std::make_unique<MockTtsRunner>();
+    auto* mock = mock_up.get();
+    EngineImpl engine(std::move(mock_up));
+
+    // 1. generate_text must reject NaN / out-of-range sampling params BEFORE touching runner!
+    auto dummy_tok_cb = [](int32_t, const char*, size_t, void*) -> int { return 0; };
+    orbiq_gen_params_t gp{};
+    orbiq_gen_params_default(&gp);
+    gp.temperature = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_EQ(engine.generate_text("hello", 5u, &gp, dummy_tok_cb, nullptr, nullptr),
+              ORBIQ_ERR_INVALID_ARG);
+    EXPECT_EQ(mock->gen_calls.load(), 0);
+
+    orbiq_gen_params_default(&gp);
+    gp.top_p = 1.5f;
+    EXPECT_EQ(engine.generate_text("hello", 5u, &gp, dummy_tok_cb, nullptr, nullptr),
+              ORBIQ_ERR_INVALID_ARG);
+    EXPECT_EQ(mock->gen_calls.load(), 0);
+
+    orbiq_gen_params_default(&gp);
+    gp.repetition_penalty = -0.5f;
+    EXPECT_EQ(engine.generate_text("hello", 5u, &gp, dummy_tok_cb, nullptr, nullptr),
+              ORBIQ_ERR_INVALID_ARG);
+    EXPECT_EQ(mock->gen_calls.load(), 0);
+
+    orbiq_gen_params_default(&gp);
+    EXPECT_EQ(engine.generate_text("hello", 5u, &gp, dummy_tok_cb, nullptr, nullptr),
+              ORBIQ_ERR_UNSUPPORTED);
+    EXPECT_EQ(mock->gen_calls.load(), 1);
+
+    // 2. inspect(), capabilities(), and is_open() must NOT block while synthesize_tts() holds exec_mu_!
+    auto dummy_pcm_cb = [](const float*, size_t, uint32_t, void*) -> int { return 0; };
+    std::atomic<orbiq_status_t> synth_st{ORBIQ_ERR_INTERNAL};
+    std::thread synth_thr([&]() {
+        synth_st.store(engine.synthesize_tts("hello", 5u, nullptr, dummy_pcm_cb, nullptr, nullptr));
+    });
+
+    while (!mock->in_synth.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    // Release synth after 150ms on a separate timer thread so a blocking inspect() won't hang forever,
+    // while still clearly violating the < 30ms non-blocking SLA!
+    std::thread release_thr([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        mock->allow_finish.store(true, std::memory_order_release);
+    });
+
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool open_now = engine.is_open();
+    orbiq_model_info_t info{};
+    info.struct_size = sizeof(info);
+    const orbiq_status_t ist = engine.inspect(&info);
+    const auto caps = engine.capabilities();
+    const double elapsed_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - t0).count();
+
+    release_thr.join();
+    synth_thr.join();
+
+    EXPECT_EQ(synth_st.load(), ORBIQ_OK);
+    EXPECT_TRUE(open_now);
+    EXPECT_EQ(ist, ORBIQ_OK);
+    EXPECT_TRUE(caps.supports_tts);
+    EXPECT_FALSE(caps.supports_text_generation);
+    EXPECT_LT(elapsed_ms, 50.0);
+
+    // After synthesize_tts finishes, cached model_info should reflect refreshed vram_used_bytes!
+    orbiq_model_info_t info_after{};
+    info_after.struct_size = sizeof(info_after);
+    EXPECT_EQ(engine.inspect(&info_after), ORBIQ_OK);
+    EXPECT_EQ(info_after.vram_used_bytes, 222222222ULL);
+
+    // 3. Out-of-order `orbiq_engine_close` BEFORE `orbiq_session_close` must NOT UAF!
+    {
+        auto mock2 = std::make_unique<MockTtsRunner>();
+        mock2->allow_finish.store(true);
+        auto impl = std::make_shared<EngineImpl>(std::move(mock2));
+        orbiq_engine_t* eng = wrap_engine_impl_for_test(impl);
+        REQUIRE_TRUE(eng != nullptr);
+
+        orbiq_session_t* sess = nullptr;
+        REQUIRE_EQ(orbiq_session_create(eng, &sess), ORBIQ_OK);
+        REQUIRE_TRUE(sess != nullptr);
+
+        // Close engine handle BEFORE session handle!
+        orbiq_engine_close(eng);
+
+        // Session must still safely hold its shared_ptr<EngineImpl>, cleanly reporting not loaded.
+        EXPECT_FALSE(impl->is_open());
+        const orbiq_status_t st = orbiq_session_synthesize_tts(
+            sess, "hello", 5u, nullptr, dummy_pcm_cb, nullptr, nullptr);
+        EXPECT_EQ(st, ORBIQ_ERR_INVALID_ARG);
+        orbiq_session_close(sess);
+    }
 }
 
 ORBIQ_TEST_MAIN("test_runtime_cpu")

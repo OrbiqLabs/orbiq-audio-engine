@@ -160,10 +160,27 @@ orbiq_status_t verify_local_path(
 // =============================================================================
 
 EngineImpl::EngineImpl(std::unique_ptr<models::IModelRunner> runner)
-    : runner_(std::move(runner)) {}
+    : runner_(std::move(runner)) {
+    refresh_metadata_locked();
+}
 
 EngineImpl::~EngineImpl() {
     close();
+}
+
+void EngineImpl::refresh_metadata_locked() noexcept {
+    const bool open_now = (runner_ != nullptr && runner_->is_loaded());
+    orbiq_model_info_t info{};
+    models::ModelCapabilities caps{};
+    if (open_now) {
+        info = runner_->model_info();
+        info.struct_size = sizeof(orbiq_model_info_t);
+        caps = runner_->capabilities();
+    }
+    std::lock_guard<std::mutex> lk(meta_mu_);
+    open_cached_       = open_now;
+    cached_model_info_ = info;
+    cached_caps_       = caps;
 }
 
 void EngineImpl::record_error(const std::string& msg) {
@@ -196,6 +213,14 @@ orbiq_status_t EngineImpl::open(
         return st;
     }
 
+    std::lock_guard<std::mutex> lk(exec_mu_);
+    // Release any previously loaded runner BEFORE loading the new one so VRAM is freed first.
+    if (runner_) {
+        runner_->close();
+        runner_.reset();
+        refresh_metadata_locked();
+    }
+
     auto runner = models::create_drama3_runner();
     if (!runner) {
         err = "Failed to allocate Drama3Runner";
@@ -212,12 +237,10 @@ orbiq_status_t EngineImpl::open(
         return st;
     }
 
+    runner_ = std::move(runner);
+    refresh_metadata_locked();
     {
-        std::lock_guard<std::mutex> lk(exec_mu_);
-        runner_ = std::move(runner);
-    }
-    {
-        std::lock_guard<std::mutex> lk(meta_mu_);
+        std::lock_guard<std::mutex> mlk(meta_mu_);
         last_error_.clear();
         std::memset(&last_telemetry_, 0, sizeof(last_telemetry_));
         last_telemetry_.struct_size = sizeof(orbiq_telemetry_t);
@@ -231,11 +254,12 @@ void EngineImpl::close() noexcept {
         runner_->close();
         runner_.reset();
     }
+    refresh_metadata_locked();
 }
 
 bool EngineImpl::is_open() const noexcept {
-    std::lock_guard<std::mutex> lk(exec_mu_);
-    return runner_ != nullptr && runner_->is_loaded();
+    std::lock_guard<std::mutex> lk(meta_mu_);
+    return open_cached_;
 }
 
 orbiq_status_t EngineImpl::inspect(orbiq_model_info_t* out_info) const {
@@ -247,12 +271,12 @@ orbiq_status_t EngineImpl::inspect(orbiq_model_info_t* out_info) const {
         set_thread_last_error("out_info->struct_size mismatch");
         return ORBIQ_ERR_INVALID_ARG;
     }
-    std::lock_guard<std::mutex> lk(exec_mu_);
-    if (!runner_ || !runner_->is_loaded()) {
+    std::lock_guard<std::mutex> lk(meta_mu_);
+    if (!open_cached_) {
         set_thread_last_error("Engine is not loaded");
         return ORBIQ_ERR_INVALID_ARG;
     }
-    *out_info = runner_->model_info();
+    *out_info = cached_model_info_;
     out_info->struct_size = sizeof(orbiq_model_info_t);
     return ORBIQ_OK;
 }
@@ -342,6 +366,7 @@ orbiq_status_t EngineImpl::synthesize_tts(
             return ORBIQ_ERR_INVALID_ARG;
         }
         st = runner_->synthesize_tts(req, pcm_cb, user_data, &tel, &err);
+        refresh_metadata_locked();
     }
 
     tel.struct_size = sizeof(orbiq_telemetry_t);
@@ -394,6 +419,13 @@ orbiq_status_t EngineImpl::generate_text(
         orbiq_gen_params_default(&eff_params);
     }
 
+    if (!std::isfinite(eff_params.temperature) || eff_params.temperature < 0.0f ||
+        !std::isfinite(eff_params.top_p) || eff_params.top_p < 0.0f || eff_params.top_p > 1.0f ||
+        !std::isfinite(eff_params.repetition_penalty) || eff_params.repetition_penalty < 0.0f) {
+        record_error("Invalid text generation sampling hyperparameters");
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+
     models::TextGenRequest req{};
     req.prompt_utf8.assign(prompt_sv.data(), prompt_sv.size());
     req.params = eff_params;
@@ -410,6 +442,7 @@ orbiq_status_t EngineImpl::generate_text(
             return ORBIQ_ERR_INVALID_ARG;
         }
         st = runner_->generate_text(req, tok_cb, user_data, &tel, &err);
+        refresh_metadata_locked();
     }
 
     tel.struct_size = sizeof(orbiq_telemetry_t);
@@ -449,9 +482,9 @@ const char* EngineImpl::last_error() const noexcept {
 }
 
 models::ModelCapabilities EngineImpl::capabilities() const noexcept {
-    std::lock_guard<std::mutex> lk(exec_mu_);
-    if (!runner_ || !runner_->is_loaded()) return {};
-    return runner_->capabilities();
+    std::lock_guard<std::mutex> lk(meta_mu_);
+    if (!open_cached_) return {};
+    return cached_caps_;
 }
 
 orbiq_status_t SessionImpl::synthesize_tts(

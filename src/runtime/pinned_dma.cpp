@@ -284,6 +284,12 @@ orbiq_status_t PinnedExpertStore::materialize_pinned_uva(
     }
     if (total_bytes == 0u) return ORBIQ_OK;
 
+    // Snapshot original mmap-backed descriptors before first mutation so `release_pinned_uva()`
+    // can cleanly restore them without dangling pointers if UVA installation fails.
+    if (orig_experts_.empty()) {
+        orig_experts_ = experts_;
+    }
+
     // Allocate into a new backing buffer first so re-materialization never frees
     // pointers still referenced by `experts_` before copying, and failures remain atomic.
     cuda::PinnedBuffer new_backing;
@@ -418,8 +424,23 @@ std::vector<cuda::DeviceExpertSlot> PinnedExpertStore::collect_uva_slots() const
     return out;
 }
 
+void PinnedExpertStore::release_pinned_uva() noexcept {
+    if (!orig_experts_.empty()) {
+        experts_ = std::move(orig_experts_);
+        orig_experts_.clear();
+    } else {
+        for (auto& e : experts_) {
+            e.uva_slot          = cuda::DeviceExpertSlot{};
+            e.uva_slot_host_ptr = nullptr;
+            e.uva_slot_bytes    = 0u;
+        }
+    }
+    pinned_backing_.free();
+}
+
 void PinnedExpertStore::clear() noexcept {
     pinned_backing_.free();
+    orig_experts_.clear();
     experts_.clear();
     num_layers_        = 0u;
     experts_per_layer_ = 0u;

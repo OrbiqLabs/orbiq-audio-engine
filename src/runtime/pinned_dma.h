@@ -97,6 +97,10 @@ public:
     // Collects all `num_layers * experts_per_layer` UVA fallback `DeviceExpertSlot` entries.
     std::vector<cuda::DeviceExpertSlot> collect_uva_slots() const;
 
+    // Releases any materialized pinned UVA backing buffer and restores original
+    // mmap-backed `ExpertHostDesc` pointers so DMA fallback remains valid with zero leaked RAM.
+    void release_pinned_uva() noexcept;
+
     void clear() noexcept;
 
     const ExpertHostDesc* find(uint32_t layer_idx, uint32_t expert_idx) const noexcept;
@@ -108,6 +112,7 @@ private:
     uint32_t                    num_layers_        = 0u;
     uint32_t                    experts_per_layer_ = 0u;
     std::vector<ExpertHostDesc> experts_;
+    std::vector<ExpertHostDesc> orig_experts_;
     cuda::PinnedBuffer          pinned_backing_;
 };
 

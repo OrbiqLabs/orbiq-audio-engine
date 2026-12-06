@@ -278,15 +278,15 @@ orbiq_status_t run_moe_block(
     const cuda::DevicePtr layer_tbl = ctx.expert_cache.device_layer_table(L);
     if ((st = ctx.codec.moe_gate_up_swiglu_dev(
             ly.routed_codec, layer_tbl, ws.d_topk_ids, x_data, x_sc, x_sum, ws.d_moe_h_f32,
-            B, K, inter, H, ly.routed_lut, stream)) != ORBIQ_OK ||
+            B, K, inter, H, ly.routed_lut, stream, E)) != ORBIQ_OK ||
         (st = ctx.codec.rht_moe_down_prep_dev(
             ly.routed_codec, layer_tbl, ws.d_topk_ids, ws.d_moe_h_f32,
             ws.d_moe_h_data, routed_is_q4 ? 0ULL : ws.d_moe_h_sc, routed_is_q4 ? 0ULL : ws.d_moe_h_sum,
-            B, K, inter, ly.routed_down_seed, ly.routed_rht_mode, stream)) != ORBIQ_OK ||
+            B, K, inter, ly.routed_down_seed, ly.routed_rht_mode, stream, E)) != ORBIQ_OK ||
         (st = ctx.codec.moe_down_reduce_dev(
             ly.routed_codec, layer_tbl, ws.d_topk_ids, ws.d_topk_w,
             ws.d_moe_h_data, routed_is_q4 ? 0ULL : ws.d_moe_h_sc, routed_is_q4 ? 0ULL : ws.d_moe_h_sum,
-            ws.d_tmp_h, B, K, H, inter, ly.routed_lut, stream)) != ORBIQ_OK ||
+            ws.d_tmp_h, B, K, H, inter, ly.routed_lut, stream, E)) != ORBIQ_OK ||
         (st = ctx.ops.axpy(ws.d_h, ws.d_tmp_h, 1.0f, B * H, stream)) != ORBIQ_OK) {
         if (err_out && err_out->empty()) *err_out = ctx.codec.last_error();
         return st;

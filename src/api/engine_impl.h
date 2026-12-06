@@ -88,18 +88,24 @@ private:
     mutable std::mutex                    exec_mu_;
     mutable std::mutex                    meta_mu_;
     std::unique_ptr<models::IModelRunner> runner_;
+    bool                                  open_cached_ = false;
+    orbiq_model_info_t                    cached_model_info_{};
+    models::ModelCapabilities             cached_caps_{};
     orbiq_telemetry_t                     last_telemetry_{};
     std::string                           last_error_;
 
     void record_error(const std::string& msg);
+    void refresh_metadata_locked() noexcept;
 };
 
 // Concrete backing implementation for opaque `orbiq_session_t`.
+// Holds a `std::shared_ptr<EngineImpl>` so out-of-order `orbiq_engine_close()` before
+// `orbiq_session_close()` never causes a use-after-free.
 class SessionImpl {
 public:
-    explicit SessionImpl(EngineImpl* engine) noexcept : engine_(engine) {}
+    explicit SessionImpl(std::shared_ptr<EngineImpl> engine) noexcept : engine_(std::move(engine)) {}
 
-    EngineImpl* engine() const noexcept { return engine_; }
+    EngineImpl* engine() const noexcept { return engine_.get(); }
 
     orbiq_status_t synthesize_tts(
         const char*               text_utf8,
@@ -111,8 +117,12 @@ public:
     );
 
 private:
-    EngineImpl* engine_ = nullptr;
+    std::shared_ptr<EngineImpl> engine_;
 };
+
+// Internal C++ test factory (not part of the public C11 ABI) wrapping a custom `EngineImpl`
+// (e.g. with a mock `IModelRunner`) into an opaque `orbiq_engine_t*` owned via `orbiq_engine_close()`.
+orbiq_engine_t* wrap_engine_impl_for_test(std::shared_ptr<EngineImpl> impl);
 
 } // namespace orbiq::api
 

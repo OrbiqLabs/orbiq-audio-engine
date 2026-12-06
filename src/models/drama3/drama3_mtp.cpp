@@ -268,6 +268,12 @@ orbiq_status_t run_mtp_decode_step(
     rpar.eos_index          = -1;
     rpar.update_ring        = false;
 
+    const bool can_graph_mtp =
+        (graph_cache != nullptr && graph_cache->is_initialized() &&
+         slot_idx == 0u && is_sem && teacher_c_res == nullptr &&
+         h_normed_f32 == ws.d_last_h_final);
+    const cuda::DevicePtr d_sample_params = can_graph_mtp ? graph_cache->device_sample_params() : 0ULL;
+
     auto run_mtp_kernels = [&](cuda::StreamHandle kstream) -> orbiq_status_t {
         cuda::DevicePtr cur_h = h_normed_f32;
         cuda::DevicePtr nxt_h = ws.d_mtp_h_a;
@@ -339,26 +345,21 @@ orbiq_status_t run_mtp_decode_step(
                 const cuda::DevicePtr out_c_dev = ws.d_mtp_codes + static_cast<size_t>(r_idx + 1u) * sizeof(int32_t);
                 kst = ctx.ops.sample_semantic_ras_gpu(
                     ws.d_mtp_logits, 0ULL, 0ULL, 0, 0u,
-                    rpar, ws.d_mtp_rng, out_c_dev, 1u, ml.head_res.M, kstream);
+                    rpar, ws.d_mtp_rng, out_c_dev, 1u, ml.head_res.M, kstream, d_sample_params);
                 if (kst != ORBIQ_OK) return kst;
             }
         }
         return ORBIQ_OK;
     };
 
-    const bool can_graph_mtp =
-        (graph_cache != nullptr && graph_cache->is_initialized() &&
-         slot_idx == 0u && is_sem && teacher_c_res == nullptr &&
-         h_normed_f32 == ws.d_last_h_final);
     if (can_graph_mtp) {
-        uint32_t tbits = 0u, pbits = 0u;
-        std::memcpy(&tbits, &rpar.temperature, sizeof(uint32_t));
-        std::memcpy(&pbits, &rpar.top_p, sizeof(uint32_t));
-        uint32_t variant = 0x4D545000u ^ (tbits * 2654435761u) ^ (pbits * 2246822519u) ^
-                           (static_cast<uint32_t>(rpar.top_k) * 3266489917u);
-        if (variant == 0u) variant = 1u; // reserve variant 0 for backbone graph
+        // Single cached MTP CUDA Graph (`variant_tag = 1u`) across ALL `(temp, top_p, top_k)` tuples:
+        // dynamic sampling params are uploaded via event-fenced async H2D prior to graph launch.
+        const cuda::DeviceSampleParams dsp = cuda::DeviceSampleParams::from_ras_params(rpar);
+        st = graph_cache->update_sample_params_async(dsp, stream);
+        if (st != ORBIQ_OK) return st;
         st = graph_cache->capture_or_replay(
-            runtime::GraphCacheKey{1u, variant}, stream, run_mtp_kernels, nullptr, err_out);
+            runtime::GraphCacheKey{1u, 1u}, stream, run_mtp_kernels, nullptr, err_out);
     } else {
         st = run_mtp_kernels(stream);
     }

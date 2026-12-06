@@ -41,6 +41,40 @@ orbiq_status_t CudaGraphCache::init(const cuda::CudaDriver& driver, std::string*
     }
     std::memset(h_scalars_pinned_.host_ptr(), 0, ring_bytes);
     scalar_ring_cursor_ = 0u;
+    scalar_ring_used_.fill(false);
+
+    st = d_sample_params_.allocate(driver, sizeof(cuda::DeviceSampleParams));
+    if (st != ORBIQ_OK) {
+        if (err_out) *err_out = "CudaGraphCache: failed allocating device sample params";
+        shutdown();
+        return st;
+    }
+    st = d_sample_params_.zero(nullptr);
+    if (st != ORBIQ_OK) {
+        shutdown();
+        return st;
+    }
+
+    const size_t sp_ring_bytes =
+        static_cast<size_t>(kScalarRingSlots) * sizeof(cuda::DeviceSampleParams);
+    st = h_sample_params_pinned_.allocate(driver, sp_ring_bytes, cuda::kCuMemHostAllocPortable);
+    if (st != ORBIQ_OK) {
+        if (err_out) *err_out = "CudaGraphCache: failed allocating pinned host sample params ring";
+        shutdown();
+        return st;
+    }
+    std::memset(h_sample_params_pinned_.host_ptr(), 0, sp_ring_bytes);
+    sample_ring_cursor_ = 0u;
+    sample_ring_used_.fill(false);
+
+    for (uint32_t i = 0u; i < kScalarRingSlots; ++i) {
+        if ((st = scalar_ring_events_[i].create(driver, cuda::kCuEventDisableTiming)) != ORBIQ_OK ||
+            (st = sample_ring_events_[i].create(driver, cuda::kCuEventDisableTiming)) != ORBIQ_OK) {
+            if (err_out) *err_out = "CudaGraphCache: failed creating ring fence events";
+            shutdown();
+            return st;
+        }
+    }
 
     captures_    = 0ULL;
     replays_     = 0ULL;
@@ -54,10 +88,26 @@ void CudaGraphCache::invalidate_all() noexcept {
 
 void CudaGraphCache::shutdown() noexcept {
     graphs_.clear();
+    for (uint32_t i = 0u; i < kScalarRingSlots; ++i) {
+        if (scalar_ring_used_[i] && scalar_ring_events_[i].valid()) {
+            (void)scalar_ring_events_[i].synchronize();
+        }
+        if (sample_ring_used_[i] && sample_ring_events_[i].valid()) {
+            (void)sample_ring_events_[i].synchronize();
+        }
+        scalar_ring_events_[i].destroy();
+        sample_ring_events_[i].destroy();
+        scalar_ring_used_[i] = false;
+        sample_ring_used_[i] = false;
+    }
+    h_sample_params_pinned_.free();
+    d_sample_params_.free();
     h_scalars_pinned_.free();
     d_scalars_.free();
-    driver_      = nullptr;
-    initialized_ = false;
+    scalar_ring_cursor_ = 0u;
+    sample_ring_cursor_ = 0u;
+    driver_             = nullptr;
+    initialized_        = false;
 }
 
 cuda::DevicePtr CudaGraphCache::device_token_ids() const noexcept {
@@ -76,19 +126,62 @@ cuda::DevicePtr CudaGraphCache::device_positions() const noexcept {
     return initialized_ ? (d_scalars_.ptr() + offsetof(GraphStepScalars, positions)) : 0ULL;
 }
 
+cuda::DevicePtr CudaGraphCache::device_sample_params() const noexcept {
+    return initialized_ ? d_sample_params_.ptr() : 0ULL;
+}
+
 orbiq_status_t CudaGraphCache::update_step_scalars_async(
     const GraphStepScalars& scalars,
     cuda::StreamHandle      stream
 ) {
     if (!initialized_) return ORBIQ_ERR_INVALID_ARG;
     const uint32_t slot = scalar_ring_cursor_++ % kScalarRingSlots;
+    if (scalar_ring_used_[slot] && scalar_ring_events_[slot].valid()) {
+        const orbiq_status_t wst = scalar_ring_events_[slot].synchronize();
+        if (wst != ORBIQ_OK) return wst;
+        scalar_ring_used_[slot] = false;
+    }
     uint8_t* h_slot =
         static_cast<uint8_t*>(h_scalars_pinned_.host_ptr()) +
         static_cast<size_t>(slot) * sizeof(GraphStepScalars);
     std::memcpy(h_slot, &scalars, sizeof(GraphStepScalars));
-    return stream
-        ? driver_->memcpy_htod_async(d_scalars_.ptr(), h_slot, sizeof(GraphStepScalars), stream)
-        : driver_->memcpy_htod(d_scalars_.ptr(), h_slot, sizeof(GraphStepScalars));
+    if (stream) {
+        orbiq_status_t st = driver_->memcpy_htod_async(
+            d_scalars_.ptr(), h_slot, sizeof(GraphStepScalars), stream);
+        if (st != ORBIQ_OK) return st;
+        st = scalar_ring_events_[slot].record(stream);
+        if (st != ORBIQ_OK) return st;
+        scalar_ring_used_[slot] = true;
+        return ORBIQ_OK;
+    }
+    return driver_->memcpy_htod(d_scalars_.ptr(), h_slot, sizeof(GraphStepScalars));
+}
+
+orbiq_status_t CudaGraphCache::update_sample_params_async(
+    const cuda::DeviceSampleParams& params,
+    cuda::StreamHandle              stream
+) {
+    if (!initialized_) return ORBIQ_ERR_INVALID_ARG;
+    const uint32_t slot = sample_ring_cursor_++ % kScalarRingSlots;
+    if (sample_ring_used_[slot] && sample_ring_events_[slot].valid()) {
+        const orbiq_status_t wst = sample_ring_events_[slot].synchronize();
+        if (wst != ORBIQ_OK) return wst;
+        sample_ring_used_[slot] = false;
+    }
+    uint8_t* h_slot =
+        static_cast<uint8_t*>(h_sample_params_pinned_.host_ptr()) +
+        static_cast<size_t>(slot) * sizeof(cuda::DeviceSampleParams);
+    std::memcpy(h_slot, &params, sizeof(cuda::DeviceSampleParams));
+    if (stream) {
+        orbiq_status_t st = driver_->memcpy_htod_async(
+            d_sample_params_.ptr(), h_slot, sizeof(cuda::DeviceSampleParams), stream);
+        if (st != ORBIQ_OK) return st;
+        st = sample_ring_events_[slot].record(stream);
+        if (st != ORBIQ_OK) return st;
+        sample_ring_used_[slot] = true;
+        return ORBIQ_OK;
+    }
+    return driver_->memcpy_htod(d_sample_params_.ptr(), h_slot, sizeof(cuda::DeviceSampleParams));
 }
 
 bool CudaGraphCache::has_graph(GraphCacheKey key) const noexcept {
@@ -154,16 +247,18 @@ orbiq_status_t CudaGraphCache::capture_or_replay(
         return st;
     }
 
-    auto [ins_it, ok] = graphs_.emplace(key, std::move(exec));
-    ++captures_;
-    if (out_was_captured) *out_was_captured = true;
-
-    st = ins_it->second.launch(stream);
+    // Launch BEFORE inserting into `graphs_` so a failed initial launch never leaves a broken
+    // `CUgraphExec` cached (or leaks it on destruction).
+    st = exec.launch(stream);
     if (st != ORBIQ_OK) {
         if (err_out) *err_out = "CudaGraphCache: initial graph launch failed: " + driver_->last_error();
         return st;
     }
+
+    graphs_.emplace(key, std::move(exec));
+    ++captures_;
     ++replays_;
+    if (out_was_captured) *out_was_captured = true;
     return ORBIQ_OK;
 }
 

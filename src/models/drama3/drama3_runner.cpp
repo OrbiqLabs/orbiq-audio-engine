@@ -55,9 +55,16 @@ inline void set_err(std::string* err, const std::string& msg) {
 
 bool is_blank_utf8(std::string_view sv) noexcept {
     for (unsigned char ch : sv) {
-        if (!std::isspace(ch)) return false;
+        if (ch > 0x20u) return false;
+        if (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n' && ch != '\v' && ch != '\f') {
+            return false;
+        }
     }
     return true;
+}
+
+fs::path utf8_path(std::string_view p) {
+    return fs::path(std::u8string_view(reinterpret_cast<const char8_t*>(p.data()), p.size()));
 }
 
 void copy_cstr(char* dst, size_t dst_cap, const std::string& src) noexcept {
@@ -157,13 +164,9 @@ orbiq_status_t Drama3Runner::process_step_topk_and_promote(
 
     expert_cache_.begin_layer_epoch();
 
-    struct MissCand {
-        uint32_t freq;
-        uint32_t L;
-        uint32_t E;
-    };
-    MissCand misses[320];
-    uint32_t n_miss = 0u;
+    scratch_misses_.clear();
+    const size_t cap = static_cast<size_t>(num_L) * K;
+    if (scratch_misses_.capacity() < cap) scratch_misses_.reserve(cap);
 
     for (uint32_t L = 0u; L < num_L; ++L) {
         if (!weights_.layers()[L].has_routed_moe) continue;
@@ -180,9 +183,7 @@ orbiq_status_t Drama3Runner::process_step_topk_and_promote(
                 ++prof->expert_freq[fi];
             }
             if (!expert_cache_.record_external_access(L, ue)) {
-                if (n_miss < 320u) {
-                    misses[n_miss++] = MissCand{expert_freq_[fi], L, ue};
-                }
+                scratch_misses_.push_back(MissCand{expert_freq_[fi], L, ue});
             }
         }
     }
@@ -195,16 +196,15 @@ orbiq_status_t Drama3Runner::process_step_topk_and_promote(
         expert_cache_.decay_frequencies();
     }
 
-    if (n_miss == 0u) return ORBIQ_OK;
+    if (scratch_misses_.empty()) return ORBIQ_OK;
 
-    std::sort(misses, misses + n_miss, [](const MissCand& a, const MissCand& b) {
-        return a.freq > b.freq;
-    });
+    std::sort(scratch_misses_.begin(), scratch_misses_.end(),
+              [](const MissCand& a, const MissCand& b) { return a.freq > b.freq; });
 
     const uint32_t max_prom = (expert_cache_.free_slot_count() > 0u) ? 64u : 8u;
     uint32_t promoted_cnt = 0u;
-    for (uint32_t i = 0u; i < n_miss && promoted_cnt < max_prom; ++i) {
-        const MissCand& m = misses[i];
+    for (size_t i = 0u; i < scratch_misses_.size() && promoted_cnt < max_prom; ++i) {
+        const MissCand& m = scratch_misses_[i];
         // Require at least 2 accesses to evict a resident expert (zero 1-off thrashing)
         if (expert_cache_.free_slot_count() == 0u && m.freq < 2u) break;
         const auto* desc = expert_store_.find(m.L, m.E);
@@ -212,7 +212,10 @@ orbiq_status_t Drama3Runner::process_step_topk_and_promote(
         bool promoted = false;
         const orbiq_status_t st = async_dma_.promote_expert_lfu_async(
             *desc, expert_cache_, m.freq, stream, &promoted, err_out);
-        if (st != ORBIQ_OK) return st;
+        if (st != ORBIQ_OK) {
+            if (stream) (void)driver_.stream_synchronize(stream);
+            return st;
+        }
         if (promoted) ++promoted_cnt;
     }
     if (out_promoted) *out_promoted = promoted_cnt;
@@ -221,12 +224,14 @@ orbiq_status_t Drama3Runner::process_step_topk_and_promote(
 
 void Drama3Runner::track_vram_peak() noexcept {
     if (!driver_.is_open()) return;
+    const uint64_t exact_live = driver_.live_alloc_bytes();
+    vram_used_bytes_ = exact_live;
     uint64_t f = 0ULL, t = 0ULL;
-    if (driver_.mem_get_info(&f, &t) == ORBIQ_OK) {
-        const uint64_t used = (vram_free_at_open_ > f) ? (vram_free_at_open_ - f) : 0ULL;
-        vram_used_bytes_ = used;
-        if (used > peak_vram_bytes_) peak_vram_bytes_ = used;
+    uint64_t delta_used = 0ULL;
+    if (driver_.mem_get_info(&f, &t) == ORBIQ_OK && vram_free_at_open_ > f) {
+        delta_used = vram_free_at_open_ - f;
     }
+    peak_vram_bytes_ = std::max({peak_vram_bytes_, delta_used, driver_.peak_alloc_bytes(), exact_live});
 }
 
 void Drama3Runner::close() noexcept {
@@ -275,6 +280,7 @@ void Drama3Runner::close() noexcept {
     loaded_               = false;
     uva_zero_sync_mode_   = false;
     expert_freq_.clear();
+    scratch_misses_.clear();
     decode_token_counter_ = 0ULL;
 }
 
@@ -324,7 +330,7 @@ orbiq_status_t Drama3Runner::load(
     if (st != ORBIQ_OK) { close(); return st; }
 
     codec_backend_ = std::make_unique<cuda::CudaCodecBackend>(driver_, ptx_registry_);
-    st = codec_backend_->reserve_scratch(32u, 6144u);
+    st = codec_backend_->reserve_scratch(32u, std::max<uint32_t>(6144u, cfg_.hidden_size * 2u));
     if (st != ORBIQ_OK) {
         set_err(err_out, "Drama3Runner: CudaCodecBackend::reserve_scratch failed: " + codec_backend_->last_error());
         close();
@@ -333,6 +339,10 @@ orbiq_status_t Drama3Runner::load(
 
     st = ops_.init(driver_, ptx_registry_, err_out);
     if (st != ORBIQ_OK) { close(); return st; }
+
+    // Wire scratch reallocation callbacks so cached CUDA Graphs never dereference freed scratch pointers.
+    codec_backend_->set_scratch_realloc_callback([this]() { graph_cache_.invalidate_all(); });
+    ops_.set_scratch_realloc_callback([this]() { graph_cache_.invalidate_all(); });
 
     if ((st = compute_stream_.create(driver_, cuda::kCuStreamNonBlocking)) != ORBIQ_OK ||
         (st = dac_stream_.create(driver_, cuda::kCuStreamNonBlocking)) != ORBIQ_OK ||
@@ -369,45 +379,44 @@ orbiq_status_t Drama3Runner::load(
     // 5. Compute execution tier & VRAM partition plan (`Tier S`, `Tier M`, or `Tier H <= 4,900 MiB`)
     plan_ = runtime::MemoryPlanner::plan(
         omoe_reader_, dac_vram_bytes, vram_free_at_open_, opts, vram_total_at_open_);
+    if (!plan_.fits_budget) {
+        set_err(err_out, "Drama3Runner::load: model does not fit within available VRAM budget for requested tier");
+        close();
+        return ORBIQ_ERR_OOM;
+    }
 
     // 6. Load pinned-core Drama-3 backbone + MTP weights & index routed experts.
-    //    Unpacks `Q4_KWT_L16` dense + MTP tensors at load time into zero-LUT `dp4a` format:
-    //    - Tier H (6-8 GB): `UINT6-asym-b256` (6.125 bpw, 31.75 dB SQNR) -> cuts dense DRAM traffic 25%
-    //      and saves 546 MiB VRAM (+700 hot expert slots!) vs W8A8 while staying <= 4,900 MiB.
-    //    - Tier S / Tier M (12 GB+): lossless `W8A8-b256` (8.06 bpw, 43.15 dB SQNR) in surplus VRAM.
-    size_t i8_dense_budget_bytes = 0u;
-    drama3::DenseUnpackMode unpack_mode = drama3::DenseUnpackMode::U6_b256;
+    //    Single source of truth from `MemoryPlanner::plan()` (`plan_.dense_unpack_mode` +
+    //    `plan_.dense_unpack_extra_bytes`), with optional env overrides for debugging.
+    auto to_loader_unpack = [](runtime::DenseUnpackMode m) noexcept -> drama3::DenseUnpackMode {
+        switch (m) {
+            case runtime::DenseUnpackMode::U6_b256: return drama3::DenseUnpackMode::U6_b256;
+            case runtime::DenseUnpackMode::I8_b256: return drama3::DenseUnpackMode::I8_b256;
+            default:                                return drama3::DenseUnpackMode::None;
+        }
+    };
+    drama3::DenseUnpackMode unpack_mode = to_loader_unpack(plan_.dense_unpack_mode);
+    size_t i8_dense_budget_bytes = static_cast<size_t>(plan_.dense_unpack_extra_bytes);
+
     if (const char* env_mode = std::getenv("ORBIQ_DENSE_MODE")) {
         if (std::strcmp(env_mode, "q4") == 0) {
             unpack_mode = drama3::DenseUnpackMode::None;
+            i8_dense_budget_bytes = 0u;
         } else if (std::strcmp(env_mode, "i8") == 0) {
             unpack_mode = drama3::DenseUnpackMode::I8_b256;
+            if (i8_dense_budget_bytes == 0u) i8_dense_budget_bytes = 2048ULL * 1024ULL * 1024ULL;
         } else {
             unpack_mode = drama3::DenseUnpackMode::U6_b256;
+            if (i8_dense_budget_bytes == 0u) i8_dense_budget_bytes = 1200ULL * 1024ULL * 1024ULL;
         }
-    } else if (plan_.all_experts_resident) {
-        unpack_mode = drama3::DenseUnpackMode::I8_b256;
     }
-
     if (unpack_mode != drama3::DenseUnpackMode::None) {
         if (const char* env_i8 = std::getenv("ORBIQ_I8_DENSE_MB")) {
             const unsigned long long mb = std::strtoull(env_i8, nullptr, 10);
             i8_dense_budget_bytes = static_cast<size_t>(mb) * 1024ULL * 1024ULL;
-        } else if (plan_.all_experts_resident) {
-            const uint64_t est_all_exp = static_cast<uint64_t>(cfg_.num_layers) * cfg_.num_experts * 800ULL * 1024ULL;
-            const uint64_t est_base    = dac_vram_bytes + (2048ULL * 1024ULL * 1024ULL) + est_all_exp;
-            if (vram_free_at_open_ > est_base + (1536ULL * 1024ULL * 1024ULL)) {
-                i8_dense_budget_bytes = 2048ULL * 1024ULL * 1024ULL;
-            }
-        } else {
-            const bool env_disable_uva = (std::getenv("ORBIQ_DISABLE_UVA") != nullptr);
-            const uint64_t avail_ram   = query_available_host_ram_bytes();
-            const bool uva_feasible    = !env_disable_uva &&
-                (plan_.enable_uva_zero_copy || avail_ram >= (10ULL * 1024ULL * 1024ULL * 1024ULL));
-            if (uva_feasible && vram_free_at_open_ >= (4800ULL * 1024ULL * 1024ULL)) {
-                i8_dense_budget_bytes = 1200ULL * 1024ULL * 1024ULL;
-            }
         }
+    } else {
+        i8_dense_budget_bytes = 0u;
     }
 
     st = weights_.load(
@@ -415,6 +424,14 @@ orbiq_status_t Drama3Runner::load(
         plan_.embed_on_gpu, expert_store_, compute_stream_.handle(), err_out,
         i8_dense_budget_bytes, unpack_mode);
     if (st != ORBIQ_OK) { close(); return st; }
+
+    // Verify MTP KV geometry matches the shared backbone KV pool before allocating.
+    if (cfg_.mtp.enabled && !weights_.mtp_layers().empty() &&
+        (cfg_.mtp.n_kv_head != cfg_.num_key_value_heads || cfg_.mtp.head_dim != cfg_.head_dim)) {
+        set_err(err_out, "Drama3Runner::load: MTP KV head dimensions differ from backbone KV pool");
+        close();
+        return ORBIQ_ERR_UNSUPPORTED;
+    }
 
     // 7. Pre-allocate KvGdnPool (10 backbone + 13 MTP KV layers, 30 DeltaNet layers) & Workspace
     const uint32_t max_seq = (opts.max_seq_len > 0u) ? opts.max_seq_len : 2048u;
@@ -460,12 +477,12 @@ orbiq_status_t Drama3Runner::load(
     constexpr uint64_t kSafetyReserve   = 48ULL * 1024ULL * 1024ULL;
     constexpr uint64_t kMinFreeHeadroom = 256ULL * 1024ULL * 1024ULL;
     constexpr uint64_t kTierHAllocCap   = 4830ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kSmallGpuMaxVram = 6656ULL * 1024ULL * 1024ULL;
 
-    // Respect explicit user `--vram-budget-mb` if set; otherwise on Tier H avoid double-subtracting
-    // WDDM reserve (`vram_free_at_open_` already reflects live desktop usage) while strictly
-    // enforcing `peak <= 4,900 MiB` (`kTierHAllocCap`) and `>= 256 MiB` live GPU free headroom.
+    // Trust `plan_.vram_budget_bytes` (e.g. 8-16 GB Tier H GPUs keep their full budget);
+    // only enforce the <= 4,830 MiB Tier-H cap on <= 6.5 GiB GPUs (e.g. RTX 2060 6 GB WDDM).
     uint64_t eff_budget = plan_.vram_budget_bytes;
-    if (plan_.tier == ORBIQ_TIER_H) {
+    if (plan_.tier == ORBIQ_TIER_H && vram_total_at_open_ <= kSmallGpuMaxVram) {
         const uint64_t user_cap = (opts.vram_budget_mb > 0u)
             ? (static_cast<uint64_t>(opts.vram_budget_mb) * 1024ULL * 1024ULL)
             : kTierHAllocCap;
@@ -485,10 +502,17 @@ orbiq_status_t Drama3Runner::load(
     if (plan_.all_experts_resident && (static_cast<uint64_t>(total_experts) * slot_bytes <= avail_for_cache)) {
         slot_count = total_experts;
     } else {
+        plan_.tier                 = ORBIQ_TIER_H;
         plan_.all_experts_resident = false;
         plan_.enable_cuda_graph    = false;
-        const uint32_t max_fit = static_cast<uint32_t>(avail_for_cache / slot_bytes);
-        slot_count = std::min<uint32_t>(total_experts, std::max<uint32_t>(max_fit, std::min<uint32_t>(64u, total_experts)));
+        const uint32_t max_fit   = static_cast<uint32_t>(avail_for_cache / slot_bytes);
+        const uint32_t min_slots = std::min<uint32_t>(8u, total_experts);
+        if (max_fit < min_slots) {
+            set_err(err_out, "Drama3Runner::load: insufficient VRAM headroom for minimum ExpertLruCache slots");
+            close();
+            return ORBIQ_ERR_OOM;
+        }
+        slot_count = std::min<uint32_t>(total_experts, max_fit);
     }
     plan_.lru_slot_count = slot_count;
 
@@ -513,6 +537,7 @@ orbiq_status_t Drama3Runner::load(
                     plan_.enable_uva_zero_copy = true;
                     uva_zero_sync_mode_        = true;
                     expert_freq_.assign(total_experts, 0u);
+                    scratch_misses_.reserve(static_cast<size_t>(cfg_.num_layers) * cfg_.top_k);
                     decode_token_counter_      = 0ULL;
                     if (opts.disable_cuda_graph == 0u) {
                         plan_.enable_cuda_graph = true;
@@ -521,6 +546,9 @@ orbiq_status_t Drama3Runner::load(
                             if (st != ORBIQ_OK) { close(); return st; }
                         }
                     }
+                } else {
+                    expert_store_.release_pinned_uva();
+                    plan_.enable_uva_zero_copy = false;
                 }
             } else {
                 plan_.enable_uva_zero_copy = false;
@@ -572,7 +600,7 @@ orbiq_status_t Drama3Runner::load(
 ModelCapabilities Drama3Runner::capabilities() const noexcept {
     ModelCapabilities c{};
     c.supports_tts             = loaded_ && has_dac_ && cfg_.mtp.enabled;
-    c.supports_text_generation = loaded_;
+    c.supports_text_generation = false;
     c.supports_voice_cloning   = loaded_ && has_dac_ && dac_codec_.encoder().is_ready();
     c.native_sample_rate       = has_dac_ ? audio::DacDecoder::kSampleRate : 0u;
     return c;
@@ -640,9 +668,42 @@ orbiq_status_t Drama3Runner::encode_reference_pcm(
 
     // Drain compute_stream so ExpertLruCache slots can be safely borrowed at frame boundary!
     (void)compute_stream_.synchronize();
-    audio::DacTransientAllocator talloc = expert_cache_.make_dac_borrow_allocator();
-    const orbiq_status_t st = dac_codec_.encode_wav_transient(
-        codec_zip_, &talloc, pcm_44k1_mono, out_codes_tx10, out_frames, compute_stream_.handle(), err_out);
+
+    orbiq_status_t st = ORBIQ_OK;
+    if (plan_.all_experts_resident) {
+        // Tier S/M: try direct VRAM allocation first so 100% resident experts stay untouched.
+        std::string direct_err;
+        st = dac_codec_.encode_wav_transient(
+            codec_zip_, nullptr, pcm_44k1_mono, out_codes_tx10, out_frames,
+            compute_stream_.handle(), &direct_err);
+        if (st == ORBIQ_ERR_OOM) {
+            // Fall back to borrowing from ExpertLruCache and restore every evicted expert before returning!
+            std::vector<runtime::EvictedExpert> evicted;
+            audio::DacTransientAllocator talloc = expert_cache_.make_dac_borrow_allocator(&evicted);
+            st = dac_codec_.encode_wav_transient(
+                codec_zip_, &talloc, pcm_44k1_mono, out_codes_tx10, out_frames,
+                compute_stream_.handle(), err_out);
+            for (const auto& ev : evicted) {
+                const auto* desc = expert_store_.find(ev.layer_idx, ev.expert_idx);
+                if (!desc) continue;
+                const orbiq_status_t rst = async_dma_.upload_expert_sync(
+                    *desc, expert_cache_, compute_stream_.handle(), err_out);
+                if (rst != ORBIQ_OK && st == ORBIQ_OK) st = rst;
+            }
+            if (!evicted.empty()) {
+                const orbiq_status_t fst = expert_cache_.flush_device_table(compute_stream_.handle());
+                if (fst != ORBIQ_OK && st == ORBIQ_OK) st = fst;
+                (void)compute_stream_.synchronize();
+            }
+        } else if (st != ORBIQ_OK && err_out) {
+            *err_out = direct_err;
+        }
+    } else {
+        audio::DacTransientAllocator talloc = expert_cache_.make_dac_borrow_allocator();
+        st = dac_codec_.encode_wav_transient(
+            codec_zip_, &talloc, pcm_44k1_mono, out_codes_tx10, out_frames,
+            compute_stream_.handle(), err_out);
+    }
     track_vram_peak();
     return st;
 }
@@ -705,6 +766,29 @@ orbiq_status_t Drama3Runner::synthesize_tts(
     orbiq_telemetry_t*   out_telemetry,
     std::string*         err_out
 ) {
+    return synthesize_tts_impl(req, nullptr, pcm_cb, user_data, out_telemetry, err_out);
+}
+
+orbiq_status_t Drama3Runner::synthesize_tts_with_codes(
+    const TtsRequest&     req,
+    std::vector<int32_t>& out_codes_tx10,
+    orbiq_pcm_callback_t  pcm_cb,
+    void*                 user_data,
+    orbiq_telemetry_t*    out_telemetry,
+    std::string*          err_out
+) {
+    return synthesize_tts_impl(req, &out_codes_tx10, pcm_cb, user_data, out_telemetry, err_out);
+}
+
+orbiq_status_t Drama3Runner::synthesize_tts_impl(
+    const TtsRequest&     req,
+    std::vector<int32_t>* out_codes_tx10,
+    orbiq_pcm_callback_t  pcm_cb,
+    void*                 user_data,
+    orbiq_telemetry_t*    out_telemetry,
+    std::string*          err_out
+) {
+    if (out_codes_tx10) out_codes_tx10->clear();
     if (!loaded_) {
         set_err(err_out, "Drama3Runner::synthesize_tts: model not loaded");
         return ORBIQ_ERR_INVALID_ARG;
@@ -739,7 +823,7 @@ orbiq_status_t Drama3Runner::synthesize_tts(
     const bool has_any_ref   = has_ref_bytes || has_ref_path;
     const std::string ref_txt_str = (params.reference_text != nullptr && params.reference_text[0] != '\0')
         ? std::string(params.reference_text)
-        : std::string("Hello.");
+        : std::string();
 
     std::vector<tokenizer::Drama3Reference> refs;
     std::string ref_wav_str = has_ref_path ? std::string(params.reference_wav_path) : std::string();
@@ -768,6 +852,7 @@ orbiq_status_t Drama3Runner::synthesize_tts(
                 std::vector<float> ref_pcm;
                 orbiq_status_t ws_st = core::WavIo::read_mono_44k1(wav_span, ref_pcm, nullptr, err_out);
                 if (ws_st != ORBIQ_OK) return ws_st;
+                core::WavIo::preprocess_voice_reference(ref_pcm);
                 tokenizer::Drama3Reference r{};
                 r.text        = ref_txt_str;
                 r.n_codebooks = cfg_.mtp.num_codebooks;
@@ -777,13 +862,14 @@ orbiq_status_t Drama3Runner::synthesize_tts(
             }
         } else {
             std::error_code ec;
-            const auto sz = fs::file_size(ref_wav_str, ec);
+            const fs::path ref_fs_path = utf8_path(ref_wav_str);
+            const auto sz = fs::file_size(ref_fs_path, ec);
             if (ec) {
                 set_err(err_out, "Drama3Runner: reference WAV not found: " + ref_wav_str);
                 return ORBIQ_ERR_IO;
             }
             ref_fsize = static_cast<uint64_t>(sz);
-            const auto mt = fs::last_write_time(ref_wav_str, ec);
+            const auto mt = fs::last_write_time(ref_fs_path, ec);
             if (!ec) ref_mtime = static_cast<int64_t>(mt.time_since_epoch().count());
 
             if (prefix_cache_on && ref_prefix_cache_.valid && !ref_prefix_cache_.using_bytes &&
@@ -798,6 +884,7 @@ orbiq_status_t Drama3Runner::synthesize_tts(
                 std::vector<float> ref_pcm;
                 orbiq_status_t ws_st = core::WavIo::read_mono_44k1(ref_wav_str, ref_pcm, nullptr, err_out);
                 if (ws_st != ORBIQ_OK) return ws_st;
+                core::WavIo::preprocess_voice_reference(ref_pcm);
                 tokenizer::Drama3Reference r{};
                 r.text        = ref_txt_str;
                 r.n_codebooks = cfg_.mtp.num_codebooks;
@@ -967,7 +1054,7 @@ orbiq_status_t Drama3Runner::synthesize_tts(
     tel.prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
 
     // 5. Autoregressive Frame Loop (GPU RAS Sampler + 13L MTP + Overlapped Async Causal DAC)
-    const uint32_t max_frames = (params.max_audio_frames > 0u) ? params.max_audio_frames : 200u;
+    const uint32_t max_frames = (params.max_audio_frames > 0u) ? params.max_audio_frames : 512u;
     const uint32_t max_seq    = kv_pool_.config().max_seq_len;
     const float    temp       = (params.temperature >= 0.0f) ? params.temperature : 0.7f;
     const float    top_p      = (params.top_p > 0.0f && params.top_p <= 1.0f) ? params.top_p : 0.8f;
@@ -1125,6 +1212,10 @@ orbiq_status_t Drama3Runner::synthesize_tts(
 
         chunk_codes.push_back(c0);
         for (uint32_t k = 0u; k < n_res; ++k) chunk_codes.push_back(c_res[k]);
+        if (out_codes_tx10 != nullptr) {
+            out_codes_tx10->push_back(c0);
+            for (uint32_t k = 0u; k < n_res; ++k) out_codes_tx10->push_back(c_res[k]);
+        }
         ++tel.generated_tokens;
 
         // 5C. Overlapped Async Causal `DacDecoder` on `dac_stream` every `dac_chunk_frames_` frames
@@ -1274,39 +1365,18 @@ orbiq_status_t Drama3Runner::synthesize_tts(
 }
 
 orbiq_status_t Drama3Runner::generate_text(
-    const TextGenRequest&  req,
-    orbiq_token_callback_t tok_cb,
-    void*                  user_data,
-    orbiq_telemetry_t*     out_telemetry,
-    std::string*           err_out
+    const TextGenRequest&,
+    orbiq_token_callback_t,
+    void*,
+    orbiq_telemetry_t*,
+    std::string* err_out
 ) {
     if (!loaded_) {
         set_err(err_out, "Drama3Runner::generate_text: model not loaded");
         return ORBIQ_ERR_INVALID_ARG;
     }
-    if (is_blank_utf8(req.prompt_utf8)) {
-        set_err(err_out, "Drama3Runner::generate_text: empty prompt");
-        return ORBIQ_ERR_INVALID_ARG;
-    }
-    TtsRequest treq{};
-    treq.text_utf8                 = req.prompt_utf8;
-    treq.params.struct_size        = sizeof(orbiq_tts_params_t);
-    treq.params.sample_rate        = audio::DacDecoder::kSampleRate;
-    treq.params.temperature        = req.params.temperature;
-    treq.params.top_p              = req.params.top_p;
-    treq.params.top_k              = req.params.top_k;
-    treq.params.repetition_penalty = req.params.repetition_penalty;
-    treq.params.max_audio_frames   = (req.params.max_new_tokens > 0u) ? req.params.max_new_tokens : 64u;
-    treq.params.seed               = req.params.seed;
-
-    const orbiq_status_t st = synthesize_tts(treq, nullptr, nullptr, out_telemetry, err_out);
-    if (st == ORBIQ_OK && tok_cb != nullptr) {
-        constexpr char kTag[] = "[audio synthesized]";
-        if (tok_cb(0, kTag, sizeof(kTag) - 1u, user_data) != 0) {
-            return ORBIQ_ERR_CANCELLED;
-        }
-    }
-    return st;
+    set_err(err_out, "Drama3Runner: Fish Drama-3 is a speech-synthesis (TTS) model; text generation is unsupported");
+    return ORBIQ_ERR_UNSUPPORTED;
 }
 
 } // namespace orbiq::models

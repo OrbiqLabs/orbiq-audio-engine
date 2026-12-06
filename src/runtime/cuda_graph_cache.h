@@ -3,8 +3,10 @@
 
 #include "backend/cuda/codec_backend.h"
 #include "backend/cuda/cuda_driver.h"
+#include "backend/cuda/ops_dispatcher.h"
 #include "orbiq/engine.h"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -71,11 +73,19 @@ public:
     cuda::DevicePtr device_slot_ids() const noexcept;
     cuda::DevicePtr device_seq_lens() const noexcept;
     cuda::DevicePtr device_positions() const noexcept;
+    cuda::DevicePtr device_sample_params() const noexcept;
 
-    // Async H2D update of device step scalars on `stream` (zero host sync).
+    // Async H2D update of device step scalars on `stream` (event-fenced pinned ring, zero host sync unless wrapping).
     orbiq_status_t update_step_scalars_async(
         const GraphStepScalars& scalars,
         cuda::StreamHandle      stream
+    );
+
+    // Async H2D update of device sampling params on `stream` for single-graph MTP replay
+    // across arbitrary `(temperature, top_p, top_k)` without recompiling or caching new graphs.
+    orbiq_status_t update_sample_params_async(
+        const cuda::DeviceSampleParams& params,
+        cuda::StreamHandle              stream
     );
 
     bool has_graph(GraphCacheKey key) const noexcept;
@@ -98,6 +108,14 @@ private:
     cuda::DeviceBuffer      d_scalars_;
     cuda::PinnedBuffer      h_scalars_pinned_; // kScalarRingSlots * sizeof(GraphStepScalars)
     uint32_t                scalar_ring_cursor_ = 0u;
+    std::array<cuda::CudaEvent, kScalarRingSlots> scalar_ring_events_{};
+    std::array<bool, kScalarRingSlots>            scalar_ring_used_{};
+
+    cuda::DeviceBuffer      d_sample_params_;
+    cuda::PinnedBuffer      h_sample_params_pinned_; // kScalarRingSlots * sizeof(DeviceSampleParams)
+    uint32_t                sample_ring_cursor_ = 0u;
+    std::array<cuda::CudaEvent, kScalarRingSlots> sample_ring_events_{};
+    std::array<bool, kScalarRingSlots>            sample_ring_used_{};
 
     std::unordered_map<GraphCacheKey, cuda::CudaGraphExec, GraphCacheKeyHash> graphs_;
     uint64_t captures_ = 0ULL;

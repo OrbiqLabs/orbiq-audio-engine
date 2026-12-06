@@ -838,9 +838,241 @@ ORBIQ_TEST(TierHAndGraph, SyntheticCompactedQ2MoETierHAndUvaParity) {
         }
         EXPECT_EQ(uva_worst, 0.0f);
         EXPECT_EQ(td_worst, 0.0f);
+
+        // Verify `release_pinned_uva()` frees pinned backing & restores valid mmap pointers!
+        store.release_pinned_uva();
+        EXPECT_FALSE(store.has_pinned_uva());
+        REQUIRE_TRUE(store.find(0u, 0u) != nullptr);
+        EXPECT_TRUE(store.find(0u, 0u)->gw_ptr != nullptr);
+        EXPECT_FALSE(store.find(0u, 0u)->is_tiled);
     }
 
     EXPECT_EQ(driver.live_alloc_bytes(), live_before);
+}
+
+ORBIQ_TEST(TierHAndGraph, CudaGraphHardeningSingleGraphMtpAndTierSMBorrowRestore) {
+    using namespace orbiq::cuda;
+    using namespace orbiq::runtime;
+
+    CudaDriver driver;
+    std::string err;
+    REQUIRE_EQ(driver.open(0, &err), ORBIQ_OK);
+    const uint64_t live_before = driver.live_alloc_bytes();
+
+    {
+        PtxKernelRegistry registry;
+        REQUIRE_EQ(registry.load_all(driver, true, &err), ORBIQ_OK);
+        CudaOpsDispatcher ops;
+        REQUIRE_EQ(ops.init(driver, registry, &err), ORBIQ_OK);
+        CudaCodecBackend codec(driver, registry);
+        REQUIRE_EQ(codec.reserve_scratch(4u, 512u), ORBIQ_OK);
+
+        CudaStream stream;
+        REQUIRE_EQ(stream.create(driver), ORBIQ_OK);
+
+        CudaGraphCache graph_cache;
+        REQUIRE_EQ(graph_cache.init(driver, &err), ORBIQ_OK);
+
+        codec.set_scratch_realloc_callback([&]() { graph_cache.invalidate_all(); });
+        ops.set_scratch_realloc_callback([&]() { graph_cache.invalidate_all(); });
+
+        // 1. Failed capture body must NOT cache any graph or leak CUgraphExec.
+        bool was_cap = true;
+        EXPECT_EQ(graph_cache.capture_or_replay(
+                      GraphCacheKey{1u, 99u}, stream.handle(),
+                      [](StreamHandle) -> orbiq_status_t { return ORBIQ_ERR_INTERNAL; },
+                      &was_cap, &err),
+                  ORBIQ_ERR_INTERNAL);
+        EXPECT_FALSE(was_cap);
+        EXPECT_EQ(graph_cache.stats().cached_count, 0u);
+        EXPECT_EQ(driver.live_graph_exec_count(), 0ULL);
+
+        // 2. Single-graph MTP sampling across 20 distinct `(temp, top_p, top_k)` tuples:
+        //    graph count MUST remain == 1 while dynamically obeying updated device params!
+        constexpr uint32_t kV = 1024u;
+        DeviceBuffer d_logits, d_rng, d_out;
+        REQUIRE_EQ(d_logits.allocate(driver, kV * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(d_rng.allocate(driver, sizeof(uint64_t)), ORBIQ_OK);
+        REQUIRE_EQ(d_out.allocate(driver, sizeof(int32_t)), ORBIQ_OK);
+
+        std::vector<float> h_logits(kV, -10.0f);
+        // Put argmax at 77, and 15 close runner-ups so stochastic sampling explores multiple tokens!
+        h_logits[77] = 5.0f;
+        for (uint32_t i = 0u; i < 15u; ++i) {
+            h_logits[100u + i] = 4.9f - 0.01f * static_cast<float>(i);
+        }
+        REQUIRE_EQ(d_logits.copy_from_host(h_logits.data(), h_logits.size() * sizeof(float)), ORBIQ_OK);
+
+        uint64_t seed = 0xCAFEBABE12345678ULL;
+        REQUIRE_EQ(d_rng.copy_from_host(&seed, sizeof(seed)), ORBIQ_OK);
+
+        RasSampleParams placeholder{};
+        placeholder.temperature = 0.7f;
+        placeholder.top_k       = 30;
+        placeholder.top_p       = 0.8f;
+        placeholder.eos_index   = -1;
+
+        auto mtp_sample_body = [&](StreamHandle st) -> orbiq_status_t {
+            return ops.sample_semantic_ras_gpu(
+                d_logits.ptr(), 0ULL, 0ULL, 0, 0u,
+                placeholder, d_rng.ptr(), d_out.ptr(), 1u, kV, st,
+                graph_cache.device_sample_params());
+        };
+
+        int32_t non_argmax_stochastic = 0;
+        for (int i = 0; i < 20; ++i) {
+            RasSampleParams p{};
+            p.eos_index = -1;
+            if (i % 2 == 0) {
+                // Greedy tuple (varying top_k / top_p values too)
+                p.temperature = 0.0f;
+                p.top_k       = 1 + (i % 5);
+                p.top_p       = 0.5f + 0.02f * static_cast<float>(i);
+            } else {
+                // High-temp stochastic tuple across 10 distinct (temp, top_p, top_k) combos
+                p.temperature = 0.8f + 0.07f * static_cast<float>(i);
+                p.top_k       = 10 + i;
+                p.top_p       = 0.85f + 0.005f * static_cast<float>(i);
+            }
+            const DeviceSampleParams dsp = DeviceSampleParams::from_ras_params(p);
+            REQUIRE_EQ(graph_cache.update_sample_params_async(dsp, stream.handle()), ORBIQ_OK);
+
+            bool cap_i = false;
+            REQUIRE_EQ(graph_cache.capture_or_replay(
+                           GraphCacheKey{1u, 1u}, stream.handle(), mtp_sample_body, &cap_i, &err),
+                       ORBIQ_OK);
+            EXPECT_EQ(cap_i, (i == 0));
+
+            int32_t tok = -1;
+            REQUIRE_EQ(driver.memcpy_dtoh_async(&tok, d_out.ptr(), sizeof(tok), stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(stream.synchronize(), ORBIQ_OK);
+            if (i % 2 == 0) {
+                EXPECT_EQ(tok, 77); // greedy MUST always return argmax 77!
+            } else {
+                EXPECT_GE(tok, 0);
+                EXPECT_LT(tok, static_cast<int32_t>(kV));
+                if (tok != 77) ++non_argmax_stochastic;
+            }
+        }
+        EXPECT_GT(non_argmax_stochastic, 0);
+        EXPECT_EQ(graph_cache.stats().cached_count, 1u);
+        EXPECT_EQ(graph_cache.stats().captures, 1u);
+        EXPECT_EQ(graph_cache.stats().replays, 20u);
+        EXPECT_EQ(driver.live_graph_exec_count(), 1ULL);
+
+        // 3. Ring wrap stress (> 64 rapid async scalar + sample-param updates fenced cleanly)
+        for (uint32_t w = 0u; w < 80u; ++w) {
+            GraphStepScalars sc{};
+            sc.active_batch = 1u;
+            sc.step_index   = w;
+            sc.positions[0] = static_cast<int32_t>(w);
+            REQUIRE_EQ(graph_cache.update_step_scalars_async(sc, stream.handle()), ORBIQ_OK);
+            RasSampleParams rp{};
+            rp.temperature = 0.0f;
+            rp.top_k       = 1;
+            rp.top_p       = 1.0f;
+            rp.eos_index   = -1;
+            REQUIRE_EQ(graph_cache.update_sample_params_async(
+                           DeviceSampleParams::from_ras_params(rp), stream.handle()),
+                       ORBIQ_OK);
+        }
+        REQUIRE_EQ(stream.synchronize(), ORBIQ_OK);
+
+        // 4. Scratch reallocation callback must invalidate cached graphs immediately!
+        REQUIRE_EQ(codec.reserve_scratch(64u, 8192u), ORBIQ_OK);
+        EXPECT_EQ(graph_cache.stats().cached_count, 0u);
+        EXPECT_EQ(driver.live_graph_exec_count(), 0ULL);
+
+        // Re-capture and verify ops workspace growth also triggers invalidation!
+        REQUIRE_EQ(graph_cache.capture_or_replay(
+                       GraphCacheKey{1u, 1u}, stream.handle(), mtp_sample_body, nullptr, &err),
+                   ORBIQ_OK);
+        EXPECT_EQ(graph_cache.stats().cached_count, 1u);
+        REQUIRE_EQ(ops.reserve_workspace(1024u), ORBIQ_OK);
+        EXPECT_EQ(graph_cache.stats().cached_count, 0u);
+        EXPECT_EQ(driver.live_graph_exec_count(), 0ULL);
+
+        // 5. Tier S/M borrow-and-restore cycle: 100% resident table slots remain valid & byte-identical!
+        constexpr uint32_t kLayers = 2u;
+        constexpr uint32_t kExp    = 8u;
+        constexpr size_t   kSz     = 4096u;
+        const ExpertSlotLayout layout = ExpertSlotLayout::compute(kSz, 256u, kSz, 256u, kSz, 256u);
+
+        PinnedExpertStore store;
+        REQUIRE_EQ(store.init(kLayers, kExp, &err), ORBIQ_OK);
+        std::vector<std::vector<uint8_t>> blobs(kLayers * kExp);
+        for (uint32_t L = 0u; L < kLayers; ++L) {
+            for (uint32_t E = 0u; E < kExp; ++E) {
+                auto& buf = blobs[static_cast<size_t>(L) * kExp + E];
+                buf.resize(kSz * 3u + 256u * 3u);
+                for (size_t k = 0u; k < buf.size(); ++k) {
+                    buf[k] = static_cast<uint8_t>((L * 53u + E * 19u + k * 7u) & 0xFFu);
+                }
+                ExpertHostDesc d{};
+                d.layer_idx = L; d.expert_idx = E; d.codec_id = OMOE_CODEC_RAW;
+                d.m_inter = 64u; d.k_hidden = 64u; d.n_active = 64u; d.down_padded_k = 64u;
+                size_t off = 0u;
+                d.gw_ptr = buf.data() + off; d.gw_bytes = kSz;  off += kSz;
+                d.gs_ptr = buf.data() + off; d.gs_bytes = 256u; off += 256u;
+                d.uw_ptr = buf.data() + off; d.uw_bytes = kSz;  off += kSz;
+                d.us_ptr = buf.data() + off; d.us_bytes = 256u; off += 256u;
+                d.dw_ptr = buf.data() + off; d.dw_bytes = kSz;  off += kSz;
+                d.ds_ptr = buf.data() + off; d.ds_bytes = 256u;
+                REQUIRE_EQ(store.set_expert(d), ORBIQ_OK);
+            }
+        }
+
+        ExpertLruCache res_cache;
+        REQUIRE_EQ(res_cache.init(driver, kLayers, kExp, kLayers * kExp, layout, &err), ORBIQ_OK);
+        AsyncExpertDma dma;
+        REQUIRE_EQ(dma.init(driver, layout, 4u, false, nullptr, &err), ORBIQ_OK);
+        for (uint32_t L = 0u; L < kLayers; ++L) {
+            for (uint32_t E = 0u; E < kExp; ++E) {
+                REQUIRE_EQ(dma.upload_expert_sync(*store.find(L, E), res_cache, stream.handle(), &err), ORBIQ_OK);
+            }
+        }
+        REQUIRE_EQ(res_cache.flush_device_table(stream.handle()), ORBIQ_OK);
+        REQUIRE_EQ(stream.synchronize(), ORBIQ_OK);
+        EXPECT_EQ(res_cache.stats().resident_count, kLayers * kExp);
+
+        // Borrow 6 slots from 100%-resident Tier S/M cache, then restore every EvictedExpert!
+        std::vector<EvictedExpert> evicted;
+        {
+            auto talloc = res_cache.make_dac_borrow_allocator(&evicted);
+            talloc.on_begin_fn();
+            const DevicePtr pb = talloc.alloc_fn(static_cast<size_t>(layout.slot_bytes * 6u));
+            REQUIRE_NE(pb, 0ULL);
+            EXPECT_EQ(evicted.size(), 6u);
+            talloc.free_fn(pb);
+            talloc.on_end_fn();
+        }
+        for (const auto& ev : evicted) {
+            REQUIRE_EQ(dma.upload_expert_sync(
+                           *store.find(ev.layer_idx, ev.expert_idx), res_cache, stream.handle(), &err),
+                       ORBIQ_OK);
+        }
+        REQUIRE_EQ(res_cache.flush_device_table(stream.handle()), ORBIQ_OK);
+        REQUIRE_EQ(stream.synchronize(), ORBIQ_OK);
+        EXPECT_EQ(res_cache.stats().resident_count, kLayers * kExp);
+
+        // Read back GPU device tables & verify EVERY slot is non-null AND byte-identical!
+        std::vector<uint8_t> rb(kSz);
+        for (uint32_t L = 0u; L < kLayers; ++L) {
+            std::vector<DeviceExpertSlot> tbl(kExp);
+            REQUIRE_EQ(driver.memcpy_dtoh(tbl.data(), res_cache.device_layer_table(L),
+                                          kExp * sizeof(DeviceExpertSlot)),
+                       ORBIQ_OK);
+            for (uint32_t E = 0u; E < kExp; ++E) {
+                REQUIRE_NE(tbl[E].gw, 0ULL);
+                REQUIRE_EQ(tbl[E].n_active, 64u);
+                REQUIRE_EQ(driver.memcpy_dtoh(rb.data(), tbl[E].gw, kSz), ORBIQ_OK);
+                EXPECT_EQ(std::memcmp(rb.data(), store.find(L, E)->gw_ptr, kSz), 0);
+            }
+        }
+    }
+
+    EXPECT_EQ(driver.live_alloc_bytes(), live_before);
+    EXPECT_EQ(driver.live_graph_exec_count(), 0ULL);
 }
 
 ORBIQ_TEST_MAIN("test_tierh_and_graph")

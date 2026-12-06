@@ -106,7 +106,33 @@ public:
         std::string*           err_out = nullptr
     );
 
+    // Same as `synthesize_tts()` while also capturing every emitted `[T, num_codebooks]` RVQ frame
+    // into `out_codes_tx10` for bit-exact determinism & semantic entropy verification.
+    orbiq_status_t synthesize_tts_with_codes(
+        const TtsRequest&      req,
+        std::vector<int32_t>&  out_codes_tx10,
+        orbiq_pcm_callback_t   pcm_cb,
+        void*                  user_data,
+        orbiq_telemetry_t*     out_telemetry,
+        std::string*           err_out = nullptr
+    );
+
 private:
+    struct MissCand {
+        uint32_t freq = 0u;
+        uint32_t L    = 0u;
+        uint32_t E    = 0u;
+    };
+
+    orbiq_status_t synthesize_tts_impl(
+        const TtsRequest&     req,
+        std::vector<int32_t>* out_codes_tx10,
+        orbiq_pcm_callback_t  pcm_cb,
+        void*                 user_data,
+        orbiq_telemetry_t*    out_telemetry,
+        std::string*          err_out
+    );
+
     struct RefPrefixCache {
         bool                        valid         = false;
         bool                        using_bytes   = false;
@@ -131,6 +157,7 @@ private:
     bool                         loaded_ = false;
     bool                         uva_zero_sync_mode_ = false;
     std::vector<uint32_t>        expert_freq_;
+    std::vector<MissCand>        scratch_misses_;
     uint64_t                     decode_token_counter_ = 0ULL;
     orbiq_open_options_t         opts_{};
     drama3::Drama3Config         cfg_{};

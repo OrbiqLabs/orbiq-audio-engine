@@ -8,12 +8,21 @@
 #include <string>
 
 struct orbiq_engine {
-    std::unique_ptr<orbiq::api::EngineImpl> impl;
+    std::shared_ptr<orbiq::api::EngineImpl> impl;
 };
 
 struct orbiq_session {
     std::unique_ptr<orbiq::api::SessionImpl> impl;
 };
+
+namespace orbiq::api {
+
+orbiq_engine_t* wrap_engine_impl_for_test(std::shared_ptr<EngineImpl> impl) {
+    if (!impl) return nullptr;
+    return new orbiq_engine{std::move(impl)};
+}
+
+} // namespace orbiq::api
 
 namespace {
 
@@ -162,7 +171,7 @@ ORBIQ_API orbiq_status_t orbiq_engine_open(
             orbiq_open_options_default(&eff_opts);
         }
 
-        auto impl = std::make_unique<orbiq::api::EngineImpl>();
+        auto impl = std::make_shared<orbiq::api::EngineImpl>();
         std::string err;
         const orbiq_status_t st = impl->open(bundle_or_omoe_path, eff_opts, &err);
         if (st != ORBIQ_OK) {
@@ -279,7 +288,7 @@ ORBIQ_API orbiq_status_t orbiq_session_create(
             return ORBIQ_ERR_INVALID_ARG;
         }
         *out_session = nullptr;
-        auto sess = std::make_unique<orbiq::api::SessionImpl>(engine->impl.get());
+        auto sess = std::make_unique<orbiq::api::SessionImpl>(engine->impl);
         *out_session = new orbiq_session{std::move(sess)};
         return ORBIQ_OK;
     });
