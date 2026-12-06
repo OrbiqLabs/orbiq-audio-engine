@@ -182,6 +182,13 @@ public:
     // Live NVML telemetry (optional; never fails if NVML is absent).
     GpuTelemetryInfo query_telemetry() const noexcept;
 
+    // Exact driver-level allocation & CUDA Graph exec tracking (WDDM-deterministic).
+    uint64_t live_alloc_bytes() const noexcept;
+    uint64_t peak_alloc_bytes() const noexcept;
+    uint64_t live_alloc_count() const noexcept;
+    uint64_t live_graph_exec_count() const noexcept;
+    void     reset_peak_alloc_bytes() const noexcept;
+
     std::string format_cu_error(int32_t rc, const char* op) const;
 
 private:

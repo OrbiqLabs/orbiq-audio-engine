@@ -9,6 +9,7 @@
 #include "orbiq/engine.h"
 #include "orbiq/omoe_format.h"
 #include "runtime/expert_lru_cache.h"
+#include "runtime/memory_planner.h"
 #include "runtime/pinned_dma.h"
 
 #include <cstddef>
@@ -18,11 +19,7 @@
 
 namespace orbiq::models::drama3 {
 
-enum class DenseUnpackMode : uint8_t {
-    None    = 0,
-    I8_b256 = 1, // Lossless W8A8-b256 (8.06 bpw, 43.15 dB SQNR)
-    U6_b256 = 2, // Compact UINT6-asym-b256 (6.125 bpw, 31.75 dB SQNR, saves 25% DRAM + 546 MiB VRAM)
-};
+using DenseUnpackMode = runtime::DenseUnpackMode;
 
 // GPU-resident dense or quantized linear projection weight (warp-tiled when Q2/Q4, or unpacked U6/I8).
 struct Drama3LinearWeight {

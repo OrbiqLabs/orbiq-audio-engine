@@ -10,16 +10,24 @@
 
 namespace orbiq::runtime {
 
+enum class DenseUnpackMode : uint8_t {
+    None    = 0,
+    U6_b256 = 1, // Compact UINT6-asym-b256 (6.125 bpw, 31.75 dB SQNR)
+    I8_b256 = 2, // Lossless W8A8-b256 (8.06 bpw, 43.15 dB SQNR)
+};
+
 // Summarizes weight & architecture memory requirements of an `.omoe` v1 bundle.
 struct ModelMemoryFootprint {
     uint64_t        routed_experts_bytes      = 0ULL; // Total bytes of all routed MoE experts
     uint64_t        single_expert_slot_bytes  = 0ULL; // Aligned GPU slab stride for 1 tiled expert
-    uint64_t        pinned_core_weights_bytes = 0ULL; // Non-MoE resident core (excl. embed_tokens)
-    uint64_t        embed_tokens_bytes        = 0ULL; // embed_tokens (host on Tier H, GPU on Tier S/M)
+    uint64_t        pinned_core_weights_bytes = 0ULL; // Non-MoE GPU-resident core (excl. host-mmap tensors)
+    uint64_t        dense_q4_bytes            = 0ULL; // Q4_KWT_L16 dense + MTP bytes eligible for U6/I8 unpack
+    uint64_t        embed_tokens_bytes        = 0ULL; // embed_tokens (host mmap in Phase 1)
     uint64_t        dac_decoder_bytes         = 0ULL; // Decoder-only FP16 DAC + stream state (~480 MiB)
     uint32_t        num_layers                = 40u;
     uint32_t        num_experts_per_layer     = 256u;
     uint32_t        num_kv_layers             = 10u;
+    uint32_t        num_mtp_kv_layers         = 0u;   // Additional Codebook-MTP KV layers (13 on Drama-3)
     uint32_t        num_kv_heads              = 2u;
     uint32_t        kv_head_dim               = 256u;
     uint32_t        num_deltanet_layers       = 30u;
@@ -44,20 +52,23 @@ struct ModelMemoryFootprint {
 
 // Concrete runtime execution tier and VRAM partition plan computed at engine startup.
 struct TierPlan {
-    orbiq_tier_t tier                      = ORBIQ_TIER_H;
-    uint32_t     max_batch_size            = 1u;
-    bool         embed_on_gpu              = false;
-    bool         all_experts_resident      = false;
-    bool         enable_cuda_graph         = false;
-    bool         enable_uva_zero_copy      = false;
-    uint32_t     lru_slot_count            = 0u;
-    uint64_t     single_expert_slot_bytes  = 0ULL;
-    uint64_t     vram_budget_bytes         = 0ULL;
-    uint64_t     pinned_core_bytes         = 0ULL;
-    uint64_t     kv_gdn_arena_bytes        = 0ULL;
-    uint64_t     expert_cache_bytes        = 0ULL;
-    uint64_t     estimated_peak_vram_bytes = 0ULL;
-    std::string  summary;
+    orbiq_tier_t    tier                      = ORBIQ_TIER_H;
+    uint32_t        max_batch_size            = 1u;
+    bool            embed_on_gpu              = false;
+    bool            all_experts_resident      = false;
+    bool            enable_cuda_graph         = false;
+    bool            enable_uva_zero_copy      = false;
+    bool            fits_budget               = true;
+    DenseUnpackMode dense_unpack_mode         = DenseUnpackMode::None;
+    uint64_t        dense_unpack_extra_bytes  = 0ULL;
+    uint32_t        lru_slot_count            = 0u;
+    uint64_t        single_expert_slot_bytes  = 0ULL;
+    uint64_t        vram_budget_bytes         = 0ULL;
+    uint64_t        pinned_core_bytes         = 0ULL;
+    uint64_t        kv_gdn_arena_bytes        = 0ULL;
+    uint64_t        expert_cache_bytes        = 0ULL;
+    uint64_t        estimated_peak_vram_bytes = 0ULL;
+    std::string     summary;
 };
 
 // Selects Tier S (24 GB+ full-resident + CUDA Graph), Tier M (12-16 GB full-resident +
@@ -71,9 +82,14 @@ public:
     static constexpr uint64_t kTierHHardCapBytes        = 4900ULL * kMiB;
     static constexpr uint64_t kSmallGpuThresholdBytes   = 6656ULL * kMiB; // <= 6.5 GiB physical
     static constexpr uint64_t kCudaContextReserveBytes  = 300ULL * kMiB;
-    static constexpr uint64_t kBaseActivationArenaBytes = 96ULL * kMiB;   // Activations + ops/MTP scratch
+    static constexpr uint64_t kBaseActivationArenaBytes = 112ULL * kMiB;  // Activations + ops/MTP scratch + 16 MiB sem_head
     static constexpr uint64_t kPerSlotDacStreamBytes    = 17ULL * kMiB;   // DacStreamState (~16.51 MiB)
     static constexpr uint64_t kTierHSafetyMarginBytes   = 64ULL * kMiB;   // Fragmentation headroom below cap
+
+    static uint64_t estimate_dense_unpack_extra_bytes(
+        const ModelMemoryFootprint& fp,
+        DenseUnpackMode             mode
+    ) noexcept;
 
     static uint64_t estimate_per_slot_state_bytes(
         const ModelMemoryFootprint& fp,

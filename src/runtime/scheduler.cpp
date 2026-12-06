@@ -11,7 +11,16 @@ orbiq_status_t ContinuousBatchScheduler::init(
     KvGdnPool*             kv_pool,
     std::string*           err_out
 ) {
-    reset();
+    std::lock_guard<std::mutex> lk(mu_);
+    initialized_ = false;
+    kv_pool_     = nullptr;
+    slot_in_use_.clear();
+    slot_dirty_.clear();
+    active_req_ids_.clear();
+    queued_req_ids_.clear();
+    finished_order_.clear();
+    requests_.clear();
+
     if (cfg.max_batch_size == 0u || cfg.max_seq_len == 0u || cfg.prefill_chunk_size == 0u) {
         if (err_out) *err_out = "ContinuousBatchScheduler::init invalid config";
         return ORBIQ_ERR_INVALID_ARG;
@@ -19,9 +28,7 @@ orbiq_status_t ContinuousBatchScheduler::init(
     cfg_     = cfg;
     kv_pool_ = kv_pool;
     slot_in_use_.assign(cfg.max_batch_size, false);
-    active_req_ids_.clear();
-    queued_req_ids_.clear();
-    requests_.clear();
+    slot_dirty_.assign(cfg.max_batch_size, true);
     next_req_id_     = 1ULL;
     prefer_prefill_  = true;
     total_admitted_  = 0ULL;
@@ -34,12 +41,47 @@ orbiq_status_t ContinuousBatchScheduler::init(
 }
 
 void ContinuousBatchScheduler::reset() noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
     initialized_ = false;
     kv_pool_     = nullptr;
     slot_in_use_.clear();
+    slot_dirty_.clear();
     active_req_ids_.clear();
     queued_req_ids_.clear();
+    finished_order_.clear();
     requests_.clear();
+}
+
+bool ContinuousBatchScheduler::is_initialized() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return initialized_;
+}
+
+size_t ContinuousBatchScheduler::tracked_request_count() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    return requests_.size();
+}
+
+bool ContinuousBatchScheduler::get_request_snapshot(uint64_t req_id, SequenceRequest& out) const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto it = requests_.find(req_id);
+    if (it == requests_.end()) return false;
+    out = it->second;
+    return true;
+}
+
+void ContinuousBatchScheduler::record_terminal_locked(uint64_t req_id) {
+    finished_order_.push_back(req_id);
+    while (finished_order_.size() > kMaxCompletedHistory) {
+        const uint64_t old_id = finished_order_.front();
+        finished_order_.pop_front();
+        const auto it = requests_.find(old_id);
+        if (it != requests_.end() &&
+            (it->second.state == RequestState::Finished ||
+             it->second.state == RequestState::Cancelled)) {
+            requests_.erase(it);
+        }
+    }
 }
 
 void ContinuousBatchScheduler::admit_queued_locked(cuda::StreamHandle stream) {
@@ -54,10 +96,23 @@ void ContinuousBatchScheduler::admit_queued_locked(cuda::StreamHandle stream) {
         if (free_slot >= cfg_.max_batch_size) break;
 
         const uint64_t rid = queued_req_ids_.front();
-        queued_req_ids_.pop_front();
         auto it = requests_.find(rid);
-        if (it == requests_.end() || it->second.state != RequestState::Queued) continue;
+        if (it == requests_.end() || it->second.state != RequestState::Queued) {
+            queued_req_ids_.pop_front();
+            continue;
+        }
 
+        // Enforce KV-page capacity before admitting so OOM never mutates scheduler state.
+        if (kv_pool_ && kv_pool_->is_initialized()) {
+            const uint32_t ps = std::max<uint32_t>(1u, kv_pool_->config().page_size);
+            const uint32_t first_chunk = std::min(it->second.prompt_tokens, cfg_.prefill_chunk_size);
+            const uint32_t need_pages = (first_chunk + ps - 1u) / ps;
+            if (kv_pool_->free_kv_pages() < need_pages) {
+                break;
+            }
+        }
+
+        queued_req_ids_.pop_front();
         slot_in_use_[free_slot] = true;
         it->second.slot_idx     = free_slot;
         it->second.state        = (it->second.prompt_tokens > 0u)
@@ -65,8 +120,10 @@ void ContinuousBatchScheduler::admit_queued_locked(cuda::StreamHandle stream) {
             : RequestState::Decoding;
         active_req_ids_.push_back(rid);
 
-        if (kv_pool_ && kv_pool_->is_initialized()) {
+        // Reset KV/GDN state only when slot hasn't already been reset on release.
+        if (kv_pool_ && kv_pool_->is_initialized() && slot_dirty_[free_slot]) {
             (void)kv_pool_->reset_slot(free_slot, stream);
+            slot_dirty_[free_slot] = false;
         }
     }
 }
@@ -76,6 +133,9 @@ void ContinuousBatchScheduler::release_slot_locked(uint32_t slot_idx, cuda::Stre
         slot_in_use_[slot_idx] = false;
         if (kv_pool_ && kv_pool_->is_initialized()) {
             (void)kv_pool_->reset_slot(slot_idx, stream);
+            slot_dirty_[slot_idx] = false;
+        } else {
+            slot_dirty_[slot_idx] = true;
         }
     }
 }
@@ -87,6 +147,7 @@ orbiq_status_t ContinuousBatchScheduler::submit_request(
     cuda::StreamHandle stream,
     std::string*       err_out
 ) {
+    std::lock_guard<std::mutex> lk(mu_);
     out_req_id = 0ULL;
     if (!initialized_) {
         if (err_out) *err_out = "ContinuousBatchScheduler not initialized";
@@ -118,6 +179,7 @@ orbiq_status_t ContinuousBatchScheduler::next_step(
     cuda::StreamHandle stream,
     std::string*       err_out
 ) {
+    std::lock_guard<std::mutex> lk(mu_);
     out_step = ScheduledStep{};
     if (!initialized_) {
         if (err_out) *err_out = "ContinuousBatchScheduler not initialized";
@@ -126,7 +188,6 @@ orbiq_status_t ContinuousBatchScheduler::next_step(
 
     admit_queued_locked(stream);
 
-    // Find first runnable prefilling request and collect all runnable decoding requests.
     SequenceRequest* prefill_cand = nullptr;
     std::vector<SequenceRequest*> decode_cands;
     decode_cands.reserve(active_req_ids_.size());
@@ -149,8 +210,6 @@ orbiq_status_t ContinuousBatchScheduler::next_step(
         return ORBIQ_OK;
     }
 
-    // Alternate cleanly between 1 bounded chunked-prefill step and 1 batched-decode step
-    // whenever both are runnable, bounding active TTS decode jitter.
     const bool do_prefill = (can_prefill && !can_decode) ||
                             (can_prefill && can_decode && prefer_prefill_);
     if (can_prefill && can_decode) {
@@ -161,6 +220,14 @@ orbiq_status_t ContinuousBatchScheduler::next_step(
         const uint32_t remaining = prefill_cand->prompt_tokens - prefill_cand->prefilled_tokens;
         const uint32_t chunk     = std::min(remaining, cfg_.prefill_chunk_size);
         if (kv_pool_ && kv_pool_->is_initialized()) {
+            const uint32_t ps = std::max<uint32_t>(1u, kv_pool_->config().page_size);
+            const uint32_t need_pages = (prefill_cand->prefilled_tokens + chunk + ps - 1u) / ps;
+            const uint32_t have_pages = kv_pool_->slot_allocated_pages(prefill_cand->slot_idx);
+            const uint32_t extra = (need_pages > have_pages) ? (need_pages - have_pages) : 0u;
+            if (extra > kv_pool_->free_kv_pages()) {
+                if (err_out) *err_out = "ContinuousBatchScheduler: insufficient KV pages for prefill chunk";
+                return ORBIQ_ERR_OOM;
+            }
             const orbiq_status_t st = kv_pool_->ensure_slot_pages(
                 prefill_cand->slot_idx,
                 prefill_cand->prefilled_tokens + chunk,
@@ -173,6 +240,22 @@ orbiq_status_t ContinuousBatchScheduler::next_step(
         out_step.prefill_start    = prefill_cand->prefilled_tokens;
         out_step.prefill_len      = chunk;
         return ORBIQ_OK;
+    }
+
+    // Pre-check aggregate KV page availability across all decode candidates before mutating any slot.
+    if (kv_pool_ && kv_pool_->is_initialized()) {
+        const uint32_t ps = std::max<uint32_t>(1u, kv_pool_->config().page_size);
+        uint32_t total_extra = 0u;
+        for (SequenceRequest* r : decode_cands) {
+            const uint32_t next_len = r->prefilled_tokens + r->generated_tokens + 1u;
+            const uint32_t need_pages = (next_len + ps - 1u) / ps;
+            const uint32_t have_pages = kv_pool_->slot_allocated_pages(r->slot_idx);
+            if (need_pages > have_pages) total_extra += (need_pages - have_pages);
+        }
+        if (total_extra > kv_pool_->free_kv_pages()) {
+            if (err_out) *err_out = "ContinuousBatchScheduler: insufficient KV pages for decode step";
+            return ORBIQ_ERR_OOM;
+        }
     }
 
     out_step.kind = ScheduledStepKind::BatchedDecode;
@@ -198,18 +281,21 @@ orbiq_status_t ContinuousBatchScheduler::commit_step(
     cuda::StreamHandle       stream,
     std::string*             err_out
 ) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (!initialized_) {
         if (err_out) *err_out = "ContinuousBatchScheduler not initialized";
         return ORBIQ_ERR_INVALID_ARG;
     }
 
     auto finish_request = [&](SequenceRequest& r) {
+        const uint64_t rid = r.req_id;
         r.state = RequestState::Finished;
         ++total_completed_;
         release_slot_locked(r.slot_idx, stream);
         active_req_ids_.erase(
-            std::remove(active_req_ids_.begin(), active_req_ids_.end(), r.req_id),
+            std::remove(active_req_ids_.begin(), active_req_ids_.end(), rid),
             active_req_ids_.end());
+        record_terminal_locked(rid);
     };
 
     if (step.kind == ScheduledStepKind::ChunkedPrefill) {
@@ -258,6 +344,7 @@ orbiq_status_t ContinuousBatchScheduler::cancel_request(
     uint64_t           req_id,
     cuda::StreamHandle stream
 ) {
+    std::lock_guard<std::mutex> lk(mu_);
     if (!initialized_) return ORBIQ_ERR_INVALID_ARG;
     auto it = requests_.find(req_id);
     if (it == requests_.end()) return ORBIQ_ERR_NOT_FOUND;
@@ -276,25 +363,30 @@ orbiq_status_t ContinuousBatchScheduler::cancel_request(
         active_req_ids_.erase(
             std::remove(active_req_ids_.begin(), active_req_ids_.end(), req_id),
             active_req_ids_.end());
+        record_terminal_locked(req_id);
         admit_queued_locked(stream);
     } else {
         queued_req_ids_.erase(
             std::remove(queued_req_ids_.begin(), queued_req_ids_.end(), req_id),
             queued_req_ids_.end());
+        record_terminal_locked(req_id);
     }
     return ORBIQ_OK;
 }
 
 const SequenceRequest* ContinuousBatchScheduler::find_request(uint64_t req_id) const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
     const auto it = requests_.find(req_id);
     return (it != requests_.end()) ? &it->second : nullptr;
 }
 
 bool ContinuousBatchScheduler::has_pending_work() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
     return !active_req_ids_.empty() || !queued_req_ids_.empty();
 }
 
 SchedulerStats ContinuousBatchScheduler::stats() const noexcept {
+    std::lock_guard<std::mutex> lk(mu_);
     SchedulerStats s{};
     s.active_slots    = static_cast<uint32_t>(active_req_ids_.size());
     s.free_slots      = (cfg_.max_batch_size > s.active_slots)

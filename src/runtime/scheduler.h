@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -86,8 +87,10 @@ public:
 
     void reset() noexcept;
 
-    bool                   is_initialized() const noexcept { return initialized_; }
+    bool                   is_initialized() const noexcept;
     const SchedulerConfig& config() const noexcept { return cfg_; }
+    size_t                 tracked_request_count() const noexcept;
+    bool                   get_request_snapshot(uint64_t req_id, SequenceRequest& out) const noexcept;
 
     // Enqueue a new request (immediately admitted to a free slot if available).
     orbiq_status_t submit_request(
@@ -125,17 +128,23 @@ public:
     SchedulerStats         stats() const noexcept;
 
 private:
+    static constexpr size_t kMaxCompletedHistory = 32u;
+
     void admit_queued_locked(cuda::StreamHandle stream);
     void release_slot_locked(uint32_t slot_idx, cuda::StreamHandle stream);
+    void record_terminal_locked(uint64_t req_id);
 
+    mutable std::mutex                          mu_;
     bool                                        initialized_      = false;
     SchedulerConfig                             cfg_{};
     KvGdnPool*                                  kv_pool_          = nullptr;
     uint64_t                                    next_req_id_      = 1ULL;
     bool                                        prefer_prefill_   = true;
     std::vector<bool>                           slot_in_use_;
+    std::vector<bool>                           slot_dirty_;
     std::vector<uint64_t>                       active_req_ids_;
     std::deque<uint64_t>                        queued_req_ids_;
+    std::deque<uint64_t>                        finished_order_;
     std::unordered_map<uint64_t, SequenceRequest> requests_;
 
     uint64_t total_admitted_  = 0ULL;

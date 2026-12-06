@@ -1,6 +1,10 @@
 #include "backend/cuda/cuda_driver.h"
 
+#include <atomic>
 #include <cstring>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -213,6 +217,14 @@ struct CudaDriver::Impl {
     PFN_nvmlDeviceGetClockInfo      nvmlDeviceGetClockInfo = nullptr;
     PFN_nvmlDeviceGetTemperature    nvmlDeviceGetTemperature = nullptr;
     PFN_nvmlDeviceGetPowerUsage     nvmlDeviceGetPowerUsage = nullptr;
+
+    mutable std::mutex                      alloc_mu;
+    std::unordered_map<DevicePtr, size_t>   live_allocs;
+    std::unordered_set<GraphExecHandle>     live_graph_execs;
+    std::atomic<uint64_t>                   live_alloc_bytes{0ULL};
+    std::atomic<uint64_t>                   peak_alloc_bytes{0ULL};
+    std::atomic<uint64_t>                   live_alloc_count{0ULL};
+    std::atomic<uint64_t>                   live_graph_exec_count{0ULL};
 
     ~Impl() {
         if (nvml_initialized && nvmlShutdown) {
@@ -504,12 +516,51 @@ orbiq_status_t CudaDriver::mem_alloc(DevicePtr* out_ptr, size_t nbytes) const {
         *out_ptr = 0ULL;
         return ORBIQ_OK;
     }
-    return record_err(impl_->cuMemAlloc(out_ptr, nbytes), "cuMemAlloc");
+    DevicePtr ptr = 0ULL;
+    const CUresult rc = impl_->cuMemAlloc(&ptr, nbytes);
+    if (rc != kCudaSuccess) return record_err(rc, "cuMemAlloc");
+    *out_ptr = ptr;
+    if (ptr != 0ULL) {
+        std::lock_guard<std::mutex> lk(impl_->alloc_mu);
+        auto [it, inserted] = impl_->live_allocs.emplace(ptr, nbytes);
+        if (inserted) {
+            const uint64_t now_bytes = impl_->live_alloc_bytes.fetch_add(nbytes, std::memory_order_relaxed) + nbytes;
+            impl_->live_alloc_count.fetch_add(1ULL, std::memory_order_relaxed);
+            uint64_t prev_peak = impl_->peak_alloc_bytes.load(std::memory_order_relaxed);
+            if (now_bytes > prev_peak) {
+                impl_->peak_alloc_bytes.store(now_bytes, std::memory_order_relaxed);
+            }
+        } else {
+            const size_t old = it->second;
+            it->second = nbytes;
+            const uint64_t now_bytes =
+                impl_->live_alloc_bytes.load(std::memory_order_relaxed) - old + nbytes;
+            impl_->live_alloc_bytes.store(now_bytes, std::memory_order_relaxed);
+            if (now_bytes > impl_->peak_alloc_bytes.load(std::memory_order_relaxed)) {
+                impl_->peak_alloc_bytes.store(now_bytes, std::memory_order_relaxed);
+            }
+        }
+    }
+    return ORBIQ_OK;
 }
 
 orbiq_status_t CudaDriver::mem_free(DevicePtr ptr) const noexcept {
     if (!is_open() || ptr == 0ULL) return ORBIQ_OK;
-    return (impl_->cuMemFree(ptr) == kCudaSuccess) ? ORBIQ_OK : ORBIQ_ERR_CUDA;
+    const CUresult rc = impl_->cuMemFree(ptr);
+    if (rc == kCudaSuccess) {
+        std::lock_guard<std::mutex> lk(impl_->alloc_mu);
+        const auto it = impl_->live_allocs.find(ptr);
+        if (it != impl_->live_allocs.end()) {
+            const uint64_t sz = it->second;
+            impl_->live_allocs.erase(it);
+            const uint64_t cur = impl_->live_alloc_bytes.load(std::memory_order_relaxed);
+            impl_->live_alloc_bytes.store((cur >= sz) ? (cur - sz) : 0ULL, std::memory_order_relaxed);
+            const uint64_t cnt = impl_->live_alloc_count.load(std::memory_order_relaxed);
+            impl_->live_alloc_count.store((cnt > 0ULL) ? (cnt - 1ULL) : 0ULL, std::memory_order_relaxed);
+        }
+        return ORBIQ_OK;
+    }
+    return ORBIQ_ERR_CUDA;
 }
 
 orbiq_status_t CudaDriver::memset_d8(DevicePtr dst, uint8_t value, size_t nbytes) const {
@@ -796,10 +847,25 @@ orbiq_status_t CudaDriver::graph_instantiate(GraphExecHandle* out_exec, GraphHan
     if (!is_open() || !out_exec || !graph) return ORBIQ_ERR_INVALID_ARG;
     const orbiq_status_t cst = ensure_current();
     if (cst != ORBIQ_OK) return cst;
+    GraphExecHandle h = nullptr;
+    CUresult rc = kCudaSuccess;
     if (impl_->cuGraphInstantiateWithFlags) {
-        return record_err(impl_->cuGraphInstantiateWithFlags(out_exec, graph, flags), "cuGraphInstantiateWithFlags");
+        rc = impl_->cuGraphInstantiateWithFlags(&h, graph, flags);
+        if (rc != kCudaSuccess) return record_err(rc, "cuGraphInstantiateWithFlags");
+    } else {
+        rc = impl_->cuGraphInstantiateV2(&h, graph, nullptr, nullptr, 0u);
+        if (rc != kCudaSuccess) return record_err(rc, "cuGraphInstantiate_v2");
     }
-    return record_err(impl_->cuGraphInstantiateV2(out_exec, graph, nullptr, nullptr, 0u), "cuGraphInstantiate_v2");
+    *out_exec = h;
+    if (h != nullptr) {
+        std::lock_guard<std::mutex> lk(impl_->alloc_mu);
+        if (impl_->live_graph_execs.insert(h).second) {
+            impl_->live_graph_exec_count.store(
+                static_cast<uint64_t>(impl_->live_graph_execs.size()),
+                std::memory_order_relaxed);
+        }
+    }
+    return ORBIQ_OK;
 }
 
 orbiq_status_t CudaDriver::graph_launch(GraphExecHandle exec, StreamHandle stream) const {
@@ -809,7 +875,41 @@ orbiq_status_t CudaDriver::graph_launch(GraphExecHandle exec, StreamHandle strea
 
 orbiq_status_t CudaDriver::graph_exec_destroy(GraphExecHandle exec) const noexcept {
     if (!is_open() || !exec) return ORBIQ_OK;
-    return (impl_->cuGraphExecDestroy(exec) == kCudaSuccess) ? ORBIQ_OK : ORBIQ_ERR_CUDA;
+    const CUresult rc = impl_->cuGraphExecDestroy(exec);
+    if (rc == kCudaSuccess) {
+        std::lock_guard<std::mutex> lk(impl_->alloc_mu);
+        if (impl_->live_graph_execs.erase(exec) > 0u) {
+            impl_->live_graph_exec_count.store(
+                static_cast<uint64_t>(impl_->live_graph_execs.size()),
+                std::memory_order_relaxed);
+        }
+        return ORBIQ_OK;
+    }
+    return ORBIQ_ERR_CUDA;
+}
+
+uint64_t CudaDriver::live_alloc_bytes() const noexcept {
+    return impl_ ? impl_->live_alloc_bytes.load(std::memory_order_relaxed) : 0ULL;
+}
+
+uint64_t CudaDriver::peak_alloc_bytes() const noexcept {
+    return impl_ ? impl_->peak_alloc_bytes.load(std::memory_order_relaxed) : 0ULL;
+}
+
+uint64_t CudaDriver::live_alloc_count() const noexcept {
+    return impl_ ? impl_->live_alloc_count.load(std::memory_order_relaxed) : 0ULL;
+}
+
+uint64_t CudaDriver::live_graph_exec_count() const noexcept {
+    return impl_ ? impl_->live_graph_exec_count.load(std::memory_order_relaxed) : 0ULL;
+}
+
+void CudaDriver::reset_peak_alloc_bytes() const noexcept {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->alloc_mu);
+    impl_->peak_alloc_bytes.store(
+        impl_->live_alloc_bytes.load(std::memory_order_relaxed),
+        std::memory_order_relaxed);
 }
 
 orbiq_status_t CudaDriver::graph_destroy(GraphHandle graph) const noexcept {
@@ -1055,8 +1155,10 @@ orbiq_status_t PinnedBuffer::allocate(const CudaDriver& driver, size_t nbytes, u
     if (st != ORBIQ_OK) return st;
     DevicePtr dp = 0ULL;
     if ((flags & kCuMemHostAllocDevicemap) != 0u) {
-        if (driver.mem_host_get_device_pointer(&dp, hp) != ORBIQ_OK) {
-            dp = 0ULL;
+        const orbiq_status_t gp_st = driver.mem_host_get_device_pointer(&dp, hp);
+        if (gp_st != ORBIQ_OK || dp == 0ULL) {
+            (void)driver.mem_free_host(hp);
+            return (gp_st != ORBIQ_OK) ? gp_st : ORBIQ_ERR_CUDA;
         }
     }
     driver_   = &driver;
@@ -1112,8 +1214,10 @@ orbiq_status_t RegisteredHostRegion::register_range(
     if (st != ORBIQ_OK) return st;
     DevicePtr dp = 0ULL;
     if ((flags & kCuMemHostRegisterDevicemap) != 0u) {
-        if (driver.mem_host_get_device_pointer(&dp, host_ptr) != ORBIQ_OK) {
-            dp = 0ULL;
+        const orbiq_status_t gp_st = driver.mem_host_get_device_pointer(&dp, host_ptr);
+        if (gp_st != ORBIQ_OK || dp == 0ULL) {
+            (void)driver.mem_host_unregister(host_ptr);
+            return (gp_st != ORBIQ_OK) ? gp_st : ORBIQ_ERR_CUDA;
         }
     }
     driver_   = &driver;

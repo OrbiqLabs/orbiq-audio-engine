@@ -1,7 +1,9 @@
 #include "runtime/memory_planner.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <sstream>
+#include <unordered_set>
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -10,7 +12,6 @@
 #  include <windows.h>
 #  include <psapi.h>
 #else
-#  include <cstdio>
 #  include <unistd.h>
 #endif
 
@@ -39,7 +40,27 @@ uint64_t compute_tiled_scales_bytes(const format::OmoeTensorView& tv) noexcept {
         const uint64_t n_b256  = static_cast<uint64_t>(tv.shape[1]) / 256ULL;
         return m_tiles * n_b256 * 32ULL * 2ULL;
     }
+    if (tv.codec_id == OMOE_CODEC_Q2_IHT_F12 && tv.shape.size() >= 1u && tv.shape[0] > 0) {
+        const uint64_t padded_rows = ((static_cast<uint64_t>(tv.shape[0]) + 31ULL) / 32ULL) * 32ULL;
+        return std::max<uint64_t>(tv.scales_nbytes, padded_rows * 2ULL);
+    }
     return tv.scales_nbytes;
+}
+
+bool ends_with(std::string_view s, std::string_view suffix) noexcept {
+    return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
+}
+
+bool is_host_mmap_only_tensor(const format::OmoeTensorView& tv) noexcept {
+    const std::string_view name = tv.name;
+    if (name == "lm_head.weight" || ends_with(name, ".lm_head.weight")) return true;
+    if (name.find("codebook_embeddings") != std::string_view::npos) return true;
+    if (name.find("audio_decoder_mtp_shared.layers.") != std::string_view::npos &&
+        name.find("semantic_embedding") != std::string_view::npos) {
+        return true;
+    }
+    if (name == "audio_decoder_mtp.layers.0.codebook_embedding.weight") return true;
+    return false;
 }
 
 std::string format_mib(uint64_t bytes) {
@@ -56,6 +77,15 @@ const char* tier_name(orbiq_tier_t t) noexcept {
         case ORBIQ_TIER_H: return "Tier H";
         case ORBIQ_TIER_AUTO:
         default:           return "AUTO";
+    }
+}
+
+const char* unpack_name(DenseUnpackMode m) noexcept {
+    switch (m) {
+        case DenseUnpackMode::U6_b256: return "U6_b256";
+        case DenseUnpackMode::I8_b256: return "I8_b256";
+        case DenseUnpackMode::None:
+        default:                       return "Q4";
     }
 }
 
@@ -88,7 +118,22 @@ ModelMemoryFootprint ModelMemoryFootprint::analyze(
     uint64_t max_up_w   = 0ULL, max_up_s   = 0ULL;
     uint64_t max_down_w = 0ULL, max_down_s = 0ULL;
 
+    std::unordered_set<std::string> mtp_layer_keys;
+
     for (const auto& tv : reader.tensors()) {
+        // Detect distinct Codebook-MTP KV layers (`audio_decoder_mtp_shared.layers.N.*`,
+        // `audio_decoder_mtp.layers.N.*`).
+        auto track_mtp = [&](std::string_view pfx) {
+            if (tv.name.size() > pfx.size() && tv.name.compare(0u, pfx.size(), pfx) == 0) {
+                const size_t dot = tv.name.find('.', pfx.size());
+                if (dot != std::string::npos) {
+                    mtp_layer_keys.insert(tv.name.substr(0u, dot));
+                }
+            }
+        };
+        track_mtp("audio_decoder_mtp_shared.layers.");
+        track_mtp("audio_decoder_mtp.layers.");
+
         const uint64_t pbytes = compute_tiled_payload_bytes(tv);
         const uint64_t sbytes = compute_tiled_scales_bytes(tv);
         const uint64_t total  = align_up_256(pbytes) + align_up_256(sbytes);
@@ -108,10 +153,20 @@ ModelMemoryFootprint ModelMemoryFootprint::analyze(
         } else if (tv.role == OMOE_ROLE_EMBEDDING &&
                    tv.name.find("embed_tokens") != std::string::npos) {
             fp.embed_tokens_bytes += total;
+        } else if (is_host_mmap_only_tensor(tv)) {
+            // Host-mmap-only tensors (lm_head.weight, codebook_embeddings, host MTP embeddings)
+            // are never uploaded in full to VRAM.
         } else {
             fp.pinned_core_weights_bytes += total;
+            if (tv.codec_id == OMOE_CODEC_Q4_KWT_L16 &&
+                tv.shape.size() >= 2u && tv.shape[1] >= 256 && (tv.shape[1] % 256) == 0 &&
+                tv.scales_nbytes > 0ULL) {
+                fp.dense_q4_bytes += total;
+            }
         }
     }
+
+    fp.num_mtp_kv_layers = static_cast<uint32_t>(mtp_layer_keys.size());
 
     fp.single_expert_slot_bytes =
         align_up_256(max_gate_w) + align_up_256(max_gate_s) +
@@ -129,11 +184,13 @@ ModelMemoryFootprint ModelMemoryFootprint::drama3_q2_profile(uint64_t dac_decode
     fp.num_layers                = 40u;
     fp.num_experts_per_layer     = 256u;
     fp.num_kv_layers             = 10u;
+    fp.num_mtp_kv_layers         = 13u;
     fp.num_deltanet_layers       = 30u;
     fp.hidden_size               = 2048u;
     fp.moe_intermediate_size     = 512u;
-    fp.pinned_core_weights_bytes = 1965ULL * MemoryPlanner::kMiB; // Dense + shared + audio + lm_head
-    fp.embed_tokens_bytes        = 250ULL * MemoryPlanner::kMiB;  // Q4_KWT_L16 embed_tokens
+    fp.pinned_core_weights_bytes = 1750ULL * MemoryPlanner::kMiB; // Dense + shared + audio + MTP (excl. host-mmap)
+    fp.dense_q4_bytes            = 1150ULL * MemoryPlanner::kMiB; // Q4_KWT_L16 dense + MTP eligible for U6/I8 unpack
+    fp.embed_tokens_bytes        = 250ULL * MemoryPlanner::kMiB;  // Q4_KWT_L16 embed_tokens (host mmap)
     fp.single_expert_slot_bytes  = 792576ULL;                     // ~0.756 MiB (aligned 256B Q2 expert)
     fp.routed_experts_bytes      = 7700ULL * MemoryPlanner::kMiB; // 10,240 Q2 experts (with L0 zero-skip)
     fp.dac_decoder_bytes         = dac_decoder_bytes;
@@ -142,11 +199,12 @@ ModelMemoryFootprint ModelMemoryFootprint::drama3_q2_profile(uint64_t dac_decode
 
 ModelMemoryFootprint ModelMemoryFootprint::drama3_q4_studio_profile(uint64_t dac_decoder_bytes) noexcept {
     ModelMemoryFootprint fp = drama3_q2_profile(dac_decoder_bytes);
-    fp.default_moe_codec        = OMOE_CODEC_Q4_KWT_L16;
-    fp.embed_tokens_bytes       = 1000ULL * MemoryPlanner::kMiB;   // FP16 embed_tokens
-    fp.pinned_core_weights_bytes = 2715ULL * MemoryPlanner::kMiB;  // Dense + FP16 lm_head + audio
-    fp.single_expert_slot_bytes = 1615872ULL;                      // ~1.54 MiB Q4 expert
-    fp.routed_experts_bytes     = 15450ULL * MemoryPlanner::kMiB;  // ~15.1 GiB Q4 routed experts
+    fp.default_moe_codec         = OMOE_CODEC_Q4_KWT_L16;
+    fp.embed_tokens_bytes        = 1000ULL * MemoryPlanner::kMiB;  // FP16 embed_tokens (host mmap)
+    fp.pinned_core_weights_bytes = 2200ULL * MemoryPlanner::kMiB;  // Dense + audio + MTP (excl. host-mmap)
+    fp.dense_q4_bytes            = 1150ULL * MemoryPlanner::kMiB;
+    fp.single_expert_slot_bytes  = 1615872ULL;                     // ~1.54 MiB Q4 expert
+    fp.routed_experts_bytes      = 15450ULL * MemoryPlanner::kMiB; // ~15.1 GiB Q4 routed experts
     return fp;
 }
 
@@ -157,6 +215,24 @@ uint32_t MemoryPlanner::round_to_graph_bucket(uint32_t batch_size) noexcept {
     return 8u;
 }
 
+uint64_t MemoryPlanner::estimate_dense_unpack_extra_bytes(
+    const ModelMemoryFootprint& fp,
+    DenseUnpackMode             mode
+) noexcept {
+    if (fp.dense_q4_bytes == 0ULL) return 0ULL;
+    switch (mode) {
+        case DenseUnpackMode::U6_b256:
+            // UINT6-asym-b256 (6.125 bpw) vs Q4_KWT_L16 (4.0625 bpw): ~+51..55% delta
+            return (fp.dense_q4_bytes * 55ULL) / 100ULL;
+        case DenseUnpackMode::I8_b256:
+            // W8A8-b256 (8.0625 bpw) vs Q4_KWT_L16 (4.0625 bpw): ~+100% delta
+            return fp.dense_q4_bytes;
+        case DenseUnpackMode::None:
+        default:
+            return 0ULL;
+    }
+}
+
 uint64_t MemoryPlanner::estimate_per_slot_state_bytes(
     const ModelMemoryFootprint& fp,
     uint32_t                    max_seq_len
@@ -164,8 +240,10 @@ uint64_t MemoryPlanner::estimate_per_slot_state_bytes(
     const uint32_t seq_len = (max_seq_len > 0u) ? max_seq_len : fp.default_max_seq_len;
     constexpr uint32_t kPageSize = 16u;
     const uint32_t pages_per_seq = (seq_len + kPageSize - 1u) / kPageSize;
+    const uint64_t total_kv_layers =
+        static_cast<uint64_t>(fp.num_kv_layers) + static_cast<uint64_t>(fp.num_mtp_kv_layers);
     const uint64_t kv_bytes =
-        static_cast<uint64_t>(fp.num_kv_layers) * pages_per_seq *
+        total_kv_layers * pages_per_seq *
         2ULL * fp.num_kv_heads * kPageSize * fp.kv_head_dim * sizeof(uint16_t);
     const uint64_t ssm_bytes =
         static_cast<uint64_t>(fp.num_deltanet_layers) * fp.deltanet_v_heads *
@@ -198,120 +276,193 @@ TierPlan MemoryPlanner::plan_from_footprint(
     TierPlan p{};
     p.single_expert_slot_bytes = fp.single_expert_slot_bytes;
     p.enable_uva_zero_copy     = (opts.enable_uva_zero_copy != 0u);
+    p.embed_on_gpu             = false; // Phase 1: host-mmap embed_tokens (no dead GPU embed copy)
+    p.fits_budget              = true;
 
     const uint64_t ref_total = (total_vram_bytes > 0ULL) ? total_vram_bytes : free_vram_bytes;
     const uint64_t reserve   = is_windows_wddm ? kWddmReserveBytes : kCudaContextReserveBytes;
 
-    uint64_t budget = (free_vram_bytes > reserve) ? (free_vram_bytes - reserve) : free_vram_bytes;
-    if (is_windows_wddm && ref_total <= kSmallGpuThresholdBytes) {
-        budget = std::min(budget, kTierHHardCapBytes);
-    }
+    // Fix reserve cliff: when free_vram_bytes <= reserve, usable budget is strictly 0.
+    uint64_t budget = (free_vram_bytes > reserve) ? (free_vram_bytes - reserve) : 0ULL;
     if (opts.vram_budget_mb > 0u) {
         const uint64_t user_cap = static_cast<uint64_t>(opts.vram_budget_mb) * kMiB;
         budget = std::min(budget, user_cap);
+    } else if (is_windows_wddm && ref_total <= kSmallGpuThresholdBytes) {
+        budget = std::min(budget, kTierHHardCapBytes);
     }
     p.vram_budget_bytes = budget;
 
     const orbiq_tier_t forced = static_cast<orbiq_tier_t>(opts.tier);
     const uint32_t user_batch = opts.max_batch_size;
-    const uint64_t table_bytes =
-        static_cast<uint64_t>(fp.num_layers) * fp.num_experts_per_layer * 56ULL;
+    const uint64_t total_experts =
+        static_cast<uint64_t>(fp.num_layers) * static_cast<uint64_t>(fp.num_experts_per_layer);
+    const uint64_t table_bytes = total_experts * 56ULL;
 
     const uint64_t per_slot_bytes = estimate_per_slot_state_bytes(fp, opts.max_seq_len);
     auto arena_for_batch = [per_slot_bytes](uint32_t B) noexcept -> uint64_t {
         return kBaseActivationArenaBytes + static_cast<uint64_t>(B) * per_slot_bytes;
     };
 
-    const uint64_t full_with_embed =
-        fp.pinned_core_weights_bytes + fp.embed_tokens_bytes + fp.dac_decoder_bytes +
-        fp.routed_experts_bytes + table_bytes;
-    const uint64_t full_no_embed =
-        fp.pinned_core_weights_bytes + fp.dac_decoder_bytes +
-        fp.routed_experts_bytes + table_bytes;
+    const uint64_t extra_u6 = estimate_dense_unpack_extra_bytes(fp, DenseUnpackMode::U6_b256);
+    const uint64_t extra_i8 = estimate_dense_unpack_extra_bytes(fp, DenseUnpackMode::I8_b256);
+    auto extra_for = [&](DenseUnpackMode m) noexcept -> uint64_t {
+        if (m == DenseUnpackMode::I8_b256) return extra_i8;
+        if (m == DenseUnpackMode::U6_b256) return extra_u6;
+        return 0ULL;
+    };
 
-    // 1. Check Tier S (24 GB+ class: full-resident + embed on GPU + B in {4, 8} + CUDA Graphs)
-    const bool allow_s = (forced == ORBIQ_TIER_AUTO || forced == ORBIQ_TIER_S);
-    if (allow_s && full_with_embed + arena_for_batch(4u) <= budget && ref_total >= 20ULL * kGiB) {
-        p.tier                 = ORBIQ_TIER_S;
-        p.all_experts_resident = true;
-        p.embed_on_gpu         = true;
-        p.enable_cuda_graph    = (opts.disable_cuda_graph == 0u);
-        uint32_t best_b = (full_with_embed + arena_for_batch(8u) <= budget) ? 8u : 4u;
-        if (user_batch > 0u) best_b = std::min(best_b, round_to_graph_bucket(user_batch));
-        p.max_batch_size            = std::max(1u, best_b);
-        p.pinned_core_bytes         = fp.pinned_core_weights_bytes + fp.embed_tokens_bytes +
-                                      fp.dac_decoder_bytes;
-        p.kv_gdn_arena_bytes        = arena_for_batch(p.max_batch_size);
-        p.expert_cache_bytes        = fp.routed_experts_bytes + table_bytes;
-        p.lru_slot_count            = fp.num_layers * fp.num_experts_per_layer;
+    const uint64_t full_base =
+        fp.pinned_core_weights_bytes + fp.dac_decoder_bytes + fp.routed_experts_bytes + table_bytes;
+
+    auto populate_full_resident = [&](orbiq_tier_t tier, uint32_t B, DenseUnpackMode mode, bool fits) {
+        p.tier                     = tier;
+        p.all_experts_resident     = true;
+        p.embed_on_gpu             = false;
+        p.enable_cuda_graph        = (opts.disable_cuda_graph == 0u);
+        p.max_batch_size           = std::max(1u, B);
+        p.dense_unpack_mode        = mode;
+        p.dense_unpack_extra_bytes = extra_for(mode);
+        p.pinned_core_bytes        = fp.pinned_core_weights_bytes + fp.dac_decoder_bytes + p.dense_unpack_extra_bytes;
+        p.kv_gdn_arena_bytes       = arena_for_batch(p.max_batch_size);
+        p.expert_cache_bytes       = fp.routed_experts_bytes + table_bytes;
+        p.lru_slot_count           = static_cast<uint32_t>(total_experts);
         p.estimated_peak_vram_bytes = p.pinned_core_bytes + p.kv_gdn_arena_bytes + p.expert_cache_bytes;
-    }
-    // 2. Check Tier M (12-16 GB class: preserve full-token CUDA Graphs by keeping 100% of
-    //    routed experts resident and capping max_batch_size to 2..4, offloading embed_tokens
-    //    to pinned host RAM if needed!)
-    else if ((forced == ORBIQ_TIER_AUTO || forced == ORBIQ_TIER_M) &&
-             full_no_embed + arena_for_batch(1u) <= budget) {
-        p.tier                 = ORBIQ_TIER_M;
-        p.all_experts_resident = true;
-        p.enable_cuda_graph    = (opts.disable_cuda_graph == 0u);
+        p.fits_budget              = fits;
+    };
 
-        // Prefer B=4 if it fits; try keeping embed_on_gpu if B>=2 fits with it.
-        uint32_t chosen_b = 1u;
-        bool chosen_embed_gpu = false;
-        const uint32_t cap_b = (user_batch > 0u) ? round_to_graph_bucket(user_batch) : 4u;
-        for (uint32_t b : {4u, 2u, 1u}) {
-            if (b > cap_b) continue;
-            if (full_with_embed + arena_for_batch(b) <= budget) {
-                chosen_b = b;
-                chosen_embed_gpu = true;
-                break;
+    auto try_pick_mode = [&](uint32_t B, DenseUnpackMode& out_mode) noexcept -> bool {
+        for (DenseUnpackMode m : {DenseUnpackMode::I8_b256, DenseUnpackMode::U6_b256, DenseUnpackMode::None}) {
+            if (m != DenseUnpackMode::None && fp.dense_q4_bytes == 0ULL) continue;
+            if (full_base + extra_for(m) + arena_for_batch(B) <= budget) {
+                out_mode = m;
+                return true;
             }
         }
-        // If embed_on_gpu forced B=1, check if offloading embed_tokens unlocks B=2..4!
-        if (!chosen_embed_gpu || (chosen_b < 2u && cap_b >= 2u)) {
-            for (uint32_t b : {4u, 2u, 1u}) {
-                if (b > cap_b) continue;
-                if (full_no_embed + arena_for_batch(b) <= budget) {
-                    if (b > chosen_b || !chosen_embed_gpu) {
-                        chosen_b = b;
-                        chosen_embed_gpu = false;
-                    }
-                    break;
-                }
+        return false;
+    };
+
+    auto plan_tier_s = [&](bool is_forced) -> bool {
+        if (!is_forced && ref_total < 20ULL * kGiB) return false;
+        if (user_batch > 0u) {
+            const uint32_t b = round_to_graph_bucket(user_batch);
+            DenseUnpackMode m = DenseUnpackMode::None;
+            if (try_pick_mode(b, m)) {
+                populate_full_resident(ORBIQ_TIER_S, b, m, true);
+                return true;
+            }
+            if (is_forced) {
+                populate_full_resident(ORBIQ_TIER_S, b, DenseUnpackMode::None, false);
+                return true;
+            }
+            return false;
+        }
+        const uint32_t candidates_auto[]   = {8u, 4u};
+        const uint32_t candidates_forced[] = {8u, 4u, 2u, 1u};
+        const uint32_t* cands = is_forced ? candidates_forced : candidates_auto;
+        const size_t    ncand = is_forced ? 4u : 2u;
+        for (size_t i = 0u; i < ncand; ++i) {
+            DenseUnpackMode m = DenseUnpackMode::None;
+            if (try_pick_mode(cands[i], m)) {
+                populate_full_resident(ORBIQ_TIER_S, cands[i], m, true);
+                return true;
             }
         }
-        p.max_batch_size            = chosen_b;
-        p.embed_on_gpu              = chosen_embed_gpu;
-        p.pinned_core_bytes         = fp.pinned_core_weights_bytes +
-                                      (chosen_embed_gpu ? fp.embed_tokens_bytes : 0ULL) +
-                                      fp.dac_decoder_bytes;
-        p.kv_gdn_arena_bytes        = arena_for_batch(chosen_b);
-        p.expert_cache_bytes        = fp.routed_experts_bytes + table_bytes;
-        p.lru_slot_count            = fp.num_layers * fp.num_experts_per_layer;
-        p.estimated_peak_vram_bytes = p.pinned_core_bytes + p.kv_gdn_arena_bytes + p.expert_cache_bytes;
+        if (is_forced) {
+            populate_full_resident(ORBIQ_TIER_S, 1u, DenseUnpackMode::None, false);
+            return true;
+        }
+        return false;
+    };
+
+    auto plan_tier_m = [&](bool is_forced) -> bool {
+        if (user_batch > 0u) {
+            const uint32_t b = round_to_graph_bucket(user_batch);
+            DenseUnpackMode m = DenseUnpackMode::None;
+            if (try_pick_mode(b, m)) {
+                populate_full_resident(ORBIQ_TIER_M, b, m, true);
+                return true;
+            }
+            if (is_forced) {
+                populate_full_resident(ORBIQ_TIER_M, b, DenseUnpackMode::None, false);
+                return true;
+            }
+            return false;
+        }
+        // Auto precedence (12-16 GB): prefer fast unpacked U6/I8 at B=2 over slow Q4 LUT at B=4.
+        struct Cand { uint32_t b; DenseUnpackMode m; };
+        constexpr Cand kOrder[] = {
+            {4u, DenseUnpackMode::I8_b256},
+            {4u, DenseUnpackMode::U6_b256},
+            {2u, DenseUnpackMode::I8_b256},
+            {2u, DenseUnpackMode::U6_b256},
+            {4u, DenseUnpackMode::None},
+            {2u, DenseUnpackMode::None},
+            {1u, DenseUnpackMode::I8_b256},
+            {1u, DenseUnpackMode::U6_b256},
+            {1u, DenseUnpackMode::None},
+        };
+        for (const auto& c : kOrder) {
+            if (c.m != DenseUnpackMode::None && fp.dense_q4_bytes == 0ULL) continue;
+            if (full_base + extra_for(c.m) + arena_for_batch(c.b) <= budget) {
+                populate_full_resident(ORBIQ_TIER_M, c.b, c.m, true);
+                return true;
+            }
+        }
+        if (is_forced) {
+            populate_full_resident(ORBIQ_TIER_M, 1u, DenseUnpackMode::None, false);
+            return true;
+        }
+        return false;
+    };
+
+    bool planned = false;
+    if (forced == ORBIQ_TIER_S) {
+        planned = plan_tier_s(true);
+    } else if (forced == ORBIQ_TIER_M) {
+        planned = plan_tier_m(true);
+    } else if (forced == ORBIQ_TIER_AUTO) {
+        planned = plan_tier_s(false);
+        if (!planned) planned = plan_tier_m(false);
     }
-    // 3. Tier H (6-10 GB GPU, or Q4-Studio on 12-16 GB GPU):
-    //    Pin non-MoE core + DAC decoder; keep embed_tokens in pinned host RAM (+250 MiB for
-    //    +324 more cached experts); dedicate all remaining budget to GPU Expert LRU Cache!
-    else {
+
+    if (!planned) {
         p.tier                 = ORBIQ_TIER_H;
         p.all_experts_resident = false;
         p.embed_on_gpu         = false;
         p.enable_cuda_graph    = false;
         p.max_batch_size       = (user_batch > 0u) ? std::min(user_batch, 2u) : 1u;
-        p.pinned_core_bytes    = fp.pinned_core_weights_bytes + fp.dac_decoder_bytes;
         p.kv_gdn_arena_bytes   = arena_for_batch(p.max_batch_size);
 
+        const uint64_t slot_sz = std::max<uint64_t>(fp.single_expert_slot_bytes, 1ULL);
+        const uint64_t base_fixed =
+            fp.pinned_core_weights_bytes + fp.dac_decoder_bytes +
+            p.kv_gdn_arena_bytes + table_bytes + kTierHSafetyMarginBytes;
+
+        // Prefer U6_b256 dense unpack on Tier H when budget still leaves >= 64 expert cache slots.
+        const uint64_t min_u6_slots = std::min<uint64_t>(64ULL, total_experts);
+        if (fp.dense_q4_bytes > 0ULL &&
+            budget >= base_fixed + extra_u6 + min_u6_slots * slot_sz) {
+            p.dense_unpack_mode        = DenseUnpackMode::U6_b256;
+            p.dense_unpack_extra_bytes = extra_u6;
+        } else {
+            p.dense_unpack_mode        = DenseUnpackMode::None;
+            p.dense_unpack_extra_bytes = 0ULL;
+        }
+
+        p.pinned_core_bytes =
+            fp.pinned_core_weights_bytes + fp.dac_decoder_bytes + p.dense_unpack_extra_bytes;
         const uint64_t fixed_bytes =
             p.pinned_core_bytes + p.kv_gdn_arena_bytes + table_bytes + kTierHSafetyMarginBytes;
-        uint64_t avail_for_lru = (budget > fixed_bytes) ? (budget - fixed_bytes) : 0ULL;
-        const uint64_t slot_sz = std::max<uint64_t>(fp.single_expert_slot_bytes, 1ULL);
-        const uint64_t max_experts =
-            static_cast<uint64_t>(fp.num_layers) * fp.num_experts_per_layer;
-        const uint64_t raw_slots = avail_for_lru / slot_sz;
-        p.lru_slot_count = static_cast<uint32_t>(std::min(raw_slots, max_experts));
-        p.expert_cache_bytes = static_cast<uint64_t>(p.lru_slot_count) * slot_sz + table_bytes;
-        p.estimated_peak_vram_bytes = p.pinned_core_bytes + p.kv_gdn_arena_bytes + p.expert_cache_bytes;
+        const uint64_t avail_for_lru = (budget > fixed_bytes) ? (budget - fixed_bytes) : 0ULL;
+        const uint64_t raw_slots     = avail_for_lru / slot_sz;
+        p.lru_slot_count             = static_cast<uint32_t>(std::min(raw_slots, total_experts));
+        p.expert_cache_bytes         = static_cast<uint64_t>(p.lru_slot_count) * slot_sz + table_bytes;
+        p.estimated_peak_vram_bytes  = p.pinned_core_bytes + p.kv_gdn_arena_bytes + p.expert_cache_bytes;
+
+        const uint64_t min_required_slots = std::min<uint64_t>(8ULL, total_experts);
+        p.fits_budget = (budget > 0ULL) &&
+                        (p.estimated_peak_vram_bytes <= budget) &&
+                        (static_cast<uint64_t>(p.lru_slot_count) >= min_required_slots);
     }
 
     std::ostringstream oss;
@@ -319,9 +470,11 @@ TierPlan MemoryPlanner::plan_from_footprint(
         << " | budget=" << format_mib(p.vram_budget_bytes)
         << " | peak_est=" << format_mib(p.estimated_peak_vram_bytes)
         << " | B=" << p.max_batch_size
+        << " | dense=" << unpack_name(p.dense_unpack_mode)
         << " | embed_gpu=" << (p.embed_on_gpu ? "yes" : "no")
         << " | graph=" << (p.enable_cuda_graph ? "on" : "off")
-        << " | lru_slots=" << p.lru_slot_count;
+        << " | lru_slots=" << p.lru_slot_count
+        << " | fits=" << (p.fits_budget ? "yes" : "no");
     p.summary = oss.str();
     return p;
 }
