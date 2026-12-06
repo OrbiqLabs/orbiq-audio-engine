@@ -11,6 +11,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(ORBIQ_BUILD_TESTS "Build orbiq-engine test suite" ON)
+option(ORBIQ_COVERAGE "Enable Clang/LLVM source-based coverage instrumentation" OFF)
+set(ORBIQ_SANITIZE "OFF" CACHE STRING "Sanitizer mode: OFF, UBSAN, ASAN")
+set_property(CACHE ORBIQ_SANITIZE PROPERTY STRINGS OFF UBSAN ASAN)
 set(ORBIQ_NVRTC_DIR "" CACHE PATH "Directory containing build-time NVRTC shared library")
 set(ORBIQ_PTX_ARCHES "compute_75,compute_80,compute_86,compute_89,compute_90"
     CACHE STRING "Comma-separated CUDA virtual architectures for AOT PTX")
@@ -18,15 +21,36 @@ set(ORBIQ_PTX_ARCHES "compute_75,compute_80,compute_86,compute_89,compute_90"
 # Installed Linux executables find `liborbiq_engine.so` in `<prefix>/lib` from any working directory.
 if(UNIX AND NOT APPLE)
     set(CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
+    set(CMAKE_BUILD_WITH_INSTALL_RPATH OFF)
 endif()
 
+set(ORBIQ_INSTR_COMPILE_FLAGS "")
+set(ORBIQ_INSTR_LINK_FLAGS "")
+
 if(MSVC)
-    set(ORBIQ_CXX_FLAGS /O2 /W4 /WX /utf-8)
-    set(ORBIQ_C11_FLAGS /O2 /W4 /WX /utf-8)
+    set(ORBIQ_CXX_FLAGS /W4 /WX /utf-8)
+    set(ORBIQ_C11_FLAGS /W4 /WX /utf-8)
+    if(ORBIQ_SANITIZE STREQUAL "ASAN")
+        list(APPEND ORBIQ_INSTR_COMPILE_FLAGS /fsanitize=address)
+    endif()
 else()
-    set(ORBIQ_CXX_FLAGS -O3 -Wall -Wextra -Werror)
-    set(ORBIQ_C11_FLAGS -O3 -Wall -Wextra -Werror -Wpedantic)
+    set(ORBIQ_CXX_FLAGS -Wall -Wextra -Werror)
+    set(ORBIQ_C11_FLAGS -Wall -Wextra -Werror -Wpedantic)
+    if(ORBIQ_SANITIZE STREQUAL "UBSAN")
+        list(APPEND ORBIQ_INSTR_COMPILE_FLAGS -fsanitize=undefined -fno-omit-frame-pointer)
+        list(APPEND ORBIQ_INSTR_LINK_FLAGS -fsanitize=undefined)
+    elseif(ORBIQ_SANITIZE STREQUAL "ASAN")
+        list(APPEND ORBIQ_INSTR_COMPILE_FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer)
+        list(APPEND ORBIQ_INSTR_LINK_FLAGS -fsanitize=address,undefined)
+    endif()
+    if(ORBIQ_COVERAGE)
+        list(APPEND ORBIQ_INSTR_COMPILE_FLAGS -O0 -g -fprofile-instr-generate -fcoverage-mapping)
+        list(APPEND ORBIQ_INSTR_LINK_FLAGS -fprofile-instr-generate -fcoverage-mapping)
+    endif()
 endif()
+
+list(APPEND ORBIQ_CXX_FLAGS ${ORBIQ_INSTR_COMPILE_FLAGS})
+list(APPEND ORBIQ_C11_FLAGS ${ORBIQ_INSTR_COMPILE_FLAGS})
 
 add_library(orbiq_core STATIC
     src/core/sha256.cpp
@@ -57,7 +81,11 @@ target_compile_options(orbiq_tokenizer PRIVATE ${ORBIQ_CXX_FLAGS})
 
 # Build-time AOT PTX generator (`ptxgen`)
 add_executable(ptxgen src/apps/ptxgen.cpp)
-target_compile_options(ptxgen PRIVATE ${ORBIQ_CXX_FLAGS})
+if(MSVC)
+    target_compile_options(ptxgen PRIVATE /O2 /W4 /WX /utf-8)
+else()
+    target_compile_options(ptxgen PRIVATE -O2 -Wall -Wextra -Werror)
+endif()
 if(UNIX AND NOT APPLE)
     target_link_libraries(ptxgen PRIVATE ${CMAKE_DL_LIBS})
 endif()
@@ -177,6 +205,7 @@ target_include_directories(orbiq_engine PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/inclu
 target_include_directories(orbiq_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_compile_definitions(orbiq_engine PRIVATE ORBIQ_BUILD_SHARED INTERFACE ORBIQ_USE_SHARED)
 target_compile_options(orbiq_engine PRIVATE ${ORBIQ_CXX_FLAGS})
+target_link_options(orbiq_engine PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
 target_link_libraries(orbiq_engine PRIVATE
     orbiq_drama3
     orbiq_runtime
@@ -201,6 +230,7 @@ if(WIN32)
     target_link_libraries(orbiq-cli PRIVATE shell32)
 endif()
 target_compile_options(orbiq-cli PRIVATE ${ORBIQ_CXX_FLAGS})
+target_link_options(orbiq-cli PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
 
 add_executable(orbiq-server
     src/apps/orbiq_server.cpp
@@ -213,6 +243,7 @@ elseif(UNIX AND NOT APPLE)
     target_link_libraries(orbiq-server PRIVATE pthread)
 endif()
 target_compile_options(orbiq-server PRIVATE ${ORBIQ_CXX_FLAGS})
+target_link_options(orbiq-server PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
 
 add_executable(orbiq-bench src/apps/orbiq_bench.cpp)
 target_link_libraries(orbiq-bench PRIVATE
@@ -228,55 +259,139 @@ elseif(UNIX AND NOT APPLE)
     target_link_libraries(orbiq-bench PRIVATE ${CMAKE_DL_LIBS})
 endif()
 target_compile_options(orbiq-bench PRIVATE ${ORBIQ_CXX_FLAGS})
+target_link_options(orbiq-bench PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
 
 if(ORBIQ_BUILD_TESTS)
     enable_testing()
 
-    add_executable(test_core_utils tests/test_core_utils.cpp)
-    target_link_libraries(test_core_utils PRIVATE orbiq_core)
-    target_compile_options(test_core_utils PRIVATE ${ORBIQ_CXX_FLAGS})
-    add_test(NAME test_core_utils COMMAND test_core_utils)
+    add_library(orbiq_api_static STATIC
+        src/api/engine_impl.cpp
+        src/api/c_api.cpp
+    )
+    target_link_libraries(orbiq_api_static PUBLIC
+        orbiq_drama3
+        orbiq_runtime
+        orbiq_audio_dac
+        orbiq_cuda_codecs
+        orbiq_cuda_ops
+        orbiq_cuda_base
+        orbiq_tokenizer
+        orbiq_format
+        orbiq_core
+    )
+    if(WIN32)
+        target_link_libraries(orbiq_api_static PUBLIC psapi)
+    elseif(UNIX AND NOT APPLE)
+        target_link_libraries(orbiq_api_static PUBLIC ${CMAKE_DL_LIBS})
+    endif()
+    target_compile_options(orbiq_api_static PRIVATE ${ORBIQ_CXX_FLAGS})
 
+    add_library(orbiq_test_fixtures STATIC
+        tests/common/synthetic_fixtures.cpp
+    )
+    target_include_directories(orbiq_test_fixtures PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(orbiq_test_fixtures PUBLIC orbiq_core)
+    target_compile_options(orbiq_test_fixtures PRIVATE ${ORBIQ_CXX_FLAGS})
+
+    # Tier 1: CPU Unit Tests (`ctest -L cpu`)
     add_executable(test_c11_abi tests/test_c11_abi.c)
-    target_include_directories(test_c11_abi PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(test_c11_abi PRIVATE orbiq_engine)
     target_compile_options(test_c11_abi PRIVATE ${ORBIQ_C11_FLAGS})
+    target_link_options(test_c11_abi PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
     add_test(NAME test_c11_abi COMMAND test_c11_abi)
+    set_tests_properties(test_c11_abi PROPERTIES LABELS "cpu")
 
-    add_executable(test_format_and_tok tests/test_format_and_tok.cpp)
-    target_link_libraries(test_format_and_tok PRIVATE orbiq_tokenizer orbiq_format orbiq_core)
-    target_compile_options(test_format_and_tok PRIVATE ${ORBIQ_CXX_FLAGS})
-    add_test(NAME test_format_and_tok COMMAND test_format_and_tok)
+    add_executable(test_core_utils tests/test_core_utils.cpp)
+    target_link_libraries(test_core_utils PRIVATE orbiq_test_fixtures orbiq_core)
+    target_compile_options(test_core_utils PRIVATE ${ORBIQ_CXX_FLAGS})
+    target_link_options(test_core_utils PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
+    add_test(NAME test_core_utils COMMAND test_core_utils --strict-no-skip)
+    set_tests_properties(test_core_utils PROPERTIES LABELS "cpu")
 
+    add_executable(test_format_and_tok_unit tests/test_format_and_tok_unit.cpp)
+    target_link_libraries(test_format_and_tok_unit PRIVATE orbiq_test_fixtures orbiq_tokenizer orbiq_format orbiq_core)
+    target_compile_options(test_format_and_tok_unit PRIVATE ${ORBIQ_CXX_FLAGS})
+    target_link_options(test_format_and_tok_unit PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
+    add_test(NAME test_format_and_tok_unit COMMAND test_format_and_tok_unit --strict-no-skip)
+    set_tests_properties(test_format_and_tok_unit PROPERTIES LABELS "cpu")
+
+    add_executable(test_runtime_cpu tests/test_runtime_cpu.cpp)
+    target_link_libraries(test_runtime_cpu PRIVATE orbiq_test_fixtures orbiq_api_static orbiq_runtime orbiq_format orbiq_core)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(test_runtime_cpu PRIVATE pthread)
+    endif()
+    target_compile_options(test_runtime_cpu PRIVATE ${ORBIQ_CXX_FLAGS})
+    target_link_options(test_runtime_cpu PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
+    add_test(NAME test_runtime_cpu COMMAND test_runtime_cpu --strict-no-skip)
+    set_tests_properties(test_runtime_cpu PROPERTIES LABELS "cpu")
+
+    add_executable(test_http_server_unit
+        tests/test_http_server_unit.cpp
+        src/apps/http_server.cpp
+    )
+    target_link_libraries(test_http_server_unit PRIVATE orbiq_test_fixtures orbiq_api_static orbiq_core)
+    if(WIN32)
+        target_link_libraries(test_http_server_unit PRIVATE ws2_32)
+    elseif(UNIX AND NOT APPLE)
+        target_link_libraries(test_http_server_unit PRIVATE pthread)
+    endif()
+    target_compile_options(test_http_server_unit PRIVATE ${ORBIQ_CXX_FLAGS})
+    target_link_options(test_http_server_unit PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
+    add_test(NAME test_http_server_unit COMMAND test_http_server_unit --strict-no-skip)
+    set_tests_properties(test_http_server_unit PROPERTIES LABELS "cpu")
+
+    # Tier 2: GPU Synthetic Tests (`ctest -L gpu -j1`)
     add_executable(test_cuda_rht tests/test_cuda_rht.cpp)
+    target_include_directories(test_cuda_rht PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(test_cuda_rht PRIVATE orbiq_cuda_base orbiq_core)
     target_compile_options(test_cuda_rht PRIVATE ${ORBIQ_CXX_FLAGS})
-    add_test(NAME test_cuda_rht COMMAND test_cuda_rht)
+    target_link_options(test_cuda_rht PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
+    add_test(NAME test_cuda_rht COMMAND test_cuda_rht --strict-no-skip)
+    set_tests_properties(test_cuda_rht PROPERTIES LABELS "gpu" RESOURCE_LOCK GPU)
 
     add_executable(test_cuda_codecs tests/test_cuda_codecs.cpp)
-    target_link_libraries(test_cuda_codecs PRIVATE orbiq_cuda_codecs orbiq_cuda_base orbiq_format orbiq_core)
+    target_link_libraries(test_cuda_codecs PRIVATE orbiq_test_fixtures orbiq_cuda_codecs orbiq_cuda_base orbiq_format orbiq_core)
     target_compile_options(test_cuda_codecs PRIVATE ${ORBIQ_CXX_FLAGS})
-    add_test(NAME test_cuda_codecs COMMAND test_cuda_codecs)
+    target_link_options(test_cuda_codecs PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
+    add_test(NAME test_cuda_codecs COMMAND test_cuda_codecs --strict-no-skip)
+    set_tests_properties(test_cuda_codecs PROPERTIES LABELS "gpu" RESOURCE_LOCK GPU)
 
     add_executable(test_cuda_ops tests/test_cuda_ops.cpp)
+    target_include_directories(test_cuda_ops PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
     target_link_libraries(test_cuda_ops PRIVATE orbiq_cuda_ops orbiq_cuda_base orbiq_core)
     target_compile_options(test_cuda_ops PRIVATE ${ORBIQ_CXX_FLAGS})
-    add_test(NAME test_cuda_ops COMMAND test_cuda_ops)
-
-    add_executable(test_dac_gpu tests/test_dac_gpu.cpp)
-    target_link_libraries(test_dac_gpu PRIVATE orbiq_audio_dac orbiq_cuda_base orbiq_format orbiq_core)
-    target_compile_options(test_dac_gpu PRIVATE ${ORBIQ_CXX_FLAGS})
-    add_test(NAME test_dac_gpu COMMAND test_dac_gpu)
+    target_link_options(test_cuda_ops PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
+    add_test(NAME test_cuda_ops COMMAND test_cuda_ops --strict-no-skip)
+    set_tests_properties(test_cuda_ops PROPERTIES LABELS "gpu" RESOURCE_LOCK GPU)
 
     add_executable(test_tierh_and_graph tests/test_tierh_and_graph.cpp)
-    target_link_libraries(test_tierh_and_graph PRIVATE orbiq_runtime orbiq_cuda_ops orbiq_cuda_codecs orbiq_cuda_base orbiq_format orbiq_core)
+    target_link_libraries(test_tierh_and_graph PRIVATE orbiq_test_fixtures orbiq_runtime orbiq_cuda_ops orbiq_cuda_codecs orbiq_cuda_base orbiq_format orbiq_core)
     if(WIN32)
         target_link_libraries(test_tierh_and_graph PRIVATE psapi)
     endif()
     target_compile_options(test_tierh_and_graph PRIVATE ${ORBIQ_CXX_FLAGS})
-    add_test(NAME test_tierh_and_graph COMMAND test_tierh_and_graph)
+    target_link_options(test_tierh_and_graph PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
+    add_test(NAME test_tierh_and_graph COMMAND test_tierh_and_graph --strict-no-skip)
+    set_tests_properties(test_tierh_and_graph PROPERTIES LABELS "gpu" RESOURCE_LOCK GPU)
+
+    # Tier 3: Real-Model E2E Tests (`ctest -L e2e -j1`)
+    add_executable(test_format_and_tok tests/test_format_and_tok.cpp)
+    target_link_libraries(test_format_and_tok PRIVATE orbiq_test_fixtures orbiq_tokenizer orbiq_format orbiq_core)
+    target_compile_options(test_format_and_tok PRIVATE ${ORBIQ_CXX_FLAGS})
+    target_link_options(test_format_and_tok PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
+    add_test(NAME test_format_and_tok COMMAND test_format_and_tok)
+    set_tests_properties(test_format_and_tok PROPERTIES LABELS "e2e")
+
+    add_executable(test_dac_gpu tests/test_dac_gpu.cpp)
+    target_link_libraries(test_dac_gpu PRIVATE orbiq_test_fixtures orbiq_audio_dac orbiq_cuda_base orbiq_format orbiq_core)
+    target_compile_options(test_dac_gpu PRIVATE ${ORBIQ_CXX_FLAGS})
+    target_link_options(test_dac_gpu PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
+    add_test(NAME test_dac_gpu COMMAND test_dac_gpu)
+    set_tests_properties(test_dac_gpu PROPERTIES LABELS "e2e" RESOURCE_LOCK GPU)
 
     add_executable(test_drama3_runner tests/test_drama3_runner.cpp)
     target_link_libraries(test_drama3_runner PRIVATE
+        orbiq_test_fixtures
         orbiq_drama3
         orbiq_runtime
         orbiq_audio_dac
@@ -291,13 +406,16 @@ if(ORBIQ_BUILD_TESTS)
         target_link_libraries(test_drama3_runner PRIVATE psapi)
     endif()
     target_compile_options(test_drama3_runner PRIVATE ${ORBIQ_CXX_FLAGS})
+    target_link_options(test_drama3_runner PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
     add_test(NAME test_drama3_runner COMMAND test_drama3_runner)
+    set_tests_properties(test_drama3_runner PROPERTIES LABELS "e2e" RESOURCE_LOCK GPU)
 
     add_executable(test_c_api_and_server
         tests/test_c_api_and_server.cpp
         src/apps/http_server.cpp
     )
     target_link_libraries(test_c_api_and_server PRIVATE
+        orbiq_test_fixtures
         orbiq_engine
         orbiq_cuda_base
         orbiq_core
@@ -308,10 +426,14 @@ if(ORBIQ_BUILD_TESTS)
         target_link_libraries(test_c_api_and_server PRIVATE ${CMAKE_DL_LIBS} pthread)
     endif()
     target_compile_options(test_c_api_and_server PRIVATE ${ORBIQ_CXX_FLAGS})
+    target_link_options(test_c_api_and_server PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
     add_test(NAME test_c_api_and_server COMMAND test_c_api_and_server)
+    set_tests_properties(test_c_api_and_server PROPERTIES LABELS "e2e" RESOURCE_LOCK GPU)
 
     add_executable(test_e2e_drama3 tests/test_e2e_drama3.cpp)
-    target_link_libraries(test_e2e_drama3 PRIVATE orbiq_engine orbiq_core)
+    target_link_libraries(test_e2e_drama3 PRIVATE orbiq_test_fixtures orbiq_engine orbiq_core)
     target_compile_options(test_e2e_drama3 PRIVATE ${ORBIQ_CXX_FLAGS})
+    target_link_options(test_e2e_drama3 PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
     add_test(NAME test_e2e_drama3 COMMAND test_e2e_drama3)
+    set_tests_properties(test_e2e_drama3 PROPERTIES LABELS "e2e" RESOURCE_LOCK GPU)
 endif()

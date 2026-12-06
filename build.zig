@@ -1,43 +1,14 @@
 const std = @import("std");
 
+const SanitizeMode = enum {
+    none,
+    ubsan,
+    asan,
+};
+
 const include_dirs = [_][]const u8{
     "include",
     "src",
-};
-
-const cpp_flags = [_][]const u8{
-    "-std=c++20",
-    "-O3",
-    "-Wall",
-    "-Wextra",
-    "-Werror",
-};
-
-const cpp_shared_build_flags = [_][]const u8{
-    "-std=c++20",
-    "-O3",
-    "-Wall",
-    "-Wextra",
-    "-Werror",
-    "-DORBIQ_BUILD_SHARED",
-};
-
-const cpp_shared_use_flags = [_][]const u8{
-    "-std=c++20",
-    "-O3",
-    "-Wall",
-    "-Wextra",
-    "-Werror",
-    "-DORBIQ_USE_SHARED",
-};
-
-const c11_flags = [_][]const u8{
-    "-std=c11",
-    "-O3",
-    "-Wall",
-    "-Wextra",
-    "-Werror",
-    "-Wpedantic",
 };
 
 const core_srcs = [_][]const u8{
@@ -108,8 +79,16 @@ const api_test_srcs = [_][]const u8{
     "src/apps/http_server.cpp",
 };
 
+const http_unit_test_srcs = [_][]const u8{
+    "tests/test_http_server_unit.cpp",
+    "src/apps/http_server.cpp",
+};
+
+const fixtures_srcs = [_][]const u8{
+    "tests/common/synthetic_fixtures.cpp",
+};
+
 const aot_arches_default = "compute_75,compute_80,compute_86,compute_89,compute_90";
-const default_win_nvrtc_dir = "C:\\Work\\Tools\\VieNeu-TTS\\.venv\\Lib\\site-packages\\torch\\lib";
 
 const PtxModuleSpec = struct {
     name: []const u8,
@@ -127,6 +106,98 @@ const committed_ptx_modules = [_]PtxModuleSpec{
     .{ .name = "ops_attention", .path = "cuda/ops_attention.cu" },
     .{ .name = "ops_dac", .path = "cuda/ops_dac.cu" },
 };
+
+fn buildFlags(
+    b: *std.Build,
+    is_c11: bool,
+    optimize: std.builtin.OptimizeMode,
+    sanitize: SanitizeMode,
+    coverage: bool,
+    extra: []const []const u8,
+) []const []const u8 {
+    var buf: [24][]const u8 = undefined;
+    var n: usize = 0;
+
+    if (is_c11) {
+        buf[n] = "-std=c11";
+        n += 1;
+    } else {
+        buf[n] = "-std=c++20";
+        n += 1;
+    }
+
+    if (coverage) {
+        buf[n] = "-O0";
+        n += 1;
+        buf[n] = "-g";
+        n += 1;
+    } else if (sanitize != .none) {
+        buf[n] = "-O1";
+        n += 1;
+        buf[n] = "-g";
+        n += 1;
+        buf[n] = "-fno-omit-frame-pointer";
+        n += 1;
+    } else {
+        switch (optimize) {
+            .debug => {
+                buf[n] = "-O0";
+                n += 1;
+                buf[n] = "-g";
+                n += 1;
+            },
+            .safe => {
+                buf[n] = "-O2";
+                n += 1;
+            },
+            .fast => {
+                buf[n] = "-O3";
+                n += 1;
+            },
+            .small => {
+                buf[n] = "-Os";
+                n += 1;
+            },
+        }
+    }
+
+    buf[n] = "-Wall";
+    n += 1;
+    buf[n] = "-Wextra";
+    n += 1;
+    buf[n] = "-Werror";
+    n += 1;
+    if (is_c11) {
+        buf[n] = "-Wpedantic";
+        n += 1;
+    }
+
+    switch (sanitize) {
+        .none => {},
+        .ubsan => {
+            buf[n] = "-fsanitize=undefined";
+            n += 1;
+        },
+        .asan => {
+            buf[n] = "-fsanitize=address,undefined";
+            n += 1;
+        },
+    }
+
+    if (coverage) {
+        buf[n] = "-fprofile-instr-generate";
+        n += 1;
+        buf[n] = "-fcoverage-mapping";
+        n += 1;
+    }
+
+    for (extra) |f| {
+        buf[n] = f;
+        n += 1;
+    }
+
+    return b.allocator.dupe([]const u8, buf[0..n]) catch @panic("OOM");
+}
 
 fn addIncludeDirs(b: *std.Build, mod: *std.Build.Module) void {
     for (include_dirs) |dir| {
@@ -147,6 +218,16 @@ fn makeCppModule(
         .pic = if (target.result.os.tag == .windows) null else true,
     });
     addIncludeDirs(b, mod);
+    return mod;
+}
+
+fn makeTestCppModule(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+) *std.Build.Module {
+    const mod = makeCppModule(b, target, optimize);
+    mod.addIncludePath(b.path("."));
     return mod;
 }
 
@@ -171,6 +252,35 @@ fn makeC11Module(
     return mod;
 }
 
+fn chainSequentialTests(
+    b: *std.Build,
+    step: *std.Build.Step,
+    exes: []const *std.Build.Step.Compile,
+    strict_no_skip: bool,
+    test_filter: ?[]const u8,
+) void {
+    var prev_step: ?*std.Build.Step = null;
+    for (exes) |exe| {
+        const run_step = b.addRunArtifact(exe);
+        const is_c11 = std.mem.eql(u8, exe.name, "test_c11_abi");
+        if (!is_c11) {
+            if (strict_no_skip) {
+                run_step.addArg("--strict-no-skip");
+            }
+            if (test_filter) |flt| {
+                run_step.addArgs(&.{ "--filter", flt });
+            }
+        }
+        if (prev_step) |prev| {
+            run_step.step.dependOn(prev);
+        }
+        prev_step = &run_step.step;
+    }
+    if (prev_step) |last| {
+        step.dependOn(last);
+    }
+}
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.option(
@@ -178,6 +288,16 @@ pub fn build(b: *std.Build) void {
         "optimize",
         "Optimization mode (default: fast)",
     ) orelse .fast;
+    const sanitize = b.option(
+        SanitizeMode,
+        "sanitize",
+        "Sanitizer mode: none, ubsan, asan (default: none)",
+    ) orelse .none;
+    const coverage = b.option(
+        bool,
+        "coverage",
+        "Enable Clang/LLVM source-based coverage instrumentation (default: false)",
+    ) orelse false;
     const nvrtc_dir_opt = b.option(
         []const u8,
         "nvrtc-dir",
@@ -188,10 +308,26 @@ pub fn build(b: *std.Build) void {
         "ptx-arches",
         "Comma-separated CUDA virtual architectures for AOT PTX generation",
     ) orelse aot_arches_default;
+    const strict_no_skip = b.option(
+        bool,
+        "strict-no-skip",
+        "Fail test runs if any test calls TEST_SKIP (default: false)",
+    ) orelse false;
+    const test_filter = b.option(
+        []const u8,
+        "test-filter",
+        "Substring filter forwarded as --filter <substr> to C++ test binaries",
+    );
+
+    const cpp_flags = buildFlags(b, false, optimize, sanitize, coverage, &.{});
+    const cpp_shared_build_flags = buildFlags(b, false, optimize, sanitize, coverage, &.{"-DORBIQ_BUILD_SHARED"});
+    const cpp_shared_use_flags = buildFlags(b, false, optimize, sanitize, coverage, &.{"-DORBIQ_USE_SHARED"});
+    const c11_shared_use_flags = buildFlags(b, true, optimize, sanitize, coverage, &.{"-DORBIQ_USE_SHARED"});
+    const host_tool_flags = buildFlags(b, false, .fast, .none, false, &.{});
 
     // Layer 1A: Core zero-dependency utilities (SHA-256, CRC32, JSON, WAV, mmap)
     const core_mod = makeCppModule(b, target, optimize);
-    core_mod.addCSourceFiles(.{ .files = &core_srcs, .flags = &cpp_flags });
+    core_mod.addCSourceFiles(.{ .files = &core_srcs, .flags = cpp_flags });
     const lib_core = b.addLibrary(.{
         .name = "orbiq_core",
         .linkage = .static,
@@ -201,7 +337,7 @@ pub fn build(b: *std.Build) void {
 
     // Layer 1B: Weight container readers (`.omoe` v1 + `codec.pth` ZIP_STORED)
     const format_mod = makeCppModule(b, target, optimize);
-    format_mod.addCSourceFiles(.{ .files = &format_srcs, .flags = &cpp_flags });
+    format_mod.addCSourceFiles(.{ .files = &format_srcs, .flags = cpp_flags });
     format_mod.linkLibrary(lib_core);
     const lib_format = b.addLibrary(.{
         .name = "orbiq_format",
@@ -212,7 +348,7 @@ pub fn build(b: *std.Build) void {
 
     // Layer 1C: Byte-Level BPE Tokenizer & Drama-3 Prompt Builder
     const tok_mod = makeCppModule(b, target, optimize);
-    tok_mod.addCSourceFiles(.{ .files = &tokenizer_srcs, .flags = &cpp_flags });
+    tok_mod.addCSourceFiles(.{ .files = &tokenizer_srcs, .flags = cpp_flags });
     tok_mod.linkLibrary(lib_core);
     const lib_tokenizer = b.addLibrary(.{
         .name = "orbiq_tokenizer",
@@ -223,7 +359,7 @@ pub fn build(b: *std.Build) void {
 
     // Build-time host tool: `ptxgen` (header-free AOT PTX generator, fast_math=false)
     const ptxgen_mod = makeCppModule(b, b.graph.host, .fast);
-    ptxgen_mod.addCSourceFile(.{ .file = b.path("src/apps/ptxgen.cpp"), .flags = &cpp_flags });
+    ptxgen_mod.addCSourceFile(.{ .file = b.path("src/apps/ptxgen.cpp"), .flags = host_tool_flags });
     if (b.graph.host.result.os.tag == .linux) {
         ptxgen_mod.linkSystemLibrary("dl", .{});
     }
@@ -242,10 +378,6 @@ pub fn build(b: *std.Build) void {
 
     if (nvrtc_dir_opt) |dir| {
         run_ptxgen.addArgs(&.{ "--nvrtc-dir", dir });
-    } else if (b.graph.host.result.os.tag == .windows) {
-        if (!b.graph.environ_map.contains("ORBIQ_NVRTC_DIR")) {
-            run_ptxgen.addArgs(&.{ "--nvrtc-dir", default_win_nvrtc_dir });
-        }
     }
 
     for (committed_ptx_modules) |spec| {
@@ -258,7 +390,7 @@ pub fn build(b: *std.Build) void {
 
     // Layer 2A: Dynamic CUDA Driver wrapper + embedded AOT PTX registry (`loc = 0 B` audit)
     const cuda_base_mod = makeCppModule(b, target, optimize);
-    cuda_base_mod.addCSourceFiles(.{ .files = &cuda_base_srcs, .flags = &cpp_flags });
+    cuda_base_mod.addCSourceFiles(.{ .files = &cuda_base_srcs, .flags = cpp_flags });
     cuda_base_mod.addIncludePath(aot_ptx_inc.dirname());
     cuda_base_mod.linkLibrary(lib_core);
     if (target.result.os.tag == .linux) {
@@ -273,7 +405,7 @@ pub fn build(b: *std.Build) void {
 
     // Layer 2B: `.omoe` v1 Codec Backend (ALU_F12, Q4_L16, RAW FP16)
     const cuda_codecs_mod = makeCppModule(b, target, optimize);
-    cuda_codecs_mod.addCSourceFiles(.{ .files = &cuda_codecs_srcs, .flags = &cpp_flags });
+    cuda_codecs_mod.addCSourceFiles(.{ .files = &cuda_codecs_srcs, .flags = cpp_flags });
     cuda_codecs_mod.linkLibrary(lib_cuda_base);
     cuda_codecs_mod.linkLibrary(lib_core);
     const lib_cuda_codecs = b.addLibrary(.{
@@ -285,7 +417,7 @@ pub fn build(b: *std.Build) void {
 
     // Layer 2C: Backbone CUDA operators (Norm, RoPE, Router, GPU RAS, DeltaNet, Attention)
     const cuda_ops_mod = makeCppModule(b, target, optimize);
-    cuda_ops_mod.addCSourceFiles(.{ .files = &cuda_ops_srcs, .flags = &cpp_flags });
+    cuda_ops_mod.addCSourceFiles(.{ .files = &cuda_ops_srcs, .flags = cpp_flags });
     cuda_ops_mod.linkLibrary(lib_cuda_base);
     cuda_ops_mod.linkLibrary(lib_core);
     const lib_cuda_ops = b.addLibrary(.{
@@ -297,7 +429,7 @@ pub fn build(b: *std.Build) void {
 
     // Layer 4A: Causal 44.1 kHz Modded-DAC decoder & transient voice-clone encoder
     const audio_dac_mod = makeCppModule(b, target, optimize);
-    audio_dac_mod.addCSourceFiles(.{ .files = &audio_dac_srcs, .flags = &cpp_flags });
+    audio_dac_mod.addCSourceFiles(.{ .files = &audio_dac_srcs, .flags = cpp_flags });
     audio_dac_mod.linkLibrary(lib_cuda_base);
     audio_dac_mod.linkLibrary(lib_format);
     audio_dac_mod.linkLibrary(lib_core);
@@ -310,7 +442,7 @@ pub fn build(b: *std.Build) void {
 
     // Layer 3: MemoryPlanner, ExpertLruCache, AsyncExpertDma, KvGdnPool, CudaGraphCache, Scheduler
     const runtime_mod = makeCppModule(b, target, optimize);
-    runtime_mod.addCSourceFiles(.{ .files = &runtime_srcs, .flags = &cpp_flags });
+    runtime_mod.addCSourceFiles(.{ .files = &runtime_srcs, .flags = cpp_flags });
     runtime_mod.linkLibrary(lib_cuda_base);
     runtime_mod.linkLibrary(lib_format);
     runtime_mod.linkLibrary(lib_core);
@@ -326,7 +458,7 @@ pub fn build(b: *std.Build) void {
 
     // Layer 4B: Fish Audio Drama-3-35B Model Runner (`IModelRunner` -> `Drama3Runner`)
     const drama3_mod = makeCppModule(b, target, optimize);
-    drama3_mod.addCSourceFiles(.{ .files = &drama3_srcs, .flags = &cpp_flags });
+    drama3_mod.addCSourceFiles(.{ .files = &drama3_srcs, .flags = cpp_flags });
     drama3_mod.linkLibrary(lib_runtime);
     drama3_mod.linkLibrary(lib_audio_dac);
     drama3_mod.linkLibrary(lib_cuda_codecs);
@@ -347,7 +479,7 @@ pub fn build(b: *std.Build) void {
 
     // Layer 5: Public C11 ABI Shared Library (`orbiq_engine.dll` / `liborbiq_engine.so`)
     const engine_mod = makeCppModule(b, target, optimize);
-    engine_mod.addCSourceFiles(.{ .files = &api_srcs, .flags = &cpp_shared_build_flags });
+    engine_mod.addCSourceFiles(.{ .files = &api_srcs, .flags = cpp_shared_build_flags });
     engine_mod.linkLibrary(lib_drama3);
     engine_mod.linkLibrary(lib_runtime);
     engine_mod.linkLibrary(lib_audio_dac);
@@ -369,9 +501,42 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib_engine);
 
+    // Internal static API library for CPU-only unit tests injecting mock `IModelRunner`
+    const api_static_mod = makeCppModule(b, target, optimize);
+    api_static_mod.addCSourceFiles(.{ .files = &api_srcs, .flags = cpp_flags });
+    api_static_mod.linkLibrary(lib_drama3);
+    api_static_mod.linkLibrary(lib_runtime);
+    api_static_mod.linkLibrary(lib_audio_dac);
+    api_static_mod.linkLibrary(lib_cuda_codecs);
+    api_static_mod.linkLibrary(lib_cuda_ops);
+    api_static_mod.linkLibrary(lib_cuda_base);
+    api_static_mod.linkLibrary(lib_tokenizer);
+    api_static_mod.linkLibrary(lib_format);
+    api_static_mod.linkLibrary(lib_core);
+    if (target.result.os.tag == .windows) {
+        api_static_mod.linkSystemLibrary("psapi", .{});
+    } else if (target.result.os.tag == .linux) {
+        api_static_mod.linkSystemLibrary("dl", .{});
+    }
+    const lib_api_static = b.addLibrary(.{
+        .name = "orbiq_api_static",
+        .linkage = .static,
+        .root_module = api_static_mod,
+    });
+
+    // Shared synthetic test fixtures library
+    const fixtures_mod = makeTestCppModule(b, target, optimize);
+    fixtures_mod.addCSourceFiles(.{ .files = &fixtures_srcs, .flags = cpp_flags });
+    fixtures_mod.linkLibrary(lib_core);
+    const lib_test_fixtures = b.addLibrary(.{
+        .name = "orbiq_test_fixtures",
+        .linkage = .static,
+        .root_module = fixtures_mod,
+    });
+
     // Layer 6A: Standalone CLI (`orbiq-cli`)
     const cli_mod = makeCppModule(b, target, optimize);
-    cli_mod.addCSourceFile(.{ .file = b.path("src/apps/orbiq_cli.cpp"), .flags = &cpp_shared_use_flags });
+    cli_mod.addCSourceFile(.{ .file = b.path("src/apps/orbiq_cli.cpp"), .flags = cpp_shared_use_flags });
     cli_mod.linkLibrary(lib_engine);
     cli_mod.linkLibrary(lib_core);
     addOriginRPath(cli_mod, target);
@@ -386,7 +551,7 @@ pub fn build(b: *std.Build) void {
 
     // Layer 6B: OpenAI-Compatible HTTP/1.1 + SSE Server (`orbiq-server`)
     const server_mod = makeCppModule(b, target, optimize);
-    server_mod.addCSourceFiles(.{ .files = &server_srcs, .flags = &cpp_shared_use_flags });
+    server_mod.addCSourceFiles(.{ .files = &server_srcs, .flags = cpp_shared_use_flags });
     server_mod.linkLibrary(lib_engine);
     server_mod.linkLibrary(lib_core);
     addOriginRPath(server_mod, target);
@@ -404,7 +569,7 @@ pub fn build(b: *std.Build) void {
 
     // Layer 6C: L2-Cold Micro-Bench & Live Bundle Telemetry Harness (`orbiq-bench`)
     const bench_mod = makeCppModule(b, target, optimize);
-    bench_mod.addCSourceFile(.{ .file = b.path("src/apps/orbiq_bench.cpp"), .flags = &cpp_shared_use_flags });
+    bench_mod.addCSourceFile(.{ .file = b.path("src/apps/orbiq_bench.cpp"), .flags = cpp_shared_use_flags });
     bench_mod.linkLibrary(lib_engine);
     addOriginRPath(bench_mod, target);
     bench_mod.linkLibrary(lib_cuda_codecs);
@@ -429,59 +594,108 @@ pub fn build(b: *std.Build) void {
         .install_subdir = "orbiq",
     });
 
-    // Task 1 tests: `zig build test-core`
-    const test_core_step = b.step("test-core", "Build and run Layer 1 core utilities and strict C11 ABI checks");
+    // =========================================================================
+    // Tier 1: CPU Unit Tests (`zig build test-cpu`, zero GPU, zero external model)
+    // =========================================================================
 
-    const core_test_mod = makeCppModule(b, target, optimize);
-    core_test_mod.addCSourceFile(.{ .file = b.path("tests/test_core_utils.cpp"), .flags = &cpp_flags });
+    const c11_test_mod = makeC11Module(b, target, optimize);
+    c11_test_mod.addCSourceFile(.{ .file = b.path("tests/test_c11_abi.c"), .flags = c11_shared_use_flags });
+    c11_test_mod.linkLibrary(lib_engine);
+    addOriginRPath(c11_test_mod, target);
+    const exe_test_c11 = b.addExecutable(.{
+        .name = "test_c11_abi",
+        .root_module = c11_test_mod,
+    });
+
+    const core_test_mod = makeTestCppModule(b, target, optimize);
+    core_test_mod.addCSourceFile(.{ .file = b.path("tests/test_core_utils.cpp"), .flags = cpp_flags });
+    core_test_mod.linkLibrary(lib_test_fixtures);
     core_test_mod.linkLibrary(lib_core);
     const exe_test_core = b.addExecutable(.{
         .name = "test_core_utils",
         .root_module = core_test_mod,
     });
-    const run_test_core = b.addRunArtifact(exe_test_core);
-    test_core_step.dependOn(&run_test_core.step);
 
-    const c11_test_mod = makeC11Module(b, target, optimize);
-    c11_test_mod.addCSourceFile(.{ .file = b.path("tests/test_c11_abi.c"), .flags = &c11_flags });
-    const exe_test_c11 = b.addExecutable(.{
-        .name = "test_c11_abi",
-        .root_module = c11_test_mod,
+    const fmt_unit_mod = makeTestCppModule(b, target, optimize);
+    fmt_unit_mod.addCSourceFile(.{ .file = b.path("tests/test_format_and_tok_unit.cpp"), .flags = cpp_flags });
+    fmt_unit_mod.linkLibrary(lib_test_fixtures);
+    fmt_unit_mod.linkLibrary(lib_tokenizer);
+    fmt_unit_mod.linkLibrary(lib_format);
+    fmt_unit_mod.linkLibrary(lib_core);
+    const exe_test_fmt_unit = b.addExecutable(.{
+        .name = "test_format_and_tok_unit",
+        .root_module = fmt_unit_mod,
     });
-    const run_test_c11 = b.addRunArtifact(exe_test_c11);
-    test_core_step.dependOn(&run_test_c11.step);
 
-    // Task 2 tests: `zig build test-format` (Gate G1-FORMAT)
-    const test_format_step = b.step("test-format", "Build and run G1-FORMAT OmoeReader, TorchZipReader, and BPE tokenizer tests");
-    const fmt_test_mod = makeCppModule(b, target, optimize);
-    fmt_test_mod.addCSourceFile(.{ .file = b.path("tests/test_format_and_tok.cpp"), .flags = &cpp_flags });
-    fmt_test_mod.linkLibrary(lib_tokenizer);
-    fmt_test_mod.linkLibrary(lib_format);
-    fmt_test_mod.linkLibrary(lib_core);
-    const exe_test_fmt = b.addExecutable(.{
-        .name = "test_format_and_tok",
-        .root_module = fmt_test_mod,
+    const rt_cpu_mod = makeTestCppModule(b, target, optimize);
+    rt_cpu_mod.addCSourceFile(.{ .file = b.path("tests/test_runtime_cpu.cpp"), .flags = cpp_flags });
+    rt_cpu_mod.linkLibrary(lib_test_fixtures);
+    rt_cpu_mod.linkLibrary(lib_api_static);
+    rt_cpu_mod.linkLibrary(lib_runtime);
+    rt_cpu_mod.linkLibrary(lib_format);
+    rt_cpu_mod.linkLibrary(lib_core);
+    if (target.result.os.tag == .windows) {
+        rt_cpu_mod.linkSystemLibrary("psapi", .{});
+    } else if (target.result.os.tag == .linux) {
+        rt_cpu_mod.linkSystemLibrary("dl", .{});
+        rt_cpu_mod.linkSystemLibrary("pthread", .{});
+    }
+    const exe_test_rt_cpu = b.addExecutable(.{
+        .name = "test_runtime_cpu",
+        .root_module = rt_cpu_mod,
     });
-    const run_test_fmt = b.addRunArtifact(exe_test_fmt);
-    test_format_step.dependOn(&run_test_fmt.step);
 
-    // Task 3 tests: `zig build test-cuda-rht` (Gate G2-RHT)
-    const test_cuda_rht_step = b.step("test-cuda-rht", "Build and run live GPU RHT, Repack, and zero-spill AOT PTX tests");
-    const rht_test_mod = makeCppModule(b, target, optimize);
-    rht_test_mod.addCSourceFile(.{ .file = b.path("tests/test_cuda_rht.cpp"), .flags = &cpp_flags });
+    const http_unit_mod = makeTestCppModule(b, target, optimize);
+    http_unit_mod.addCSourceFiles(.{ .files = &http_unit_test_srcs, .flags = cpp_flags });
+    http_unit_mod.linkLibrary(lib_test_fixtures);
+    http_unit_mod.linkLibrary(lib_api_static);
+    http_unit_mod.linkLibrary(lib_core);
+    if (target.result.os.tag == .windows) {
+        http_unit_mod.linkSystemLibrary("ws2_32", .{});
+        http_unit_mod.linkSystemLibrary("psapi", .{});
+    } else if (target.result.os.tag == .linux) {
+        http_unit_mod.linkSystemLibrary("dl", .{});
+        http_unit_mod.linkSystemLibrary("pthread", .{});
+    }
+    const exe_test_http_unit = b.addExecutable(.{
+        .name = "test_http_server_unit",
+        .root_module = http_unit_mod,
+    });
+
+    const test_cpu_step = b.step("test-cpu", "Build and run Tier-1 hermetic CPU unit test suite (zero GPU/model)");
+    const cpu_tests = [_]*std.Build.Step.Compile{
+        exe_test_c11,
+        exe_test_core,
+        exe_test_fmt_unit,
+        exe_test_rt_cpu,
+        exe_test_http_unit,
+    };
+    chainSequentialTests(b, test_cpu_step, &cpu_tests, strict_no_skip, test_filter);
+
+    // Legacy `test-core` alias
+    const test_core_step = b.step("test-core", "Build and run Layer 1 core utilities and strict C11 ABI checks");
+    const core_alias_tests = [_]*std.Build.Step.Compile{ exe_test_core, exe_test_c11 };
+    chainSequentialTests(b, test_core_step, &core_alias_tests, strict_no_skip, test_filter);
+
+    // =========================================================================
+    // Tier 2: GPU Synthetic Tests (`zig build test-gpu`, any sm_75+ GPU, zero 10 GB bundle)
+    // =========================================================================
+
+    const rht_test_mod = makeTestCppModule(b, target, optimize);
+    rht_test_mod.addCSourceFile(.{ .file = b.path("tests/test_cuda_rht.cpp"), .flags = cpp_flags });
     rht_test_mod.linkLibrary(lib_cuda_base);
     rht_test_mod.linkLibrary(lib_core);
     const exe_test_rht = b.addExecutable(.{
         .name = "test_cuda_rht",
         .root_module = rht_test_mod,
     });
-    const run_test_rht = b.addRunArtifact(exe_test_rht);
-    test_cuda_rht_step.dependOn(&run_test_rht.step);
+    const test_cuda_rht_step = b.step("test-cuda-rht", "Build and run live GPU RHT, Repack, and zero-spill AOT PTX tests");
+    const rht_alias = [_]*std.Build.Step.Compile{exe_test_rht};
+    chainSequentialTests(b, test_cuda_rht_step, &rht_alias, strict_no_skip, test_filter);
 
-    // Task 4 tests: `zig build test-cuda-codecs` (Gate G2-CODECS)
-    const test_cuda_codecs_step = b.step("test-cuda-codecs", "Build and run live GPU Q2/Q4 codec GEMV, prefill GEMM, embed gather, and MoE tests");
-    const codecs_test_mod = makeCppModule(b, target, optimize);
-    codecs_test_mod.addCSourceFile(.{ .file = b.path("tests/test_cuda_codecs.cpp"), .flags = &cpp_flags });
+    const codecs_test_mod = makeTestCppModule(b, target, optimize);
+    codecs_test_mod.addCSourceFile(.{ .file = b.path("tests/test_cuda_codecs.cpp"), .flags = cpp_flags });
+    codecs_test_mod.linkLibrary(lib_test_fixtures);
     codecs_test_mod.linkLibrary(lib_cuda_codecs);
     codecs_test_mod.linkLibrary(lib_cuda_base);
     codecs_test_mod.linkLibrary(lib_format);
@@ -490,13 +704,12 @@ pub fn build(b: *std.Build) void {
         .name = "test_cuda_codecs",
         .root_module = codecs_test_mod,
     });
-    const run_test_codecs = b.addRunArtifact(exe_test_codecs);
-    test_cuda_codecs_step.dependOn(&run_test_codecs.step);
+    const test_cuda_codecs_step = b.step("test-cuda-codecs", "Build and run live GPU Q2/Q4 codec GEMV, prefill GEMM, embed gather, and MoE tests");
+    const codecs_alias = [_]*std.Build.Step.Compile{exe_test_codecs};
+    chainSequentialTests(b, test_cuda_codecs_step, &codecs_alias, strict_no_skip, test_filter);
 
-    // Task 5 tests: `zig build test-cuda-ops` (Gate G2-OPS)
-    const test_cuda_ops_step = b.step("test-cuda-ops", "Build and run live GPU DeltaNet, Attention, Norm/RoPE, and GPU RAS tests");
-    const ops_test_mod = makeCppModule(b, target, optimize);
-    ops_test_mod.addCSourceFile(.{ .file = b.path("tests/test_cuda_ops.cpp"), .flags = &cpp_flags });
+    const ops_test_mod = makeTestCppModule(b, target, optimize);
+    ops_test_mod.addCSourceFile(.{ .file = b.path("tests/test_cuda_ops.cpp"), .flags = cpp_flags });
     ops_test_mod.linkLibrary(lib_cuda_ops);
     ops_test_mod.linkLibrary(lib_cuda_base);
     ops_test_mod.linkLibrary(lib_core);
@@ -504,28 +717,13 @@ pub fn build(b: *std.Build) void {
         .name = "test_cuda_ops",
         .root_module = ops_test_mod,
     });
-    const run_test_ops = b.addRunArtifact(exe_test_ops);
-    test_cuda_ops_step.dependOn(&run_test_ops.step);
+    const test_cuda_ops_step = b.step("test-cuda-ops", "Build and run live GPU DeltaNet, Attention, Norm/RoPE, and GPU RAS tests");
+    const ops_alias = [_]*std.Build.Step.Compile{exe_test_ops};
+    chainSequentialTests(b, test_cuda_ops_step, &ops_alias, strict_no_skip, test_filter);
 
-    // Task 6 tests: `zig build test-dac` (Gate G2-DAC)
-    const test_dac_step = b.step("test-dac", "Build and run live GPU causal Modded-DAC decoder and transient encoder tests");
-    const dac_test_mod = makeCppModule(b, target, optimize);
-    dac_test_mod.addCSourceFile(.{ .file = b.path("tests/test_dac_gpu.cpp"), .flags = &cpp_flags });
-    dac_test_mod.linkLibrary(lib_audio_dac);
-    dac_test_mod.linkLibrary(lib_cuda_base);
-    dac_test_mod.linkLibrary(lib_format);
-    dac_test_mod.linkLibrary(lib_core);
-    const exe_test_dac = b.addExecutable(.{
-        .name = "test_dac_gpu",
-        .root_module = dac_test_mod,
-    });
-    const run_test_dac = b.addRunArtifact(exe_test_dac);
-    test_dac_step.dependOn(&run_test_dac.step);
-
-    // Task 7 tests: `zig build test-runtime` (Gate G3-GRAPH-AND-TIERH)
-    const test_runtime_step = b.step("test-runtime", "Build and run G3-GRAPH-AND-TIERH MemoryPlanner, CUDA Graph, Tier H LRU/DMA/Borrow, and Scheduler tests");
-    const rt_test_mod = makeCppModule(b, target, optimize);
-    rt_test_mod.addCSourceFile(.{ .file = b.path("tests/test_tierh_and_graph.cpp"), .flags = &cpp_flags });
+    const rt_test_mod = makeTestCppModule(b, target, optimize);
+    rt_test_mod.addCSourceFile(.{ .file = b.path("tests/test_tierh_and_graph.cpp"), .flags = cpp_flags });
+    rt_test_mod.linkLibrary(lib_test_fixtures);
     rt_test_mod.linkLibrary(lib_runtime);
     rt_test_mod.linkLibrary(lib_cuda_ops);
     rt_test_mod.linkLibrary(lib_cuda_codecs);
@@ -539,13 +737,55 @@ pub fn build(b: *std.Build) void {
         .name = "test_tierh_and_graph",
         .root_module = rt_test_mod,
     });
-    const run_test_rt = b.addRunArtifact(exe_test_rt);
-    test_runtime_step.dependOn(&run_test_rt.step);
+    const test_runtime_step = b.step("test-runtime", "Build and run G2-GPU MemoryPlanner, CUDA Graph, Tier S/M/H LRU/DMA/Borrow tests");
+    const rt_alias = [_]*std.Build.Step.Compile{exe_test_rt};
+    chainSequentialTests(b, test_runtime_step, &rt_alias, strict_no_skip, test_filter);
 
-    // Task 8 tests: `zig build test-drama3`
-    const test_drama3_step = b.step("test-drama3", "Build and run live GPU Drama3Runner batched prefill, MTP, RefPrefixCache, and async DAC tests");
-    const drama3_test_mod = makeCppModule(b, target, optimize);
-    drama3_test_mod.addCSourceFile(.{ .file = b.path("tests/test_drama3_runner.cpp"), .flags = &cpp_flags });
+    const test_gpu_step = b.step("test-gpu", "Build and run Tier-2 synthetic GPU test suite sequentially (no external model)");
+    const gpu_tests = [_]*std.Build.Step.Compile{
+        exe_test_rht,
+        exe_test_codecs,
+        exe_test_ops,
+        exe_test_rt,
+    };
+    chainSequentialTests(b, test_gpu_step, &gpu_tests, strict_no_skip, test_filter);
+
+    // =========================================================================
+    // Tier 3: Real-Model E2E Tests (`zig build test-e2e`, requires ORBIQ_TEST_MODEL_DIR)
+    // =========================================================================
+
+    const fmt_test_mod = makeTestCppModule(b, target, optimize);
+    fmt_test_mod.addCSourceFile(.{ .file = b.path("tests/test_format_and_tok.cpp"), .flags = cpp_flags });
+    fmt_test_mod.linkLibrary(lib_test_fixtures);
+    fmt_test_mod.linkLibrary(lib_tokenizer);
+    fmt_test_mod.linkLibrary(lib_format);
+    fmt_test_mod.linkLibrary(lib_core);
+    const exe_test_fmt = b.addExecutable(.{
+        .name = "test_format_and_tok",
+        .root_module = fmt_test_mod,
+    });
+    const test_format_step = b.step("test-format", "Build and run real-model OmoeReader, TorchZipReader, and BPE tokenizer tests");
+    const fmt_alias = [_]*std.Build.Step.Compile{exe_test_fmt};
+    chainSequentialTests(b, test_format_step, &fmt_alias, strict_no_skip, test_filter);
+
+    const dac_test_mod = makeTestCppModule(b, target, optimize);
+    dac_test_mod.addCSourceFile(.{ .file = b.path("tests/test_dac_gpu.cpp"), .flags = cpp_flags });
+    dac_test_mod.linkLibrary(lib_test_fixtures);
+    dac_test_mod.linkLibrary(lib_audio_dac);
+    dac_test_mod.linkLibrary(lib_cuda_base);
+    dac_test_mod.linkLibrary(lib_format);
+    dac_test_mod.linkLibrary(lib_core);
+    const exe_test_dac = b.addExecutable(.{
+        .name = "test_dac_gpu",
+        .root_module = dac_test_mod,
+    });
+    const test_dac_step = b.step("test-dac", "Build and run live GPU causal Modded-DAC decoder and transient encoder tests");
+    const dac_alias = [_]*std.Build.Step.Compile{exe_test_dac};
+    chainSequentialTests(b, test_dac_step, &dac_alias, strict_no_skip, test_filter);
+
+    const drama3_test_mod = makeTestCppModule(b, target, optimize);
+    drama3_test_mod.addCSourceFile(.{ .file = b.path("tests/test_drama3_runner.cpp"), .flags = cpp_flags });
+    drama3_test_mod.linkLibrary(lib_test_fixtures);
     drama3_test_mod.linkLibrary(lib_drama3);
     drama3_test_mod.linkLibrary(lib_runtime);
     drama3_test_mod.linkLibrary(lib_audio_dac);
@@ -562,16 +802,17 @@ pub fn build(b: *std.Build) void {
         .name = "test_drama3_runner",
         .root_module = drama3_test_mod,
     });
-    const run_test_drama3 = b.addRunArtifact(exe_test_drama3);
-    test_drama3_step.dependOn(&run_test_drama3.step);
+    const test_drama3_step = b.step("test-drama3", "Build and run live GPU Drama3Runner batched prefill, MTP, RefPrefixCache, and async DAC tests");
+    const drama3_alias = [_]*std.Build.Step.Compile{exe_test_drama3};
+    chainSequentialTests(b, test_drama3_step, &drama3_alias, strict_no_skip, test_filter);
 
-    // Task 9 tests: `zig build test-api`
-    const test_api_step = b.step("test-api", "Build and run C11 ABI DLL, cancellation, UTF-8, and live HTTP server tests");
-    const api_test_mod = makeCppModule(b, target, optimize);
-    api_test_mod.addCSourceFiles(.{ .files = &api_test_srcs, .flags = &cpp_shared_use_flags });
+    const api_test_mod = makeTestCppModule(b, target, optimize);
+    api_test_mod.addCSourceFiles(.{ .files = &api_test_srcs, .flags = cpp_shared_use_flags });
+    api_test_mod.linkLibrary(lib_test_fixtures);
     api_test_mod.linkLibrary(lib_engine);
     api_test_mod.linkLibrary(lib_cuda_base);
     api_test_mod.linkLibrary(lib_core);
+    addOriginRPath(api_test_mod, target);
     if (target.result.os.tag == .windows) {
         api_test_mod.linkSystemLibrary("ws2_32", .{});
     } else if (target.result.os.tag == .linux) {
@@ -582,47 +823,48 @@ pub fn build(b: *std.Build) void {
         .name = "test_c_api_and_server",
         .root_module = api_test_mod,
     });
-    const run_test_api = b.addRunArtifact(exe_test_api);
-    test_api_step.dependOn(&run_test_api.step);
+    const test_api_step = b.step("test-api", "Build and run C11 ABI DLL, cancellation, UTF-8, and live HTTP server tests");
+    const api_alias = [_]*std.Build.Step.Compile{exe_test_api};
+    chainSequentialTests(b, test_api_step, &api_alias, strict_no_skip, test_filter);
 
-    // Task 10 tests: `zig build test-e2e` (Gate G4-E2E-DRAMA3 dual-bundle regression)
-    const test_e2e_step = b.step("test-e2e", "Build and run G4-E2E-DRAMA3 (OQ2_M) C11 ABI E2E tests");
-    const e2e_test_mod = makeCppModule(b, target, optimize);
-    e2e_test_mod.addCSourceFile(.{ .file = b.path("tests/test_e2e_drama3.cpp"), .flags = &cpp_shared_use_flags });
+    const e2e_test_mod = makeTestCppModule(b, target, optimize);
+    e2e_test_mod.addCSourceFile(.{ .file = b.path("tests/test_e2e_drama3.cpp"), .flags = cpp_shared_use_flags });
+    e2e_test_mod.linkLibrary(lib_test_fixtures);
     e2e_test_mod.linkLibrary(lib_engine);
     e2e_test_mod.linkLibrary(lib_core);
+    addOriginRPath(e2e_test_mod, target);
     const exe_test_e2e = b.addExecutable(.{
         .name = "test_e2e_drama3",
         .root_module = e2e_test_mod,
     });
-    const run_test_e2e = b.addRunArtifact(exe_test_e2e);
-    test_e2e_step.dependOn(&run_test_e2e.step);
 
-    // Unified sequential full-suite runner: `zig build test-all`
-    // Chains GPU test runs strictly one-at-a-time so 6 GB Tier H GPUs never OOM from concurrent tests.
-    const test_all_step = b.step("test-all", "Build and sequentially run all C/C++/CUDA/Drama-3/API/E2E test suites");
-    const seq_tests = [_]*std.Build.Step.Compile{
-        exe_test_core,
-        exe_test_c11,
+    const test_e2e_step = b.step("test-e2e", "Build and run Tier-3 real-model E2E suite sequentially (requires ORBIQ_TEST_MODEL_DIR)");
+    const e2e_tests = [_]*std.Build.Step.Compile{
         exe_test_fmt,
-        exe_test_rht,
-        exe_test_codecs,
-        exe_test_ops,
         exe_test_dac,
-        exe_test_rt,
         exe_test_drama3,
         exe_test_api,
         exe_test_e2e,
     };
-    var prev_step: ?*std.Build.Step = null;
-    for (seq_tests) |exe| {
-        const run_step = b.addRunArtifact(exe);
-        if (prev_step) |prev| {
-            run_step.step.dependOn(prev);
-        }
-        prev_step = &run_step.step;
-    }
-    if (prev_step) |last| {
-        test_all_step.dependOn(last);
-    }
+    chainSequentialTests(b, test_e2e_step, &e2e_tests, strict_no_skip, test_filter);
+
+    // Unified sequential full-suite runner: `zig build test-all`
+    const test_all_step = b.step("test-all", "Build and sequentially run all Tier-1/2/3 test suites");
+    const all_tests = [_]*std.Build.Step.Compile{
+        exe_test_c11,
+        exe_test_core,
+        exe_test_fmt_unit,
+        exe_test_rt_cpu,
+        exe_test_http_unit,
+        exe_test_rht,
+        exe_test_codecs,
+        exe_test_ops,
+        exe_test_rt,
+        exe_test_fmt,
+        exe_test_dac,
+        exe_test_drama3,
+        exe_test_api,
+        exe_test_e2e,
+    };
+    chainSequentialTests(b, test_all_step, &all_tests, strict_no_skip, test_filter);
 }

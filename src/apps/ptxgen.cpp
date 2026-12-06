@@ -203,6 +203,19 @@ std::string find_nvrtc_library(const std::string& nvrtc_dir) {
         search_dirs.emplace_back(fs::path(cuda_path) / "lib");
 #endif
     }
+#ifdef _WIN32
+    if (const char* path_env = std::getenv("PATH"); path_env && *path_env) {
+        std::string_view pv(path_env);
+        size_t pos = 0u;
+        while (pos < pv.size()) {
+            size_t sep = pv.find(';', pos);
+            if (sep == std::string_view::npos) sep = pv.size();
+            std::string_view seg = pv.substr(pos, sep - pos);
+            if (!seg.empty()) search_dirs.emplace_back(std::string(seg));
+            pos = sep + 1u;
+        }
+    }
+#endif
 
     for (const auto& dir : search_dirs) {
         if (!fs::is_directory(dir)) continue;
