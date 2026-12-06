@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  linux-cmake-asan-coverage:
+    name: Linux CMake (Clang, AOT-PTX, ASan+UBSan, Coverage)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang, LLVM coverage tools, Ninja, and Python
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang llvm ninja-build cmake python3-pip
+
+      - name: Install build-time NVRTC (no GPU required) & pytest
+        run: |
+          python3 -m pip install --break-system-packages nvidia-cuda-nvrtc-cu12 pytest
+          NVRTC_DIR=$(python3 -c "import nvidia.cuda_nvrtc, pathlib; print(pathlib.Path(nvidia.cuda_nvrtc.__file__).parent / 'lib')")
+          echo "ORBIQ_NVRTC_DIR=$NVRTC_DIR" >> "$GITHUB_ENV"
+
+      - name: Configure & build (Clang + ASan + UBSan)
+        run: |
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DORBIQ_SANITIZE=ASAN \
+            -DORBIQ_NVRTC_DIR="$ORBIQ_NVRTC_DIR"
+          cmake --build build-asan -j
+
+      - name: Run Tier-1 CPU unit tests under ASan+UBSan
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
+          UBSAN_OPTIONS: "print_stacktrace=1:halt_on_error=1"
+          ORBIQ_STRICT_NO_SKIP: "1"
+        run: ctest --test-dir build-asan -L cpu --output-on-failure
+
+      - name: Configure & build (Clang + LLVM Coverage)
+        run: |
+          cmake -S . -B build-cov -G Ninja \
+            -DCMAKE_C_COMPILER=clang \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DORBIQ_COVERAGE=ON \
+            -DORBIQ_NVRTC_DIR="$ORBIQ_NVRTC_DIR"
+          cmake --build build-cov -j
+
+      - name: Run Tier-1 CPU unit tests & enforce >= 75% line coverage
+        env:
+          LLVM_PROFILE_FILE: "${{ github.workspace }}/build-cov/orbiq-%p-%m.profraw"
+          ORBIQ_STRICT_NO_SKIP: "1"
+        run: |
+          ctest --test-dir build-cov -L cpu --output-on-failure
+          llvm-profdata merge -sparse build-cov/orbiq-*.profraw -o build-cov/orbiq.profdata
+          python3 scripts/check_coverage.py \
+            --profdata build-cov/orbiq.profdata \
+            --min-line-pct 75.0 \
+            --bins \
+              build-cov/test_core_utils \
+              build-cov/test_format_and_tok_unit \
+              build-cov/test_runtime_cpu \
+              build-cov/test_http_server_unit \
+              build-cov/liborbiq_engine.so
+
+      - name: Run hermetic Python SDK tests (non-GPU)
+        env:
+          ORBIQ_ENGINE_LIB: "${{ github.workspace }}/build-cov/liborbiq_engine.so"
+        run: python3 -m pytest python/tests/test_python_sdk.py -m "not gpu" -v
+
+  zig-cross-os:
+    name: Zig Build + Tier-1 CPU (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.1"
+
+      - name: Install build-time NVRTC & pytest
+        shell: bash
+        run: |
+          python -m pip install nvidia-cuda-nvrtc-cu12 pytest
+          NVRTC_DIR=$(python -c "import nvidia.cuda_nvrtc, pathlib; p = pathlib.Path(nvidia.cuda_nvrtc.__file__).parent; print(p / ('bin' if (p / 'bin').is_dir() else 'lib'))")
+          echo "ORBIQ_NVRTC_DIR=$NVRTC_DIR" >> "$GITHUB_ENV"
+
+      - name: Build artifacts & run Tier-1 CPU tests
+        shell: bash
+        env:
+          ORBIQ_STRICT_NO_SKIP: "1"
+        run: |
+          zig build -Dnvrtc-dir="$ORBIQ_NVRTC_DIR"
+          zig build test-cpu -Dstrict-no-skip=true -Dnvrtc-dir="$ORBIQ_NVRTC_DIR"
+
+      - name: Run hermetic Python SDK tests (non-GPU)
+        shell: bash
+        run: python -m pytest python/tests/test_python_sdk.py -m "not gpu" -v

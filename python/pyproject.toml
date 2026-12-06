@@ -19,3 +19,8 @@ dev = [
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["orbiq_engine*"]
+
+[tool.pytest.ini_options]
+markers = [
+    "gpu: tests requiring an NVIDIA sm_75+ GPU and ORBIQ_TEST_MODEL_DIR bundle",
+]
