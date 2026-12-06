@@ -190,7 +190,7 @@ const char* tier_name(uint32_t tier) noexcept {
     }
 }
 
-std::string resolve_omoe_file(const std::string& path_utf8, bool& has_codec_pth) {
+std::string resolve_omoe_file(const std::string& path_utf8, bool& has_codec_pth, std::string* err_out = nullptr) {
     namespace fs = std::filesystem;
     std::string base_path = path_utf8;
     std::string quant_hint;
@@ -246,14 +246,31 @@ std::string resolve_omoe_file(const std::string& path_utf8, bool& has_codec_pth)
                     return to_utf8(fp);
                 }
             }
+            if (err_out) {
+                *err_out = "No .omoe file matching quant '" + quant_hint + "' found in " + base_path;
+            }
+            return {};
         }
-        if (fs::is_regular_file(p / "model.omoe", ec) && quant_hint.empty() && omoe_files.size() <= 1u) {
+        if (fs::is_regular_file(p / "model.omoe", ec)) {
             return to_utf8(p / "model.omoe");
         }
-        if (!omoe_files.empty()) {
+        if (omoe_files.size() == 1u) {
             return to_utf8(omoe_files.front());
         }
-        return to_utf8(p / "model.omoe");
+        if (omoe_files.empty()) {
+            if (err_out) *err_out = "No .omoe file found in bundle directory: " + base_path;
+            return {};
+        }
+        if (err_out) {
+            std::string avail;
+            for (size_t i = 0u; i < omoe_files.size(); ++i) {
+                if (i > 0u) avail += ", ";
+                avail += to_utf8(omoe_files[i].filename());
+            }
+            *err_out = "Multiple .omoe quants found in " + base_path + " (" + avail +
+                       "); pass an explicit .omoe path or --quant <QUANT>";
+        }
+        return {};
     }
     has_codec_pth = fs::is_regular_file(p.parent_path() / "codec.pth", ec);
     return base_path;
@@ -661,7 +678,12 @@ int main(int argc, char** argv) {
     }
 
     bool has_codec_pth = false;
-    const std::string omoe_file = resolve_omoe_file(model_path, has_codec_pth);
+    std::string resolve_err;
+    const std::string omoe_file = resolve_omoe_file(model_path, has_codec_pth, &resolve_err);
+    if (omoe_file.empty()) {
+        std::cerr << "Error: " << resolve_err << "\n";
+        return 1;
+    }
     if (mode == "auto") {
         mode = has_codec_pth ? "all" : "micro";
     }

@@ -278,10 +278,17 @@ bool is_blank_utf8(std::string_view s) noexcept {
     return true;
 }
 
-uint32_t clamp_u32_from_i64(int64_t v, uint32_t lo, uint32_t hi) noexcept {
-    if (v < static_cast<int64_t>(lo)) return lo;
-    if (v > static_cast<int64_t>(hi)) return hi;
-    return static_cast<uint32_t>(v);
+uint32_t clamp_u32_from_json(const core::JsonValue& v, uint32_t lo, uint32_t hi) noexcept {
+    if (v.type() == core::JsonValue::Type::UInt) {
+        const uint64_t u = v.as_uint64();
+        if (u < static_cast<uint64_t>(lo)) return lo;
+        if (u > static_cast<uint64_t>(hi)) return hi;
+        return static_cast<uint32_t>(u);
+    }
+    const int64_t s = v.as_int();
+    if (s < static_cast<int64_t>(lo)) return lo;
+    if (s > static_cast<int64_t>(hi)) return hi;
+    return static_cast<uint32_t>(s);
 }
 
 const char* http_reason_phrase(int status_code) noexcept {
@@ -509,6 +516,9 @@ ReadReqResult read_http_request(
         if (header_end == std::string::npos && raw.size() > kMaxHeaderBytes) {
             return ReadReqResult::HeaderTooLarge;
         }
+    }
+    if (header_end > kMaxHeaderBytes) {
+        return ReadReqResult::HeaderTooLarge;
     }
 
     const std::string_view hdr_block(raw.data(), header_end);
@@ -857,12 +867,20 @@ void HttpServer::stop() noexcept {
     const SocketHandle ls = listen_sock_.exchange(kInvalidSocket, std::memory_order_acq_rel);
     if (ls != kInvalidSocket) {
         shutdown_socket(to_native(ls));
+#if defined(_WIN32)
+        // Windows WinSock requires closesocket() to wake a blocking accept().
         close_socket(to_native(ls));
+#endif
     }
 
     if (accept_thread_.joinable()) {
         accept_thread_.join();
     }
+#if !defined(_WIN32)
+    if (ls != kInvalidSocket) {
+        close_socket(to_native(ls));
+    }
+#endif
 
     // Wake every queued or active client socket safely while holding `clients_mu_`
     // (workers always call `unregister_client(ch)` BEFORE `close_socket`, preventing FD races).
@@ -1174,15 +1192,15 @@ void HttpServer::handle_audio_speech(SocketHandle client_sock, std::string_view 
         params.top_p = static_cast<float>(v->as_double());
     }
     if (const auto* v = root.find("top_k"); v && v->is_int()) {
-        params.top_k = clamp_u32_from_i64(v->as_int(), 0u, std::numeric_limits<uint32_t>::max());
+        params.top_k = clamp_u32_from_json(*v, 0u, std::numeric_limits<uint32_t>::max());
     }
     if (const auto* v = root.find("repetition_penalty"); v && v->is_number()) {
         params.repetition_penalty = static_cast<float>(v->as_double());
     }
     if (const auto* v = root.find("max_audio_frames"); v && v->is_int()) {
-        params.max_audio_frames = clamp_u32_from_i64(v->as_int(), 1u, std::numeric_limits<uint32_t>::max());
+        params.max_audio_frames = clamp_u32_from_json(*v, 1u, std::numeric_limits<uint32_t>::max());
     } else if (const auto* v2 = root.find("max_frames"); v2 && v2->is_int()) {
-        params.max_audio_frames = clamp_u32_from_i64(v2->as_int(), 1u, std::numeric_limits<uint32_t>::max());
+        params.max_audio_frames = clamp_u32_from_json(*v2, 1u, std::numeric_limits<uint32_t>::max());
     }
     if (const auto* v = root.find("seed"); v && v->is_int()) {
         params.seed = v->as_uint64();
@@ -1242,6 +1260,7 @@ void HttpServer::handle_audio_speech(SocketHandle client_sock, std::string_view 
             std::deque<std::vector<uint8_t>> queue;
             uint32_t                         sample_rate         = 44100u;
             bool                             producer_done       = false;
+            bool                             producer_error      = false;
             bool                             abort_no_headers    = false;
             bool                             headers_sent        = false;
             bool                             writer_failed       = false;
@@ -1275,6 +1294,7 @@ void HttpServer::handle_audio_speech(SocketHandle client_sock, std::string_view 
                 uint32_t sr = 44100u;
                 bool done = false;
                 bool abort_hdr = false;
+                bool had_err = false;
                 {
                     std::unique_lock<std::mutex> lk(sq.mu);
                     sq.cv_not_empty.wait(lk, [&]() {
@@ -1289,10 +1309,11 @@ void HttpServer::handle_audio_speech(SocketHandle client_sock, std::string_view 
                     } else if (sq.producer_done) {
                         done      = true;
                         abort_hdr = sq.abort_no_headers;
+                        had_err   = sq.producer_error;
                     }
                 }
                 if (done) {
-                    if (!abort_hdr) {
+                    if (!abort_hdr && !had_err) {
                         if (!sent_hdr) {
                             if (emit_headers(sr)) {
                                 sent_hdr = true;
@@ -1304,6 +1325,8 @@ void HttpServer::handle_audio_speech(SocketHandle client_sock, std::string_view 
                             (void)send_all(sq.sock, "0\r\n\r\n", 5u);
                         }
                     }
+                    // When `had_err` is true and headers were already sent, intentionally omit
+                    // the `0\r\n\r\n` terminator per RFC 9112 to signal premature truncation.
                     return;
                 }
                 if (!sent_hdr) {
@@ -1378,8 +1401,12 @@ void HttpServer::handle_audio_speech(SocketHandle client_sock, std::string_view 
         {
             std::lock_guard<std::mutex> lk(sq.mu);
             sq.producer_done = true;
-            if (st != ORBIQ_OK && !sq.headers_sent && sq.queue.empty()) {
-                sq.abort_no_headers = true;
+            if (st != ORBIQ_OK) {
+                sq.producer_error = true;
+                if (!sq.headers_sent) {
+                    sq.queue.clear();
+                    sq.abort_no_headers = true;
+                }
             }
         }
         sq.cv_not_empty.notify_all();
@@ -1494,7 +1521,7 @@ void HttpServer::handle_chat_completions(SocketHandle client_sock, std::string_v
     orbiq_gen_params_t params{};
     orbiq_gen_params_default(&params);
     if (const auto* v = root.find("max_tokens"); v && v->is_int()) {
-        params.max_new_tokens = clamp_u32_from_i64(v->as_int(), 1u, std::numeric_limits<uint32_t>::max());
+        params.max_new_tokens = clamp_u32_from_json(*v, 1u, std::numeric_limits<uint32_t>::max());
     }
     if (const auto* v = root.find("temperature"); v && v->is_number()) {
         params.temperature = static_cast<float>(v->as_double());
@@ -1503,7 +1530,7 @@ void HttpServer::handle_chat_completions(SocketHandle client_sock, std::string_v
         params.top_p = static_cast<float>(v->as_double());
     }
     if (const auto* v = root.find("top_k"); v && v->is_int()) {
-        params.top_k = clamp_u32_from_i64(v->as_int(), 0u, std::numeric_limits<uint32_t>::max());
+        params.top_k = clamp_u32_from_json(*v, 0u, std::numeric_limits<uint32_t>::max());
     }
     if (const auto* v = root.find("seed"); v && v->is_int()) {
         params.seed = v->as_uint64();

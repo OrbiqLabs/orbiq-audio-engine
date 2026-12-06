@@ -88,8 +88,10 @@ orbiq_status_t CudaCodecBackend::ensure_scratch_f32(size_t num_floats) {
     if (!driver_ || !driver_->is_open()) return fail(ORBIQ_ERR_CUDA, "CudaDriver is not open");
     const size_t need = num_floats * sizeof(float);
     if (scratch_rot_f32_.size() >= need) return ORBIQ_OK;
-    const orbiq_status_t st = scratch_rot_f32_.allocate(*driver_, need);
+    DeviceBuffer next_rot;
+    const orbiq_status_t st = next_rot.allocate(*driver_, need);
     if (st != ORBIQ_OK) return fail(st, "Failed allocating RHT scratch_rot_f32: " + driver_->last_error());
+    scratch_rot_f32_ = std::move(next_rot);
     if (on_scratch_realloc_) on_scratch_realloc_();
     return ORBIQ_OK;
 }
@@ -100,23 +102,29 @@ orbiq_status_t CudaCodecBackend::ensure_scratch_q2(size_t rows, uint32_t K) {
     const size_t n_b256   = static_cast<size_t>(K >> 8u);
     const size_t need_sc  = rows * n_b256 * sizeof(float);
     const size_t need_sum = rows * n_b256 * sizeof(int32_t);
-    bool reallocated = false;
-    if (scratch_xi8_.size() < need_i8) {
-        const orbiq_status_t st = scratch_xi8_.allocate(*driver_, need_i8);
+    const bool grow_i8  = (scratch_xi8_.size() < need_i8);
+    const bool grow_sc  = (scratch_xsc_.size() < need_sc);
+    const bool grow_sum = (scratch_xsum_.size() < need_sum);
+    if (!grow_i8 && !grow_sc && !grow_sum) return ORBIQ_OK;
+
+    // Allocate into temporary buffers first so OOM never leaves freed dangling pointers in cached CUDA Graphs.
+    DeviceBuffer next_i8, next_sc, next_sum;
+    if (grow_i8) {
+        const orbiq_status_t st = next_i8.allocate(*driver_, need_i8);
         if (st != ORBIQ_OK) return fail(st, "Failed allocating scratch_xi8: " + driver_->last_error());
-        reallocated = true;
     }
-    if (scratch_xsc_.size() < need_sc) {
-        const orbiq_status_t st = scratch_xsc_.allocate(*driver_, need_sc);
+    if (grow_sc) {
+        const orbiq_status_t st = next_sc.allocate(*driver_, need_sc);
         if (st != ORBIQ_OK) return fail(st, "Failed allocating scratch_xsc: " + driver_->last_error());
-        reallocated = true;
     }
-    if (scratch_xsum_.size() < need_sum) {
-        const orbiq_status_t st = scratch_xsum_.allocate(*driver_, need_sum);
+    if (grow_sum) {
+        const orbiq_status_t st = next_sum.allocate(*driver_, need_sum);
         if (st != ORBIQ_OK) return fail(st, "Failed allocating scratch_xsum: " + driver_->last_error());
-        reallocated = true;
     }
-    if (reallocated && on_scratch_realloc_) on_scratch_realloc_();
+    if (grow_i8)  scratch_xi8_  = std::move(next_i8);
+    if (grow_sc)  scratch_xsc_  = std::move(next_sc);
+    if (grow_sum) scratch_xsum_ = std::move(next_sum);
+    if (on_scratch_realloc_) on_scratch_realloc_();
     return ORBIQ_OK;
 }
 

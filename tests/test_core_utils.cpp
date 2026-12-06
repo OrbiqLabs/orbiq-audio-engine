@@ -257,7 +257,7 @@ ORBIQ_TEST(CoreUtils, WavIoHardeningBoundsFormatsAndKaiserStopband) {
         EXPECT_EQ(WavIo::read_mono_44k1(wav_long, pcm, &info, &err), ORBIQ_ERR_INVALID_ARG);
     }
 
-    // 3. Streaming RIFF (data_len == 0xFFFFFFFF) must parse cleanly to end-of-buffer
+    // 3. Streaming RIFF (data_len == 0xFFFFFFFF and oversized chunk_sz > avail) must clamp cleanly to end-of-buffer
     {
         std::vector<float> tone(4410u);
         for (size_t i = 0; i < tone.size(); ++i) {
@@ -267,7 +267,16 @@ ORBIQ_TEST(CoreUtils, WavIoHardeningBoundsFormatsAndKaiserStopband) {
         SyntheticWavSpec spec{};
         spec.sample_rate = 44100u;
         spec.streaming_riff = true;
-        const auto wav_stream = build_synthetic_wav(tone, spec);
+        auto wav_stream = build_synthetic_wav(tone, spec);
+        REQUIRE_EQ(WavIo::read_mono_44k1(wav_stream, pcm, &info, &err), ORBIQ_OK);
+        EXPECT_EQ(pcm.size(), tone.size());
+
+        // Overwrite the `data` chunk size (last 4 bytes before payload, offset 40) with 0x7FFFF000 > avail
+        REQUIRE_GT(wav_stream.size(), 44u);
+        wav_stream[40] = 0x00u;
+        wav_stream[41] = 0xF0u;
+        wav_stream[42] = 0xFFu;
+        wav_stream[43] = 0x7Fu;
         REQUIRE_EQ(WavIo::read_mono_44k1(wav_stream, pcm, &info, &err), ORBIQ_OK);
         EXPECT_EQ(pcm.size(), tone.size());
     }

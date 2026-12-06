@@ -142,7 +142,10 @@ orbiq_status_t Drama3Runner::bulk_promote_hot_experts(
         bool promoted = false;
         const orbiq_status_t st = async_dma_.promote_expert_lfu_async(
             *desc, expert_cache_, c.freq, stream, &promoted, err_out);
-        if (st != ORBIQ_OK) return st;
+        if (st != ORBIQ_OK) {
+            if (stream) (void)driver_.stream_synchronize(stream);
+            return st;
+        }
         if (promoted && !has_free) ++swaps_done;
     }
     return ORBIQ_OK;
@@ -225,13 +228,29 @@ orbiq_status_t Drama3Runner::process_step_topk_and_promote(
 void Drama3Runner::track_vram_peak() noexcept {
     if (!driver_.is_open()) return;
     const uint64_t exact_live = driver_.live_alloc_bytes();
+    const uint64_t exact_peak = driver_.peak_alloc_bytes();
     vram_used_bytes_ = exact_live;
+    uint64_t reported_peak = exact_peak;
     uint64_t f = 0ULL, t = 0ULL;
-    uint64_t delta_used = 0ULL;
     if (driver_.mem_get_info(&f, &t) == ORBIQ_OK && vram_free_at_open_ > f) {
-        delta_used = vram_free_at_open_ - f;
+        const uint64_t delta_used = vram_free_at_open_ - f;
+#if defined(_WIN32)
+        // On Windows WDDM, cuMemGetInfo reflects system-wide GPU memory and saturates to f == 0
+        // whenever desktop/other processes + our engine exceed the WDDM local quota (~5,103 MiB on 6 GB).
+        // Use cuMemGetInfo delta when unpolluted (f > 0 and within 384 MiB of exact_peak);
+        // otherwise add a conservative 192 MiB CUDA-context/PTX/graph overhead estimate.
+        constexpr uint64_t kWddmMaxDriverDelta = 384ULL * 1024ULL * 1024ULL;
+        constexpr uint64_t kDriverOverheadEst  = 192ULL * 1024ULL * 1024ULL;
+        if (f > 0ULL && delta_used >= exact_peak && delta_used <= exact_peak + kWddmMaxDriverDelta) {
+            reported_peak = delta_used;
+        } else {
+            reported_peak = exact_peak + kDriverOverheadEst;
+        }
+#else
+        reported_peak = std::max(exact_peak, delta_used);
+#endif
     }
-    peak_vram_bytes_ = std::max({peak_vram_bytes_, delta_used, driver_.peak_alloc_bytes(), exact_live});
+    peak_vram_bytes_ = std::max({peak_vram_bytes_, reported_peak, exact_live});
 }
 
 void Drama3Runner::close() noexcept {
@@ -473,40 +492,61 @@ orbiq_status_t Drama3Runner::load(
 
     uint64_t free_now = 0ULL, total_now = 0ULL;
     (void)driver_.mem_get_info(&free_now, &total_now);
-    const uint64_t used_so_far = (vram_free_at_open_ > free_now) ? (vram_free_at_open_ - free_now) : 0ULL;
-    constexpr uint64_t kSafetyReserve   = 48ULL * 1024ULL * 1024ULL;
-    constexpr uint64_t kMinFreeHeadroom = 256ULL * 1024ULL * 1024ULL;
-    constexpr uint64_t kTierHAllocCap   = 4830ULL * 1024ULL * 1024ULL;
+    // Use exact per-process `live_alloc_bytes()` against `eff_budget` so unrelated desktop apps on
+    // Windows WDDM never cause phantom OOM; still respect live `free_now` headroom below.
+    const uint64_t used_so_far = driver_.live_alloc_bytes();
+    constexpr uint64_t kSafetyReserve   = 128ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kMinFreeHeadroom = 64ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kTierHAllocCap   = 4650ULL * 1024ULL * 1024ULL;
     constexpr uint64_t kSmallGpuMaxVram = 6656ULL * 1024ULL * 1024ULL;
 
-    // Trust `plan_.vram_budget_bytes` (e.g. 8-16 GB Tier H GPUs keep their full budget);
-    // only enforce the <= 4,830 MiB Tier-H cap on <= 6.5 GiB GPUs (e.g. RTX 2060 6 GB WDDM).
+    // Never exceed `plan_.vram_budget_bytes` (which already accounts for WDDM reserve & explicit
+    // `--vram-budget-mb`); only enforce `kTierHAllocCap` on <= 6.5 GiB Windows WDDM GPUs when
+    // the user did not specify an explicit `--vram-budget-mb`.
     uint64_t eff_budget = plan_.vram_budget_bytes;
-    if (plan_.tier == ORBIQ_TIER_H && vram_total_at_open_ <= kSmallGpuMaxVram) {
-        const uint64_t user_cap = (opts.vram_budget_mb > 0u)
-            ? (static_cast<uint64_t>(opts.vram_budget_mb) * 1024ULL * 1024ULL)
-            : kTierHAllocCap;
-        eff_budget = std::min(kTierHAllocCap, user_cap);
+#if defined(_WIN32)
+    if (plan_.tier == ORBIQ_TIER_H && opts.vram_budget_mb == 0u && vram_total_at_open_ <= kSmallGpuMaxVram) {
+        eff_budget = std::min(eff_budget, kTierHAllocCap);
     }
+#endif
     const uint64_t budget_rem = (eff_budget > used_so_far + kSafetyReserve)
         ? (eff_budget - used_so_far - kSafetyReserve)
         : 0ULL;
     const uint64_t live_rem = (free_now > kMinFreeHeadroom) ? (free_now - kMinFreeHeadroom) : 0ULL;
+    const uint64_t table_bytes = static_cast<uint64_t>(total_experts) * sizeof(cuda::DeviceExpertSlot);
+    const uint32_t min_slots   = std::min<uint32_t>(8u, total_experts);
+    const uint64_t min_cache_total = table_bytes + static_cast<uint64_t>(min_slots) * slot_bytes;
+
     uint64_t avail_for_cache = std::min(budget_rem, live_rem);
+#if defined(_WIN32)
+    // On Windows WDDM, cuMemGetInfo can report free_now == 0 when unrelated desktop processes
+    // share the GPU even though our process is well within `eff_budget` and cuMemAlloc succeeds
+    // via WDDM surface paging. When live_rem falls below the minimum cache floor on Tier H while
+    // `budget_rem` still has headroom, cap the fallback LRU cache to 256 MiB so we stay responsive
+    // without thrashing desktop VRAM.
+    if (opts.tier != ORBIQ_TIER_S && opts.tier != ORBIQ_TIER_M &&
+        avail_for_cache < min_cache_total && budget_rem >= min_cache_total) {
+        constexpr uint64_t kWddmContendedFallbackCap = 256ULL * 1024ULL * 1024ULL;
+        avail_for_cache = std::min(budget_rem, std::max(min_cache_total, kWddmContendedFallbackCap));
+    }
+#endif
 
     // Reserve table VRAM (`total_experts * 56 B ~ 573 KB`)
-    const uint64_t table_bytes = static_cast<uint64_t>(total_experts) * sizeof(cuda::DeviceExpertSlot);
     avail_for_cache = (avail_for_cache > table_bytes) ? (avail_for_cache - table_bytes) : 0ULL;
 
     uint32_t slot_count = 0u;
     if (plan_.all_experts_resident && (static_cast<uint64_t>(total_experts) * slot_bytes <= avail_for_cache)) {
         slot_count = total_experts;
     } else {
+        if (opts.tier == ORBIQ_TIER_S || opts.tier == ORBIQ_TIER_M) {
+            set_err(err_out, "Drama3Runner::load: insufficient live VRAM for forced full-resident tier");
+            close();
+            return ORBIQ_ERR_OOM;
+        }
         plan_.tier                 = ORBIQ_TIER_H;
         plan_.all_experts_resident = false;
         plan_.enable_cuda_graph    = false;
         const uint32_t max_fit   = static_cast<uint32_t>(avail_for_cache / slot_bytes);
-        const uint32_t min_slots = std::min<uint32_t>(8u, total_experts);
         if (max_fit < min_slots) {
             set_err(err_out, "Drama3Runner::load: insufficient VRAM headroom for minimum ExpertLruCache slots");
             close();
@@ -514,9 +554,19 @@ orbiq_status_t Drama3Runner::load(
         }
         slot_count = std::min<uint32_t>(total_experts, max_fit);
     }
-    plan_.lru_slot_count = slot_count;
 
     st = expert_cache_.init(driver_, cfg_.num_layers, cfg_.num_experts, slot_count, slot_layout, err_out);
+    while (st == ORBIQ_ERR_OOM && !plan_.all_experts_resident && slot_count > min_slots) {
+        slot_count = std::max<uint32_t>(min_slots, slot_count / 2u);
+        st = expert_cache_.init(driver_, cfg_.num_layers, cfg_.num_experts, slot_count, slot_layout, err_out);
+    }
+    if (st != ORBIQ_OK) { close(); return st; }
+    plan_.lru_slot_count = slot_count;
+
+    // Initialize AsyncExpertDma (tiny ~8 MiB pinned staging + 512 KiB GPU repack scratch)
+    // BEFORE attempting the multi-GiB pinned UVA expert table so WDDM non-paged pool exhaustion
+    // cleanly falls back to Staging DMA instead of failing `async_dma_.init` with OOM.
+    st = async_dma_.init(driver_, slot_layout, 16u, false, codec_backend_.get(), err_out);
     if (st != ORBIQ_OK) { close(); return st; }
 
     // On Tier H, auto-enable Hybrid GPU-LFU + Contiguous Pre-Tiled UVA whenever the host has
@@ -536,6 +586,7 @@ orbiq_status_t Drama3Runner::load(
                 if (expert_cache_.install_uva_fallback(uva_slots, compute_stream_.handle()) == ORBIQ_OK) {
                     plan_.enable_uva_zero_copy = true;
                     uva_zero_sync_mode_        = true;
+                    async_dma_.set_uva_zero_copy(true);
                     expert_freq_.assign(total_experts, 0u);
                     scratch_misses_.reserve(static_cast<size_t>(cfg_.num_layers) * cfg_.top_k);
                     decode_token_counter_      = 0ULL;
@@ -561,9 +612,6 @@ orbiq_status_t Drama3Runner::load(
         st = graph_cache_.init(driver_, err_out);
         if (st != ORBIQ_OK) { close(); return st; }
     }
-
-    st = async_dma_.init(driver_, slot_layout, 16u, plan_.enable_uva_zero_copy, codec_backend_.get(), err_out);
-    if (st != ORBIQ_OK) { close(); return st; }
 
     // Preload all experts on Tier S/M; in Staging DMA fallback lightly seed 4/layer.
     // In `uva_zero_sync_mode_`, keep all VRAM slots free so the first prefill populates them
@@ -1333,7 +1381,7 @@ orbiq_status_t Drama3Runner::synthesize_tts_impl(
     // Reclaim KV pages cleanly before returning (guarantees 0 page leak on both success and cancel!)
     (void)driver_.stream_synchronize(st_c);
     (void)driver_.stream_synchronize(st_d);
-    if (tail_promo) {
+    if (tail_promo || (uva_zero_sync_mode_ && !plan_.all_experts_resident)) {
         (void)driver_.stream_synchronize(async_dma_.copy_stream());
     }
     (void)kv_pool_.reset_slot(0u, st_c);

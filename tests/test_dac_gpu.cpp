@@ -210,8 +210,7 @@ ORBIQ_TEST(DacGpu, ZeroLocalSpillAndCodecPipeline) {
     // Transient DacEncoder checks: > 30s rejection, synthetic stereo 16 kHz, error paths, 0 leak
     // -------------------------------------------------------------------------
     drv.ctx_synchronize();
-    uint64_t vram_free_before = 0ULL, vram_total = 0ULL;
-    drv.mem_get_info(&vram_free_before, &vram_total);
+    const uint64_t live_before = drv.live_alloc_bytes();
 
     int n_begin = 0, n_end = 0, n_alloc = 0, n_free = 0;
     size_t peak_borrowed = 0u;
@@ -332,6 +331,12 @@ ORBIQ_TEST(DacGpu, ZeroLocalSpillAndCodecPipeline) {
         EXPECT_EQ(n_free, f_before + 1);
     }
 
+    // Verify transient encoder zero-leak invariants BEFORE optional golden TEST_SKIP
+    drv.ctx_synchronize();
+    EXPECT_EQ(n_begin, n_end);
+    EXPECT_EQ(n_alloc, n_free);
+    EXPECT_EQ(drv.live_alloc_bytes(), live_before);
+
     // PyTorch FP32 Golden Decoder + Encoder Parity (explicit TEST_SKIP if neither golden binary exists)
     const std::string dec_golden_path = test::resolve_golden_file(env, "s2pro_golden_dac_dec.bin");
     const std::string enc_golden_path = test::resolve_golden_file(env, "s2pro_golden_dac_enc.bin");
@@ -437,11 +442,9 @@ ORBIQ_TEST(DacGpu, ZeroLocalSpillAndCodecPipeline) {
     }
 
     drv.ctx_synchronize();
-    uint64_t vram_final = 0ULL;
-    drv.mem_get_info(&vram_final, &vram_total);
     EXPECT_EQ(n_begin, n_end);
     EXPECT_EQ(n_alloc, n_free);
-    EXPECT_EQ(vram_final, vram_free_before);
+    EXPECT_EQ(drv.live_alloc_bytes(), live_before);
 }
 
 ORBIQ_TEST_MAIN("test_dac_gpu")

@@ -126,6 +126,8 @@ public:
     std::atomic<uint32_t> chunk_samples{1024u};
     std::atomic<uint32_t> cancel_count{0u};
     std::atomic<uint32_t> synth_calls{0u};
+    std::atomic<int32_t>  fail_after_chunks{-1}; // >= 0: emit N chunks then return ORBIQ_ERR_INTERNAL
+    std::atomic<uint32_t> chunk_delay_ms{0u};
 
     orbiq_status_t load(const std::string&, const orbiq_open_options_t&, std::string*) override { return ORBIQ_OK; }
     void close() noexcept override {}
@@ -174,14 +176,25 @@ public:
         }
         const uint32_t n_chunks = stream_chunks.load(std::memory_order_relaxed);
         const uint32_t n_samp   = chunk_samples.load(std::memory_order_relaxed);
+        const int32_t  fail_at  = fail_after_chunks.load(std::memory_order_relaxed);
+        const uint32_t cdelay   = chunk_delay_ms.load(std::memory_order_relaxed);
         std::vector<float> buf(n_samp, 0.125f);
         size_t total = 0u;
         for (uint32_t i = 0u; i < n_chunks; ++i) {
+            if (fail_at >= 0 && static_cast<int32_t>(i) == fail_at) {
+                return ORBIQ_ERR_INTERNAL;
+            }
             if (pcm_cb && pcm_cb(buf.data(), buf.size(), 44100u, user_data) != 0) {
                 cancel_count.fetch_add(1u, std::memory_order_relaxed);
                 return ORBIQ_ERR_CANCELLED;
             }
             total += buf.size();
+            if (cdelay > 0u) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(cdelay));
+            }
+        }
+        if (fail_at >= 0 && static_cast<uint32_t>(fail_at) >= n_chunks) {
+            return ORBIQ_ERR_INTERNAL;
         }
         if (out_telemetry) {
             out_telemetry->struct_size   = sizeof(orbiq_telemetry_t);
@@ -331,16 +344,41 @@ ORBIQ_TEST(HttpServerUnit, SmugglingExpectContinueChunkedIntClampAnd501) {
         EXPECT_EQ(parse_http_status(final_resp), 200);
     }
 
-    // 5. max_audio_frames: 4294967296 (2^32) must clamp to UINT32_MAX, NOT truncate to 0!
+    // 5. max_audio_frames: 4294967296 (2^32) and 18446744073709551615 (UINT64_MAX) clamp to UINT32_MAX!
     {
-        const std::string body = "{\"input\":\"clamp test\",\"max_audio_frames\":4294967296}";
+        for (const char* big_val : {"4294967296", "18446744073709551615"}) {
+            const std::string body = std::string("{\"input\":\"clamp test\",\"max_audio_frames\":") + big_val + "}";
+            std::ostringstream req;
+            req << "POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: "
+                << body.size() << "\r\nConnection: close\r\n\r\n" << body;
+            const std::string resp = raw_exchange(port, req.str());
+            EXPECT_EQ(parse_http_status(resp), 200);
+            EXPECT_GT(eg.raw_runner->last_max_frames.load(), 0u);
+            EXPECT_EQ(eg.raw_runner->last_max_frames.load(), 0xFFFFFFFFu);
+        }
+    }
+
+    // 5b. Streaming error BEFORE first chunk -> JSON 500 error; AFTER first chunk -> omits "0\r\n\r\n" EOF!
+    {
+        eg.raw_runner->stream_chunks.store(4u);
+        eg.raw_runner->chunk_samples.store(256u);
+        eg.raw_runner->fail_after_chunks.store(0);
+        const std::string body = "{\"input\":\"fail early\",\"response_format\":\"pcm\",\"stream\":true}";
         std::ostringstream req;
         req << "POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: "
             << body.size() << "\r\nConnection: close\r\n\r\n" << body;
-        const std::string resp = raw_exchange(port, req.str());
-        EXPECT_EQ(parse_http_status(resp), 200);
-        EXPECT_GT(eg.raw_runner->last_max_frames.load(), 0u);
-        EXPECT_EQ(eg.raw_runner->last_max_frames.load(), 0xFFFFFFFFu);
+        const std::string resp0 = raw_exchange(port, req.str());
+        EXPECT_EQ(parse_http_status(resp0), 500);
+        EXPECT_NE(resp0.find("application/json"), std::string::npos);
+
+        eg.raw_runner->fail_after_chunks.store(1);
+        eg.raw_runner->chunk_delay_ms.store(30u);
+        const std::string resp1 = raw_exchange(port, req.str());
+        EXPECT_EQ(parse_http_status(resp1), 200);
+        // Must NOT terminate with valid HTTP chunked EOF "0\r\n\r\n" so client detects truncation!
+        EXPECT_EQ(resp1.find("\r\n0\r\n\r\n"), std::string::npos);
+        eg.raw_runner->chunk_delay_ms.store(0u);
+        eg.raw_runner->fail_after_chunks.store(-1);
     }
 
     // 6. /v1/chat/completions on TTS-only runner -> honest 501 Not Implemented

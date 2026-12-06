@@ -218,11 +218,14 @@ std::string find_nvrtc_library(const std::string& nvrtc_dir) {
 #endif
 
     for (const auto& dir : search_dirs) {
-        if (!fs::is_directory(dir)) continue;
+        std::error_code ec;
+        if (!fs::is_directory(dir, ec) || ec) continue;
 #ifdef _WIN32
         const fs::path exact = dir / "nvrtc64_120_0.dll";
-        if (fs::is_regular_file(exact)) return exact.string();
-        for (const auto& ent : fs::directory_iterator(dir)) {
+        if (fs::is_regular_file(exact, ec) && !ec) return exact.string();
+        ec.clear();
+        for (const auto& ent : fs::directory_iterator(dir, ec)) {
+            if (ec) break;
             const std::string fn = ent.path().filename().string();
             if (fn.rfind("nvrtc64_", 0) == 0 &&
                 fn.find(".alt.") == std::string::npos &&
@@ -234,7 +237,8 @@ std::string find_nvrtc_library(const std::string& nvrtc_dir) {
 #else
         for (const char* cand : {"libnvrtc.so.12", "libnvrtc.so"}) {
             const fs::path p = dir / cand;
-            if (fs::is_regular_file(p)) return p.string();
+            ec.clear();
+            if (fs::is_regular_file(p, ec) && !ec) return p.string();
         }
 #endif
     }
@@ -261,8 +265,25 @@ NvrtcApi load_nvrtc(const std::string& nvrtc_dir) {
     if (!mod) throw std::runtime_error("Failed to load NVRTC library: " + abs_str);
     api.handle = mod;
 #else
-    void* mod = dlopen(lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!mod) throw std::runtime_error("Failed to dlopen NVRTC library: " + lib_path);
+    void* mod = nullptr;
+    std::string last_dl_err;
+    if (lib_path == "libnvrtc.so") {
+        for (const char* cand : {"libnvrtc.so.12", "libnvrtc.so"}) {
+            mod = dlopen(cand, RTLD_NOW | RTLD_LOCAL);
+            if (mod) break;
+            if (const char* de = dlerror()) last_dl_err = de;
+        }
+    } else {
+        mod = dlopen(lib_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+        if (!mod) {
+            if (const char* de = dlerror()) last_dl_err = de;
+        }
+    }
+    if (!mod) {
+        throw std::runtime_error(
+            "Failed to dlopen NVRTC library (" + lib_path + ")" +
+            (last_dl_err.empty() ? "" : (": " + last_dl_err)));
+    }
     api.handle = mod;
 #endif
 

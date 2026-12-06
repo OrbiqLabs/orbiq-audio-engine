@@ -169,7 +169,10 @@ ORBIQ_TEST(Drama3RunnerE2E, LoadPrefillParityDeterminismCancelRasAndRefPrefixCac
     {
         TextGenRequest greq{};
         greq.prompt_utf8 = "Hello";
-        orbiq_gen_params_default(&greq.params);
+        greq.params.struct_size = sizeof(orbiq_gen_params_t);
+        greq.params.max_new_tokens = 16u;
+        greq.params.temperature = 0.7f;
+        greq.params.top_p = 0.9f;
         EXPECT_EQ(runner->generate_text(greq, nullptr, nullptr, nullptr, &err),
                   ORBIQ_ERR_UNSUPPORTED);
     }

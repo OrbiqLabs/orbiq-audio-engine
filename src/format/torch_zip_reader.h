@@ -27,18 +27,22 @@ struct TorchTensorView {
     TensorSpan           data{};
 
     bool checked_numel(uint64_t& out) const noexcept {
+        out = 0ULL;
         uint64_t n = 1ULL;
+        bool has_zero = false;
         for (int64_t d : shape) {
             if (d < 0) return false;
             const uint64_t ud = static_cast<uint64_t>(d);
             if (ud == 0ULL) {
-                out = 0ULL;
-                return true;
+                has_zero = true;
+                continue;
             }
-            if (n > UINT64_MAX / ud) return false;
-            n *= ud;
+            if (!has_zero) {
+                if (n > UINT64_MAX / ud) return false;
+                n *= ud;
+            }
         }
-        out = n;
+        out = has_zero ? 0ULL : n;
         return true;
     }
 

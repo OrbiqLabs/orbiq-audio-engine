@@ -123,6 +123,7 @@ public:
         cuda::StreamHandle stream = nullptr
     );
 
+    // Single-threaded / test-only inspector; concurrent callers must use `get_request_snapshot()`.
     const SequenceRequest* find_request(uint64_t req_id) const noexcept;
     bool                   has_pending_work() const noexcept;
     SchedulerStats         stats() const noexcept;

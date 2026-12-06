@@ -126,12 +126,7 @@ fn buildFlags(
         n += 1;
     }
 
-    if (coverage) {
-        buf[n] = "-O0";
-        n += 1;
-        buf[n] = "-g";
-        n += 1;
-    } else if (sanitize != .none) {
+    if (sanitize != .none) {
         buf[n] = "-O1";
         n += 1;
         buf[n] = "-g";
@@ -172,24 +167,9 @@ fn buildFlags(
         n += 1;
     }
 
-    switch (sanitize) {
-        .none => {},
-        .ubsan => {
-            buf[n] = "-fsanitize=undefined";
-            n += 1;
-        },
-        .asan => {
-            buf[n] = "-fsanitize=address,undefined";
-            n += 1;
-        },
-    }
-
-    if (coverage) {
-        buf[n] = "-fprofile-instr-generate";
-        n += 1;
-        buf[n] = "-fcoverage-mapping";
-        n += 1;
-    }
+    // Note: `-Dsanitize=ubsan` is wired via Zig Module `.sanitize_c = .full` so Zig
+    // automatically compiles and links its bundled `ubsan_rt` runtime without undefined symbols.
+    _ = coverage;
 
     for (extra) |f| {
         buf[n] = f;
@@ -209,6 +189,7 @@ fn makeCppModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    sanitize: SanitizeMode,
 ) *std.Build.Module {
     const mod = b.createModule(.{
         .target = target,
@@ -216,6 +197,7 @@ fn makeCppModule(
         .link_libc = true,
         .link_libcpp = true,
         .pic = if (target.result.os.tag == .windows) null else true,
+        .sanitize_c = if (sanitize == .ubsan) .full else null,
     });
     addIncludeDirs(b, mod);
     return mod;
@@ -225,8 +207,9 @@ fn makeTestCppModule(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    sanitize: SanitizeMode,
 ) *std.Build.Module {
-    const mod = makeCppModule(b, target, optimize);
+    const mod = makeCppModule(b, target, optimize, sanitize);
     mod.addIncludePath(b.path("."));
     return mod;
 }
@@ -242,11 +225,13 @@ fn makeC11Module(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
+    sanitize: SanitizeMode,
 ) *std.Build.Module {
     const mod = b.createModule(.{
         .target = target,
         .optimize = optimize,
         .link_libc = true,
+        .sanitize_c = if (sanitize == .ubsan) .full else null,
     });
     mod.addIncludePath(b.path("include"));
     return mod;
@@ -291,13 +276,25 @@ pub fn build(b: *std.Build) void {
     const sanitize = b.option(
         SanitizeMode,
         "sanitize",
-        "Sanitizer mode: none, ubsan, asan (default: none)",
+        "Sanitizer mode: none, ubsan (default: none; use CMake+Clang -DORBIQ_SANITIZE=ASAN for ASan)",
     ) orelse .none;
     const coverage = b.option(
         bool,
         "coverage",
-        "Enable Clang/LLVM source-based coverage instrumentation (default: false)",
+        "LLVM coverage instrumentation (unsupported by bundled Zig toolchain; use CMake+Clang -DORBIQ_COVERAGE=ON)",
     ) orelse false;
+    if (sanitize == .asan) {
+        std.debug.panic(
+            "-Dsanitize=asan requires libclang_rt.asan which Zig does not bundle; use CMake+Clang (-DORBIQ_SANITIZE=ASAN) or -Dsanitize=ubsan",
+            .{},
+        );
+    }
+    if (coverage) {
+        std.debug.panic(
+            "-Dcoverage=true requires libclang_rt.profile which Zig does not bundle; use CMake+Clang (-DORBIQ_COVERAGE=ON)",
+            .{},
+        );
+    }
     const nvrtc_dir_opt = b.option(
         []const u8,
         "nvrtc-dir",
@@ -326,7 +323,7 @@ pub fn build(b: *std.Build) void {
     const host_tool_flags = buildFlags(b, false, .fast, .none, false, &.{});
 
     // Layer 1A: Core zero-dependency utilities (SHA-256, CRC32, JSON, WAV, mmap)
-    const core_mod = makeCppModule(b, target, optimize);
+    const core_mod = makeCppModule(b, target, optimize, sanitize);
     core_mod.addCSourceFiles(.{ .files = &core_srcs, .flags = cpp_flags });
     const lib_core = b.addLibrary(.{
         .name = "orbiq_core",
@@ -336,7 +333,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib_core);
 
     // Layer 1B: Weight container readers (`.omoe` v1 + `codec.pth` ZIP_STORED)
-    const format_mod = makeCppModule(b, target, optimize);
+    const format_mod = makeCppModule(b, target, optimize, sanitize);
     format_mod.addCSourceFiles(.{ .files = &format_srcs, .flags = cpp_flags });
     format_mod.linkLibrary(lib_core);
     const lib_format = b.addLibrary(.{
@@ -347,7 +344,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib_format);
 
     // Layer 1C: Byte-Level BPE Tokenizer & Drama-3 Prompt Builder
-    const tok_mod = makeCppModule(b, target, optimize);
+    const tok_mod = makeCppModule(b, target, optimize, sanitize);
     tok_mod.addCSourceFiles(.{ .files = &tokenizer_srcs, .flags = cpp_flags });
     tok_mod.linkLibrary(lib_core);
     const lib_tokenizer = b.addLibrary(.{
@@ -358,7 +355,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib_tokenizer);
 
     // Build-time host tool: `ptxgen` (header-free AOT PTX generator, fast_math=false)
-    const ptxgen_mod = makeCppModule(b, b.graph.host, .fast);
+    const ptxgen_mod = makeCppModule(b, b.graph.host, .fast, .none);
     ptxgen_mod.addCSourceFile(.{ .file = b.path("src/apps/ptxgen.cpp"), .flags = host_tool_flags });
     if (b.graph.host.result.os.tag == .linux) {
         ptxgen_mod.linkSystemLibrary("dl", .{});
@@ -389,7 +386,7 @@ pub fn build(b: *std.Build) void {
     }
 
     // Layer 2A: Dynamic CUDA Driver wrapper + embedded AOT PTX registry (`loc = 0 B` audit)
-    const cuda_base_mod = makeCppModule(b, target, optimize);
+    const cuda_base_mod = makeCppModule(b, target, optimize, sanitize);
     cuda_base_mod.addCSourceFiles(.{ .files = &cuda_base_srcs, .flags = cpp_flags });
     cuda_base_mod.addIncludePath(aot_ptx_inc.dirname());
     cuda_base_mod.linkLibrary(lib_core);
@@ -404,7 +401,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib_cuda_base);
 
     // Layer 2B: `.omoe` v1 Codec Backend (ALU_F12, Q4_L16, RAW FP16)
-    const cuda_codecs_mod = makeCppModule(b, target, optimize);
+    const cuda_codecs_mod = makeCppModule(b, target, optimize, sanitize);
     cuda_codecs_mod.addCSourceFiles(.{ .files = &cuda_codecs_srcs, .flags = cpp_flags });
     cuda_codecs_mod.linkLibrary(lib_cuda_base);
     cuda_codecs_mod.linkLibrary(lib_core);
@@ -416,7 +413,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib_cuda_codecs);
 
     // Layer 2C: Backbone CUDA operators (Norm, RoPE, Router, GPU RAS, DeltaNet, Attention)
-    const cuda_ops_mod = makeCppModule(b, target, optimize);
+    const cuda_ops_mod = makeCppModule(b, target, optimize, sanitize);
     cuda_ops_mod.addCSourceFiles(.{ .files = &cuda_ops_srcs, .flags = cpp_flags });
     cuda_ops_mod.linkLibrary(lib_cuda_base);
     cuda_ops_mod.linkLibrary(lib_core);
@@ -428,7 +425,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib_cuda_ops);
 
     // Layer 4A: Causal 44.1 kHz Modded-DAC decoder & transient voice-clone encoder
-    const audio_dac_mod = makeCppModule(b, target, optimize);
+    const audio_dac_mod = makeCppModule(b, target, optimize, sanitize);
     audio_dac_mod.addCSourceFiles(.{ .files = &audio_dac_srcs, .flags = cpp_flags });
     audio_dac_mod.linkLibrary(lib_cuda_base);
     audio_dac_mod.linkLibrary(lib_format);
@@ -441,7 +438,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib_audio_dac);
 
     // Layer 3: MemoryPlanner, ExpertLruCache, AsyncExpertDma, KvGdnPool, CudaGraphCache, Scheduler
-    const runtime_mod = makeCppModule(b, target, optimize);
+    const runtime_mod = makeCppModule(b, target, optimize, sanitize);
     runtime_mod.addCSourceFiles(.{ .files = &runtime_srcs, .flags = cpp_flags });
     runtime_mod.linkLibrary(lib_cuda_base);
     runtime_mod.linkLibrary(lib_format);
@@ -457,7 +454,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib_runtime);
 
     // Layer 4B: Fish Audio Drama-3-35B Model Runner (`IModelRunner` -> `Drama3Runner`)
-    const drama3_mod = makeCppModule(b, target, optimize);
+    const drama3_mod = makeCppModule(b, target, optimize, sanitize);
     drama3_mod.addCSourceFiles(.{ .files = &drama3_srcs, .flags = cpp_flags });
     drama3_mod.linkLibrary(lib_runtime);
     drama3_mod.linkLibrary(lib_audio_dac);
@@ -478,7 +475,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib_drama3);
 
     // Layer 5: Public C11 ABI Shared Library (`orbiq_engine.dll` / `liborbiq_engine.so`)
-    const engine_mod = makeCppModule(b, target, optimize);
+    const engine_mod = makeCppModule(b, target, optimize, sanitize);
     engine_mod.addCSourceFiles(.{ .files = &api_srcs, .flags = cpp_shared_build_flags });
     engine_mod.linkLibrary(lib_drama3);
     engine_mod.linkLibrary(lib_runtime);
@@ -502,7 +499,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib_engine);
 
     // Internal static API library for CPU-only unit tests injecting mock `IModelRunner`
-    const api_static_mod = makeCppModule(b, target, optimize);
+    const api_static_mod = makeCppModule(b, target, optimize, sanitize);
     api_static_mod.addCSourceFiles(.{ .files = &api_srcs, .flags = cpp_flags });
     api_static_mod.linkLibrary(lib_drama3);
     api_static_mod.linkLibrary(lib_runtime);
@@ -525,7 +522,7 @@ pub fn build(b: *std.Build) void {
     });
 
     // Shared synthetic test fixtures library
-    const fixtures_mod = makeTestCppModule(b, target, optimize);
+    const fixtures_mod = makeTestCppModule(b, target, optimize, sanitize);
     fixtures_mod.addCSourceFiles(.{ .files = &fixtures_srcs, .flags = cpp_flags });
     fixtures_mod.linkLibrary(lib_core);
     const lib_test_fixtures = b.addLibrary(.{
@@ -535,7 +532,7 @@ pub fn build(b: *std.Build) void {
     });
 
     // Layer 6A: Standalone CLI (`orbiq-cli`)
-    const cli_mod = makeCppModule(b, target, optimize);
+    const cli_mod = makeCppModule(b, target, optimize, sanitize);
     cli_mod.addCSourceFile(.{ .file = b.path("src/apps/orbiq_cli.cpp"), .flags = cpp_shared_use_flags });
     cli_mod.linkLibrary(lib_engine);
     cli_mod.linkLibrary(lib_core);
@@ -550,7 +547,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe_cli);
 
     // Layer 6B: OpenAI-Compatible HTTP/1.1 + SSE Server (`orbiq-server`)
-    const server_mod = makeCppModule(b, target, optimize);
+    const server_mod = makeCppModule(b, target, optimize, sanitize);
     server_mod.addCSourceFiles(.{ .files = &server_srcs, .flags = cpp_shared_use_flags });
     server_mod.linkLibrary(lib_engine);
     server_mod.linkLibrary(lib_core);
@@ -568,7 +565,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(exe_server);
 
     // Layer 6C: L2-Cold Micro-Bench & Live Bundle Telemetry Harness (`orbiq-bench`)
-    const bench_mod = makeCppModule(b, target, optimize);
+    const bench_mod = makeCppModule(b, target, optimize, sanitize);
     bench_mod.addCSourceFile(.{ .file = b.path("src/apps/orbiq_bench.cpp"), .flags = cpp_shared_use_flags });
     bench_mod.linkLibrary(lib_engine);
     addOriginRPath(bench_mod, target);
@@ -598,7 +595,7 @@ pub fn build(b: *std.Build) void {
     // Tier 1: CPU Unit Tests (`zig build test-cpu`, zero GPU, zero external model)
     // =========================================================================
 
-    const c11_test_mod = makeC11Module(b, target, optimize);
+    const c11_test_mod = makeC11Module(b, target, optimize, sanitize);
     c11_test_mod.addCSourceFile(.{ .file = b.path("tests/test_c11_abi.c"), .flags = c11_shared_use_flags });
     c11_test_mod.linkLibrary(lib_engine);
     addOriginRPath(c11_test_mod, target);
@@ -607,7 +604,7 @@ pub fn build(b: *std.Build) void {
         .root_module = c11_test_mod,
     });
 
-    const core_test_mod = makeTestCppModule(b, target, optimize);
+    const core_test_mod = makeTestCppModule(b, target, optimize, sanitize);
     core_test_mod.addCSourceFile(.{ .file = b.path("tests/test_core_utils.cpp"), .flags = cpp_flags });
     core_test_mod.linkLibrary(lib_test_fixtures);
     core_test_mod.linkLibrary(lib_core);
@@ -616,7 +613,7 @@ pub fn build(b: *std.Build) void {
         .root_module = core_test_mod,
     });
 
-    const fmt_unit_mod = makeTestCppModule(b, target, optimize);
+    const fmt_unit_mod = makeTestCppModule(b, target, optimize, sanitize);
     fmt_unit_mod.addCSourceFile(.{ .file = b.path("tests/test_format_and_tok_unit.cpp"), .flags = cpp_flags });
     fmt_unit_mod.linkLibrary(lib_test_fixtures);
     fmt_unit_mod.linkLibrary(lib_tokenizer);
@@ -627,7 +624,7 @@ pub fn build(b: *std.Build) void {
         .root_module = fmt_unit_mod,
     });
 
-    const rt_cpu_mod = makeTestCppModule(b, target, optimize);
+    const rt_cpu_mod = makeTestCppModule(b, target, optimize, sanitize);
     rt_cpu_mod.addCSourceFile(.{ .file = b.path("tests/test_runtime_cpu.cpp"), .flags = cpp_flags });
     rt_cpu_mod.linkLibrary(lib_test_fixtures);
     rt_cpu_mod.linkLibrary(lib_api_static);
@@ -645,7 +642,7 @@ pub fn build(b: *std.Build) void {
         .root_module = rt_cpu_mod,
     });
 
-    const http_unit_mod = makeTestCppModule(b, target, optimize);
+    const http_unit_mod = makeTestCppModule(b, target, optimize, sanitize);
     http_unit_mod.addCSourceFiles(.{ .files = &http_unit_test_srcs, .flags = cpp_flags });
     http_unit_mod.linkLibrary(lib_test_fixtures);
     http_unit_mod.linkLibrary(lib_api_static);
@@ -681,7 +678,7 @@ pub fn build(b: *std.Build) void {
     // Tier 2: GPU Synthetic Tests (`zig build test-gpu`, any sm_75+ GPU, zero 10 GB bundle)
     // =========================================================================
 
-    const rht_test_mod = makeTestCppModule(b, target, optimize);
+    const rht_test_mod = makeTestCppModule(b, target, optimize, sanitize);
     rht_test_mod.addCSourceFile(.{ .file = b.path("tests/test_cuda_rht.cpp"), .flags = cpp_flags });
     rht_test_mod.linkLibrary(lib_cuda_base);
     rht_test_mod.linkLibrary(lib_core);
@@ -693,7 +690,7 @@ pub fn build(b: *std.Build) void {
     const rht_alias = [_]*std.Build.Step.Compile{exe_test_rht};
     chainSequentialTests(b, test_cuda_rht_step, &rht_alias, strict_no_skip, test_filter);
 
-    const codecs_test_mod = makeTestCppModule(b, target, optimize);
+    const codecs_test_mod = makeTestCppModule(b, target, optimize, sanitize);
     codecs_test_mod.addCSourceFile(.{ .file = b.path("tests/test_cuda_codecs.cpp"), .flags = cpp_flags });
     codecs_test_mod.linkLibrary(lib_test_fixtures);
     codecs_test_mod.linkLibrary(lib_cuda_codecs);
@@ -708,7 +705,7 @@ pub fn build(b: *std.Build) void {
     const codecs_alias = [_]*std.Build.Step.Compile{exe_test_codecs};
     chainSequentialTests(b, test_cuda_codecs_step, &codecs_alias, strict_no_skip, test_filter);
 
-    const ops_test_mod = makeTestCppModule(b, target, optimize);
+    const ops_test_mod = makeTestCppModule(b, target, optimize, sanitize);
     ops_test_mod.addCSourceFile(.{ .file = b.path("tests/test_cuda_ops.cpp"), .flags = cpp_flags });
     ops_test_mod.linkLibrary(lib_cuda_ops);
     ops_test_mod.linkLibrary(lib_cuda_base);
@@ -721,7 +718,7 @@ pub fn build(b: *std.Build) void {
     const ops_alias = [_]*std.Build.Step.Compile{exe_test_ops};
     chainSequentialTests(b, test_cuda_ops_step, &ops_alias, strict_no_skip, test_filter);
 
-    const rt_test_mod = makeTestCppModule(b, target, optimize);
+    const rt_test_mod = makeTestCppModule(b, target, optimize, sanitize);
     rt_test_mod.addCSourceFile(.{ .file = b.path("tests/test_tierh_and_graph.cpp"), .flags = cpp_flags });
     rt_test_mod.linkLibrary(lib_test_fixtures);
     rt_test_mod.linkLibrary(lib_runtime);
@@ -754,7 +751,7 @@ pub fn build(b: *std.Build) void {
     // Tier 3: Real-Model E2E Tests (`zig build test-e2e`, requires ORBIQ_TEST_MODEL_DIR)
     // =========================================================================
 
-    const fmt_test_mod = makeTestCppModule(b, target, optimize);
+    const fmt_test_mod = makeTestCppModule(b, target, optimize, sanitize);
     fmt_test_mod.addCSourceFile(.{ .file = b.path("tests/test_format_and_tok.cpp"), .flags = cpp_flags });
     fmt_test_mod.linkLibrary(lib_test_fixtures);
     fmt_test_mod.linkLibrary(lib_tokenizer);
@@ -768,7 +765,7 @@ pub fn build(b: *std.Build) void {
     const fmt_alias = [_]*std.Build.Step.Compile{exe_test_fmt};
     chainSequentialTests(b, test_format_step, &fmt_alias, strict_no_skip, test_filter);
 
-    const dac_test_mod = makeTestCppModule(b, target, optimize);
+    const dac_test_mod = makeTestCppModule(b, target, optimize, sanitize);
     dac_test_mod.addCSourceFile(.{ .file = b.path("tests/test_dac_gpu.cpp"), .flags = cpp_flags });
     dac_test_mod.linkLibrary(lib_test_fixtures);
     dac_test_mod.linkLibrary(lib_audio_dac);
@@ -783,7 +780,7 @@ pub fn build(b: *std.Build) void {
     const dac_alias = [_]*std.Build.Step.Compile{exe_test_dac};
     chainSequentialTests(b, test_dac_step, &dac_alias, strict_no_skip, test_filter);
 
-    const drama3_test_mod = makeTestCppModule(b, target, optimize);
+    const drama3_test_mod = makeTestCppModule(b, target, optimize, sanitize);
     drama3_test_mod.addCSourceFile(.{ .file = b.path("tests/test_drama3_runner.cpp"), .flags = cpp_flags });
     drama3_test_mod.linkLibrary(lib_test_fixtures);
     drama3_test_mod.linkLibrary(lib_drama3);
@@ -806,7 +803,7 @@ pub fn build(b: *std.Build) void {
     const drama3_alias = [_]*std.Build.Step.Compile{exe_test_drama3};
     chainSequentialTests(b, test_drama3_step, &drama3_alias, strict_no_skip, test_filter);
 
-    const api_test_mod = makeTestCppModule(b, target, optimize);
+    const api_test_mod = makeTestCppModule(b, target, optimize, sanitize);
     api_test_mod.addCSourceFiles(.{ .files = &api_test_srcs, .flags = cpp_shared_use_flags });
     api_test_mod.linkLibrary(lib_test_fixtures);
     api_test_mod.linkLibrary(lib_engine);
@@ -827,7 +824,7 @@ pub fn build(b: *std.Build) void {
     const api_alias = [_]*std.Build.Step.Compile{exe_test_api};
     chainSequentialTests(b, test_api_step, &api_alias, strict_no_skip, test_filter);
 
-    const e2e_test_mod = makeTestCppModule(b, target, optimize);
+    const e2e_test_mod = makeTestCppModule(b, target, optimize, sanitize);
     e2e_test_mod.addCSourceFile(.{ .file = b.path("tests/test_e2e_drama3.cpp"), .flags = cpp_shared_use_flags });
     e2e_test_mod.linkLibrary(lib_test_fixtures);
     e2e_test_mod.linkLibrary(lib_engine);

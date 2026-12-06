@@ -145,6 +145,7 @@ public:
 
     void shutdown() noexcept;
     bool is_initialized() const noexcept { return initialized_; }
+    void set_uva_zero_copy(bool enabled) noexcept { enable_uva_zero_copy_ = enabled; }
 
     cuda::StreamHandle copy_stream() const noexcept { return copy_stream_.handle(); }
     cuda::EventHandle  copy_done_event() const noexcept { return copy_done_ev_.handle(); }

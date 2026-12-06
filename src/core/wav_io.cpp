@@ -219,8 +219,8 @@ orbiq_status_t WavIo::read_mono_44k1(
         const size_t avail = wav_bytes.size() - body;
         const bool is_data = (std::memcmp(wav_bytes.data() + off, "data", 4u) == 0);
 
-        // Streaming RIFF (e.g. ffmpeg pipe output) encodes data chunk size as 0xFFFFFFFF.
-        if (is_data && chunk_sz == 0xFFFFFFFFu) {
+        // Streaming RIFF (e.g. ffmpeg pipe output) encodes data chunk size as 0xFFFFFFFF or > remaining.
+        if (is_data && (chunk_sz == 0xFFFFFFFFu || static_cast<size_t>(chunk_sz) > avail)) {
             data_ptr = wav_bytes.data() + body;
             data_len = avail;
             break;

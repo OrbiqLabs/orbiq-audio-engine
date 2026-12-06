@@ -1,3 +1,20 @@
+#if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <winsock2.h>
+#  include <ws2tcpip.h>
+#else
+#  include <arpa/inet.h>
+#  include <netinet/in.h>
+#  include <sys/socket.h>
+#  include <sys/time.h>
+#  include <unistd.h>
+#endif
+
 #include "apps/http_server.h"
 #include "core/wav_io.h"
 #include "orbiq/engine.h"
@@ -16,23 +33,6 @@
 #include <string_view>
 #include <thread>
 #include <vector>
-
-#if defined(_WIN32)
-#  ifndef WIN32_LEAN_AND_MEAN
-#    define WIN32_LEAN_AND_MEAN
-#  endif
-#  ifndef NOMINMAX
-#    define NOMINMAX
-#  endif
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
-#else
-#  include <arpa/inet.h>
-#  include <netinet/in.h>
-#  include <sys/socket.h>
-#  include <sys/time.h>
-#  include <unistd.h>
-#endif
 
 namespace {
 
@@ -194,7 +194,11 @@ ORBIQ_TEST(CApiAndServerE2E, LiveEngineCancelZeroLeakConcurrentAndHonest501) {
     orbiq_open_options_default(&opts);
 
     orbiq_engine_t* engine = nullptr;
-    REQUIRE_EQ(orbiq_engine_open(bundle_spec.c_str(), &opts, &engine), ORBIQ_OK);
+    const orbiq_status_t open_st = orbiq_engine_open(bundle_spec.c_str(), &opts, &engine);
+    if (open_st != ORBIQ_OK) {
+        std::fprintf(stderr, "orbiq_engine_open failed (%d): %s\n", static_cast<int>(open_st), orbiq_last_error());
+    }
+    REQUIRE_EQ(open_st, ORBIQ_OK);
     REQUIRE_TRUE(engine != nullptr);
 
     struct EngineGuard {

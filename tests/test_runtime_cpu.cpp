@@ -222,6 +222,11 @@ ORBIQ_TEST(RuntimeCpu, SchedulerReapsOldRequestsAndConcurrentStress) {
                 if (sched.submit_request(16u, 2u, rid, nullptr, &local_err) == ORBIQ_OK) {
                     if ((k + t) % 5 == 0) {
                         (void)sched.cancel_request(rid, nullptr);
+                    } else {
+                        SequenceRequest snap{};
+                        if (sched.get_request_snapshot(rid, snap)) {
+                            EXPECT_EQ(snap.req_id, rid);
+                        }
                     }
                 }
                 (void)sched.stats();

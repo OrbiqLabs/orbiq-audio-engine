@@ -736,11 +736,21 @@ bool eval_torch_pickle(
 
 bool check_contiguous(const std::vector<int64_t>& shape, const std::vector<int64_t>& strides) noexcept {
     if (shape.size() != strides.size()) return false;
-    int64_t expected = 1;
+    for (int64_t d : shape) {
+        if (d < 0) return false;
+        if (d == 0) return true; // PyTorch empty-tensor convention
+    }
+    uint64_t expected = 1ULL;
     for (size_t i = shape.size(); i > 0u; --i) {
         const size_t idx = i - 1u;
-        if (shape[idx] > 1 && strides[idx] != expected) return false;
-        expected *= std::max<int64_t>(shape[idx], 1);
+        const uint64_t ud = static_cast<uint64_t>(shape[idx]);
+        if (ud > 1ULL) {
+            if (strides[idx] < 0 || static_cast<uint64_t>(strides[idx]) != expected) return false;
+        }
+        if (ud > 1ULL) {
+            if (expected > UINT64_MAX / ud) return false;
+            expected *= ud;
+        }
     }
     return true;
 }

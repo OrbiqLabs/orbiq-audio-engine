@@ -421,6 +421,43 @@ ORBIQ_TEST(FormatAndTokUnit, TorchZipHardeningCorruptAndIntegrity) {
         EXPECT_EQ(r.verify_integrity(true, &err), ORBIQ_ERR_CORRUPT_FORMAT);
         r.close();
     }
+
+    // 7. checked_numel() rejects negative trailing dims after 0 and overflow shapes without UB
+    {
+        orbiq::format::TorchTensorView v{};
+        v.shape = {0, -5};
+        uint64_t n = 123u;
+        EXPECT_FALSE(v.checked_numel(n));
+        EXPECT_EQ(n, 0u);
+
+        v.shape = {0, 4};
+        EXPECT_TRUE(v.checked_numel(n));
+        EXPECT_EQ(n, 0u);
+
+        v.shape = {static_cast<int64_t>(1ULL << 62), 8};
+        EXPECT_FALSE(v.checked_numel(n));
+    }
+
+    // 8. Empty tensor (shape {0, 4}) with non-empty strides opens cleanly; negative stride rejected
+    {
+        orbiq::test::SyntheticTorchZipBuilder b;
+        b.add_f32("empty_t", {0, 4});
+        b.tensors.back().strides = {4, 1};
+        const std::string p = tmp.file("empty_t.pth");
+        REQUIRE_TRUE(b.write_to_file(p));
+        REQUIRE_EQ(r.open(p, &err), ORBIQ_OK);
+        const auto* tv = r.find_tensor("empty_t");
+        REQUIRE_TRUE(tv != nullptr);
+        EXPECT_EQ(tv->numel(), 0u);
+        r.close();
+
+        orbiq::test::SyntheticTorchZipBuilder b2;
+        b2.add_f32("neg_stride", {2, 4});
+        b2.tensors.back().strides = {-4, 1};
+        const std::string p2 = tmp.file("neg_stride.pth");
+        REQUIRE_TRUE(b2.write_to_file(p2));
+        EXPECT_EQ(r.open(p2, &err), ORBIQ_ERR_CORRUPT_FORMAT);
+    }
 }
 
 ORBIQ_TEST_MAIN("test_format_and_tok_unit")
