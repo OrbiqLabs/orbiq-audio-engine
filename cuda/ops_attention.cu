@@ -56,7 +56,8 @@ void orbiq_attn_qknorm_rope_paged_append_f32(
     i32 interleaved,
     i32 zero_centered,
     i32 norm_w_is_f32,
-    i32 is_batched_decode
+    i32 is_batched_decode,
+    const i32* __restrict__ slot_ids_or_null
 ) {
     const u32 g   = blockIdx.x;
     const u32 tok = blockIdx.y;
@@ -65,10 +66,28 @@ void orbiq_attn_qknorm_rope_paged_append_f32(
     const u32 lane = threadIdx.x & 31u;
     const bool is_k = (g >= n_q);
 
+    i32 slot = (i32)tok;
+    if (is_batched_decode != 0 && slot_ids_or_null != nullptr) {
+        slot = slot_ids_or_null[tok];
+        if (slot < 0) {
+            if (!is_k && q_rot_out != nullptr) {
+                float* q_dst = q_rot_out + ((unsigned long long)tok * n_q + g) * head_dim;
+                for (u32 d = lane; d < head_dim; d += 32u) q_dst[d] = 0.0f;
+            }
+            return;
+        }
+    }
+
     const i32 pos = (is_batched_decode != 0)
         ? (seq_lens_or_null[tok] - 1)
         : ((i32)start_pos + (i32)tok);
-    if (pos < 0) return;
+    if (pos < 0) {
+        if (!is_k && q_rot_out != nullptr) {
+            float* q_dst = q_rot_out + ((unsigned long long)tok * n_q + g) * head_dim;
+            for (u32 d = lane; d < head_dim; d += 32u) q_dst[d] = 0.0f;
+        }
+        return;
+    }
 
     __shared__ float s[256];
 
@@ -127,7 +146,7 @@ void orbiq_attn_qknorm_rope_paged_append_f32(
     } else {
         const u32 hk = g - n_q;
         const i32* bt_row = (is_batched_decode != 0)
-            ? (block_table + (unsigned long long)tok * max_pages_per_seq)
+            ? (block_table + (unsigned long long)(u32)slot * max_pages_per_seq)
             : block_table;
         const u32 logical_page = (u32)pos / page_size;
         const u32 slot_in_page = (u32)pos - logical_page * page_size;
@@ -316,7 +335,8 @@ void orbiq_paged_gqa_decode_f32(
     u32 head_dim,
     u32 q_row_stride,
     float attn_scale,
-    i32 gate_mode
+    i32 gate_mode,
+    const i32* __restrict__ slot_ids_or_null
 ) {
     const u32 hq = blockIdx.x;
     const u32 b  = blockIdx.y;
@@ -324,9 +344,14 @@ void orbiq_paged_gqa_decode_f32(
 
     const u32 tid = threadIdx.x;
     const u32 hk  = hq / (n_q / n_kv);
-    const i32 total_len = seq_lens[b];
     const unsigned long long qo_off = ((unsigned long long)b * n_q + hq) * head_dim;
+    const i32 slot = (slot_ids_or_null != nullptr) ? slot_ids_or_null[b] : (i32)b;
+    if (slot < 0) {
+        if (tid < head_dim) out_f32[qo_off + tid] = 0.0f;
+        return;
+    }
 
+    const i32 total_len = seq_lens[b];
     if (total_len <= 0) {
         if (tid < head_dim) out_f32[qo_off + tid] = 0.0f;
         return;
@@ -336,7 +361,7 @@ void orbiq_paged_gqa_decode_f32(
     __shared__ float s_m[8];
     __shared__ float s_l[8];
 
-    const i32* bt_row = block_table + (unsigned long long)b * max_pages_per_seq;
+    const i32* bt_row = block_table + (unsigned long long)(u32)slot * max_pages_per_seq;
     float m_all = -1e38f, l_all = 0.0f, o_val = 0.0f;
     attn_paged_gqa_range_reduce(
         q_rot, kv_pages, bt_row, qo_off, hk, 0u, (u32)total_len,
@@ -374,7 +399,8 @@ void orbiq_paged_gqa_decode_splitk_f32(
     u32 n_q,
     u32 n_kv,
     u32 head_dim,
-    float attn_scale
+    float attn_scale,
+    const i32* __restrict__ slot_ids_or_null
 ) {
     const u32 hq = blockIdx.x;
     const u32 s  = blockIdx.y;
@@ -383,11 +409,21 @@ void orbiq_paged_gqa_decode_splitk_f32(
 
     const u32 tid = threadIdx.x;
     const u32 hk  = hq / (n_q / n_kv);
-    const i32 total_len = seq_lens[b];
     const unsigned long long qo_off = ((unsigned long long)b * n_q + hq) * head_dim;
     const unsigned long long sp_idx = ((unsigned long long)b * n_q + hq) * n_splits + s;
     const unsigned long long sp_o_off = sp_idx * head_dim;
 
+    const i32 slot = (slot_ids_or_null != nullptr) ? slot_ids_or_null[b] : (i32)b;
+    if (slot < 0) {
+        if (tid < head_dim) part_o[sp_o_off + tid] = 0.0f;
+        if (tid == 0u) {
+            part_ml[sp_idx * 2u + 0u] = -1e38f;
+            part_ml[sp_idx * 2u + 1u] = 0.0f;
+        }
+        return;
+    }
+
+    const i32 total_len = seq_lens[b];
     if (total_len <= 0) {
         if (tid < head_dim) part_o[sp_o_off + tid] = 0.0f;
         if (tid == 0u) {
@@ -415,7 +451,7 @@ void orbiq_paged_gqa_decode_splitk_f32(
     __shared__ float s_m[8];
     __shared__ float s_l[8];
 
-    const i32* bt_row = block_table + (unsigned long long)b * max_pages_per_seq;
+    const i32* bt_row = block_table + (unsigned long long)(u32)slot * max_pages_per_seq;
     float m_all = -1e38f, l_all = 0.0f, o_val = 0.0f;
     attn_paged_gqa_range_reduce(
         q_rot, kv_pages, bt_row, qo_off, hk, t_start, t_end,
@@ -442,13 +478,22 @@ void orbiq_paged_gqa_splitk_reduce_f32(
     u32 n_q,
     u32 head_dim,
     u32 q_row_stride,
-    i32 gate_mode
+    i32 gate_mode,
+    const i32* __restrict__ slot_ids_or_null
 ) {
     const u32 hq = blockIdx.x;
     const u32 b  = blockIdx.y;
     if (b >= batch || hq >= n_q || n_splits == 0u || n_splits > 32u || head_dim == 0u || head_dim > 256u) return;
 
     const u32 tid = threadIdx.x;
+    const i32 slot = (slot_ids_or_null != nullptr) ? slot_ids_or_null[b] : (i32)b;
+    if (slot < 0) {
+        if (tid < head_dim) {
+            const unsigned long long qo_off = ((unsigned long long)b * n_q + hq) * head_dim;
+            out_f32[qo_off + tid] = 0.0f;
+        }
+        return;
+    }
     __shared__ float s_m[32];
     __shared__ float s_l[32];
     __shared__ float s_a[32];

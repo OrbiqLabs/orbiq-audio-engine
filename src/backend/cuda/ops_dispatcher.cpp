@@ -387,17 +387,18 @@ orbiq_status_t CudaOpsDispatcher::mtp_unfolded_eh_cat(
     DevicePtr emb_table_f16, int32_t vocab_size, DevicePtr unseen_f32_or_null,
     DevicePtr enorm_w, DevicePtr hnorm_w, DevicePtr out_2d_f32,
     uint32_t rows, uint32_t dim, float eps, StreamHandle stream,
-    bool zero_centered, bool w_is_f32
+    bool zero_centered, bool w_is_f32, DevicePtr sem_slot_ids_or_null
 ) const {
     if (!ready_ || !h_f32 || !out_2d_f32) return ORBIQ_ERR_INVALID_ARG;
     if (rows == 0u || dim == 0u) return ORBIQ_OK;
     int32_t sem = is_sem ? 1 : 0;
     int32_t f32 = w_is_f32 ? 1 : 0;
     int32_t zc  = zero_centered ? 1 : 0;
-    void* args[15] = {
+    void* args[16] = {
         &h_f32, &code_ptr_or_null, &direct_code, &sem,
         &emb_table_f16, &vocab_size, &unseen_f32_or_null,
-        &enorm_w, &hnorm_w, &f32, &out_2d_f32, &rows, &dim, &eps, &zc
+        &enorm_w, &hnorm_w, &f32, &out_2d_f32, &rows, &dim, &eps, &zc,
+        &sem_slot_ids_or_null
     };
     return driver_->launch_kernel(fn_mtp_eh_cat_, rows, 1u, 1u, 128u, 1u, 1u, 0u, stream, args);
 }
@@ -427,14 +428,16 @@ orbiq_status_t CudaOpsDispatcher::partial_rope(
 orbiq_status_t CudaOpsDispatcher::router_softmax_topk(
     DevicePtr logits, DevicePtr d_topk_ids, DevicePtr d_topk_w,
     uint32_t batch, uint32_t num_experts, uint32_t top_k,
-    bool norm_topk_prob, StreamHandle stream
+    bool norm_topk_prob, StreamHandle stream, DevicePtr slot_ids_or_null
 ) const {
     if (!ready_ || !logits || !d_topk_ids || !d_topk_w || num_experts == 0u || top_k == 0u) {
         return ORBIQ_ERR_INVALID_ARG;
     }
     if (batch == 0u) return ORBIQ_OK;
     int32_t norm = norm_topk_prob ? 1 : 0;
-    void* args[7] = { &logits, &d_topk_ids, &d_topk_w, &batch, &num_experts, &top_k, &norm };
+    void* args[8] = {
+        &logits, &d_topk_ids, &d_topk_w, &batch, &num_experts, &top_k, &norm, &slot_ids_or_null
+    };
     return driver_->launch_kernel(fn_router_topk_, batch, 1u, 1u, 32u, 1u, 1u, 0u, stream, args);
 }
 
@@ -447,7 +450,7 @@ orbiq_status_t CudaOpsDispatcher::sample_semantic_ras_gpu(
     int32_t hist_len_scalar, uint32_t ring_cap, const RasSampleParams& params,
     DevicePtr d_rng_state, DevicePtr d_out_token,
     uint32_t batch, uint32_t vocab_slice, StreamHandle stream,
-    DevicePtr d_sample_params_or_null
+    DevicePtr d_sample_params_or_null, bool params_per_batch, DevicePtr slot_ids_or_null
 ) const {
     if (!ready_ || !logits || !d_out_token || vocab_slice == 0u) {
         return ORBIQ_ERR_INVALID_ARG;
@@ -468,13 +471,15 @@ orbiq_status_t CudaOpsDispatcher::sample_semantic_ras_gpu(
     float   ras_topp  = params.ras_top_p;
     int32_t eos_idx   = params.eos_index;
     int32_t upd_ring  = params.update_ring ? 1 : 0;
+    int32_t per_batch = params_per_batch ? 1 : 0;
 
-    void* args[23] = {
+    void* args[25] = {
         &logits, &d_history_ring, &d_hist_len_io, &hist_len_scalar, &ring_cap,
         &batch, &vs, &temp, &top_k, &top_p, &eps_cut,
         &rep_pen, &rep_win, &ras_win, &ras_max,
         &ras_temp, &ras_topk, &ras_topp, &eos_idx, &upd_ring,
-        &d_rng_state, &d_out_token, &d_sample_params_or_null
+        &d_rng_state, &d_out_token, &d_sample_params_or_null,
+        &per_batch, &slot_ids_or_null
     };
     return driver_->launch_kernel(fn_sample_ras_, batch, 1u, 1u, 256u, 1u, 1u, 0u, stream, args);
 }
@@ -619,12 +624,59 @@ orbiq_status_t CudaOpsDispatcher::deltanet_prefill_chunked(
 // 5. Paged GQA Decode & Causal FlashAttention Prefill
 // =============================================================================
 
+orbiq_status_t CudaOpsDispatcher::qknorm_rope_paged_append(
+    DevicePtr q_and_gate, DevicePtr k, DevicePtr v,
+    DevicePtr q_norm_w, DevicePtr k_norm_w,
+    DevicePtr kv_pages, DevicePtr block_table, uint32_t max_pages_per_seq,
+    DevicePtr seq_lens_or_null, uint32_t start_pos, DevicePtr q_rot_out,
+    uint32_t n_tokens, bool is_batched_decode, StreamHandle stream,
+    const AttentionConfig& cfg, DevicePtr slot_ids_or_null
+) const {
+    if (!ready_ || !q_and_gate || !k || !v || !kv_pages || !block_table || !q_rot_out) {
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+    if (cfg.n_q == 0u || cfg.n_kv == 0u || (cfg.n_q % cfg.n_kv) != 0u ||
+        cfg.head_dim == 0u || cfg.head_dim > 256u || cfg.page_size == 0u) {
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+    if (is_batched_decode && (!seq_lens_or_null || max_pages_per_seq == 0u)) {
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+    if (n_tokens == 0u) return ORBIQ_OK;
+
+    uint32_t page_size  = cfg.page_size;
+    uint32_t n_q        = cfg.n_q;
+    uint32_t n_kv       = cfg.n_kv;
+    uint32_t head_dim   = cfg.head_dim;
+    uint32_t rot_dim    = resolve_rot_dim(cfg);
+    uint32_t q_stride   = resolve_q_row_stride(cfg);
+    uint32_t kv_stride  = resolve_kv_row_stride(cfg);
+    float    rope_theta = cfg.rope_theta;
+    float    eps        = cfg.eps;
+    int32_t  gmode      = static_cast<int32_t>(cfg.gate_mode);
+    int32_t  il         = cfg.rotary_interleaved ? 1 : 0;
+    int32_t  zc         = cfg.zero_centered_qknorm ? 1 : 0;
+    int32_t  nw32       = cfg.qknorm_w_is_f32 ? 1 : 0;
+    int32_t  is_dec     = is_batched_decode ? 1 : 0;
+
+    void* a_prep[27] = {
+        &q_and_gate, &k, &v, &q_norm_w, &k_norm_w,
+        &kv_pages, &block_table, &seq_lens_or_null, &q_rot_out,
+        &n_tokens, &start_pos, &max_pages_per_seq, &page_size,
+        &n_q, &n_kv, &head_dim, &rot_dim,
+        &q_stride, &kv_stride, &rope_theta, &eps,
+        &gmode, &il, &zc, &nw32, &is_dec, &slot_ids_or_null
+    };
+    return driver_->launch_kernel(fn_attn_prep_append_, cfg.n_q + cfg.n_kv, n_tokens, 1u,
+                                  32u, 1u, 1u, 0u, stream, a_prep);
+}
+
 orbiq_status_t CudaOpsDispatcher::paged_gqa_decode(
     DevicePtr q_and_gate, DevicePtr k, DevicePtr v,
     DevicePtr q_norm_w, DevicePtr k_norm_w,
     DevicePtr kv_pages, DevicePtr block_table, uint32_t max_pages_per_seq,
     DevicePtr seq_lens, DevicePtr out, uint32_t batch,
-    StreamHandle stream, const AttentionConfig& cfg
+    StreamHandle stream, const AttentionConfig& cfg, DevicePtr slot_ids_or_null
 ) {
     if (!ready_ || !q_and_gate || !k || !v || !kv_pages || !block_table || !seq_lens || !out) {
         return ORBIQ_ERR_INVALID_ARG;
@@ -639,62 +691,47 @@ orbiq_status_t CudaOpsDispatcher::paged_gqa_decode(
     orbiq_status_t st = ensure_scratch(batch, ws_conv_dim_, ws_v_dim_, ws_n_v_, q_dim);
     if (st != ORBIQ_OK) return st;
 
-    uint32_t start_pos  = 0u;
+    DevicePtr q_rot = d_q_rot_;
+    st = qknorm_rope_paged_append(
+        q_and_gate, k, v, q_norm_w, k_norm_w, kv_pages, block_table,
+        max_pages_per_seq, seq_lens, 0u, q_rot, batch, true, stream, cfg, slot_ids_or_null);
+    if (st != ORBIQ_OK) return st;
+
     uint32_t page_size  = cfg.page_size;
     uint32_t n_q        = cfg.n_q;
     uint32_t n_kv       = cfg.n_kv;
     uint32_t head_dim   = cfg.head_dim;
-    uint32_t rot_dim    = resolve_rot_dim(cfg);
     uint32_t q_stride   = resolve_q_row_stride(cfg);
-    uint32_t kv_stride  = resolve_kv_row_stride(cfg);
-    float    rope_theta = cfg.rope_theta;
-    float    eps        = cfg.eps;
     int32_t  gmode      = static_cast<int32_t>(cfg.gate_mode);
-    int32_t  il         = cfg.rotary_interleaved ? 1 : 0;
-    int32_t  zc         = cfg.zero_centered_qknorm ? 1 : 0;
-    int32_t  nw32       = cfg.qknorm_w_is_f32 ? 1 : 0;
-    int32_t  is_dec     = 1;
-    DevicePtr q_rot     = d_q_rot_;
-
-    void* a_prep[26] = {
-        &q_and_gate, &k, &v, &q_norm_w, &k_norm_w,
-        &kv_pages, &block_table, &seq_lens, &q_rot,
-        &batch, &start_pos, &max_pages_per_seq, &page_size,
-        &n_q, &n_kv, &head_dim, &rot_dim,
-        &q_stride, &kv_stride, &rope_theta, &eps,
-        &gmode, &il, &zc, &nw32, &is_dec
-    };
-    st = driver_->launch_kernel(fn_attn_prep_append_, cfg.n_q + cfg.n_kv, batch, 1u,
-                                32u, 1u, 1u, 0u, stream, a_prep);
-    if (st != ORBIQ_OK) return st;
-
-    float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
-    const uint32_t n_splits = (batch == 1u) ? kAttnDecodeSplits
-                            : ((batch == 2u) ? 4u : ((batch <= 4u) ? 2u : 1u));
-    if (n_splits > 1u) {
+    float    attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+    const uint32_t n_splits = !cfg.allow_splitk ? 1u
+                            : ((batch == 1u) ? kAttnDecodeSplits
+                               : ((batch == 2u) ? 4u : ((batch <= 4u) ? 2u : 1u)));
+    if (n_splits > 1u && (batch * n_splits) <= kAttnDecodeSplits) {
         uint32_t  ns  = n_splits;
         DevicePtr po  = d_splitk_o_;
         DevicePtr pml = d_splitk_ml_;
-        void* a_sk[14] = {
+        void* a_sk[15] = {
             &q_rot, &kv_pages, &block_table, &seq_lens, &po, &pml,
-            &batch, &ns, &max_pages_per_seq, &page_size, &n_q, &n_kv, &head_dim, &attn_scale
+            &batch, &ns, &max_pages_per_seq, &page_size, &n_q, &n_kv, &head_dim,
+            &attn_scale, &slot_ids_or_null
         };
         st = driver_->launch_kernel(fn_attn_paged_dec_splitk_, cfg.n_q, n_splits, batch,
                                     256u, 1u, 1u, 0u, stream, a_sk);
         if (st != ORBIQ_OK) return st;
 
-        void* a_red[10] = {
+        void* a_red[11] = {
             &po, &pml, &q_and_gate, &out,
-            &batch, &ns, &n_q, &head_dim, &q_stride, &gmode
+            &batch, &ns, &n_q, &head_dim, &q_stride, &gmode, &slot_ids_or_null
         };
         return driver_->launch_kernel(fn_attn_paged_dec_reduce_, cfg.n_q, batch, 1u,
                                       256u, 1u, 1u, 0u, stream, a_red);
     }
 
-    void* a_dec[15] = {
+    void* a_dec[16] = {
         &q_rot, &q_and_gate, &kv_pages, &block_table, &seq_lens, &out,
         &batch, &max_pages_per_seq, &page_size, &n_q, &n_kv, &head_dim,
-        &q_stride, &attn_scale, &gmode
+        &q_stride, &attn_scale, &gmode, &slot_ids_or_null
     };
     return driver_->launch_kernel(fn_attn_paged_dec_, cfg.n_q, batch, 1u,
                                   256u, 1u, 1u, 0u, stream, a_dec);
@@ -721,23 +758,14 @@ orbiq_status_t CudaOpsDispatcher::causal_flash_attn_prefill(
     orbiq_status_t st = ensure_scratch(cap, ws_conv_dim_, ws_v_dim_, ws_n_v_, q_dim);
     if (st != ORBIQ_OK) return st;
 
-    uint32_t max_pages  = 0u;
     uint32_t page_size  = cfg.page_size;
     uint32_t n_q        = cfg.n_q;
     uint32_t n_kv       = cfg.n_kv;
     uint32_t head_dim   = cfg.head_dim;
-    uint32_t rot_dim    = resolve_rot_dim(cfg);
     uint32_t q_stride   = resolve_q_row_stride(cfg);
     uint32_t kv_stride  = resolve_kv_row_stride(cfg);
-    float    rope_theta = cfg.rope_theta;
-    float    eps        = cfg.eps;
     float    attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
     int32_t  gmode      = static_cast<int32_t>(cfg.gate_mode);
-    int32_t  il         = cfg.rotary_interleaved ? 1 : 0;
-    int32_t  zc         = cfg.zero_centered_qknorm ? 1 : 0;
-    int32_t  nw32       = cfg.qknorm_w_is_f32 ? 1 : 0;
-    int32_t  is_dec     = 0;
-    DevicePtr null_sl   = 0ULL;
 
     for (uint32_t off = 0u; off < seq_len; off += kChunkCap) {
         uint32_t chunk = std::min<uint32_t>(kChunkCap, seq_len - off);
@@ -748,16 +776,9 @@ orbiq_status_t CudaOpsDispatcher::causal_flash_attn_prefill(
         DevicePtr out_c = out        + static_cast<size_t>(off) * q_dim * sizeof(float);
         DevicePtr q_rot = d_q_rot_;
 
-        void* a_prep[26] = {
-            &qg_c, &k_c, &v_c, &q_norm_w, &k_norm_w,
-            &kv_pages, &block_table, &null_sl, &q_rot,
-            &chunk, &cur_start, &max_pages, &page_size,
-            &n_q, &n_kv, &head_dim, &rot_dim,
-            &q_stride, &kv_stride, &rope_theta, &eps,
-            &gmode, &il, &zc, &nw32, &is_dec
-        };
-        st = driver_->launch_kernel(fn_attn_prep_append_, cfg.n_q + cfg.n_kv, chunk, 1u,
-                                    32u, 1u, 1u, 0u, stream, a_prep);
+        st = qknorm_rope_paged_append(
+            qg_c, k_c, v_c, q_norm_w, k_norm_w, kv_pages, block_table,
+            0u, 0ULL, cur_start, q_rot, chunk, false, stream, cfg, 0ULL);
         if (st != ORBIQ_OK) return st;
 
         void* a_pf[14] = {

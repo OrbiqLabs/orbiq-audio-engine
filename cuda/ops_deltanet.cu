@@ -22,7 +22,12 @@ void orbiq_gdn_conv1d_step_f32(
     const u32 b = blockIdx.y;
     if (b >= batch || c >= conv_dim) return;
 
-    const u32 slot = (slot_ids_or_null != nullptr) ? (u32)slot_ids_or_null[b] : b;
+    const i32 slot_i = (slot_ids_or_null != nullptr) ? slot_ids_or_null[b] : (i32)b;
+    if (slot_i < 0) {
+        qkv_conv_out[(unsigned long long)b * conv_dim + c] = 0.0f;
+        return;
+    }
+    const u32 slot = (u32)slot_i;
     float* st = conv_state_io + ((unsigned long long)slot * conv_dim + c) * 3u;
     const u32 w_base = c * 4u;
     const float w0 = read_weight_f32(conv_w, w_base + 0u, conv_w_is_f32);
@@ -116,6 +121,15 @@ void orbiq_gdn_step_fused_f32(
     const u32 tid  = threadIdx.x;
     const u32 sub  = tid >> 7u;      // 0..3: partition of d_h rows
     const u32 j    = tid & 127u;     // 0..127: coalesced column index
+    const i32 slot_i = (slot_ids_or_null != nullptr) ? slot_ids_or_null[bi] : (i32)bi;
+    if (slot_i < 0) {
+        if (sub == 0u && j < d_h) {
+            const unsigned long long out_off = ((unsigned long long)bi * n_v + hv) * d_h + j;
+            out_f32[out_off] = 0.0f;
+        }
+        return;
+    }
+    const u32 slot = (u32)slot_i;
     const u32 wid  = tid >> 5u;      // 0..15 (sub==0 uses warps 0..3)
     const u32 lane = tid & 31u;
     const u32 hk   = hv / (n_v / n_k);
@@ -166,7 +180,6 @@ void orbiq_gdn_step_fused_f32(
     const float alpha = expf(-expf(a_log) * sp);
     const float beta  = 1.0f / (1.0f + expf(-b_in[(unsigned long long)bi * n_v + hv]));
 
-    const u32 slot = (slot_ids_or_null != nullptr) ? (u32)slot_ids_or_null[bi] : bi;
     float* sh = ssm_state_io + (((unsigned long long)slot * n_v + hv) * d_h) * d_h;
 
     // 1-pass DRAM read of SSM state: cache 32 elements/thread in registers,

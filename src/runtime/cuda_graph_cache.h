@@ -9,6 +9,7 @@
 #include <array>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 #include <unordered_map>
 
@@ -73,6 +74,7 @@ public:
     cuda::DevicePtr device_slot_ids() const noexcept;
     cuda::DevicePtr device_seq_lens() const noexcept;
     cuda::DevicePtr device_positions() const noexcept;
+    cuda::DevicePtr device_active_batch() const noexcept;
     cuda::DevicePtr device_sample_params() const noexcept;
 
     // Async H2D update of device step scalars on `stream` (event-fenced pinned ring, zero host sync unless wrapping).
@@ -87,6 +89,29 @@ public:
         const cuda::DeviceSampleParams& params,
         cuda::StreamHandle              stream
     );
+
+    // Async H2D update of per-lane `DeviceSampleParams[count]` (`count <= kMaxBucketBatch`)
+    // for batched `{1, 2, 4, 8}` bucket graph capture/replay via the event-fenced pinned ring.
+    orbiq_status_t update_sample_params_batch_async(
+        const cuda::DeviceSampleParams* params,
+        uint32_t                        count,
+        cuda::StreamHandle              stream
+    );
+
+    orbiq_status_t update_sample_params_batch_async(
+        std::span<const cuda::DeviceSampleParams> params,
+        cuda::StreamHandle                        stream
+    ) {
+        return update_sample_params_batch_async(
+            params.data(), static_cast<uint32_t>(params.size()), stream);
+    }
+
+    orbiq_status_t upload_scalars_async(
+        const GraphStepScalars& scalars,
+        cuda::StreamHandle      stream
+    ) {
+        return update_step_scalars_async(scalars, stream);
+    }
 
     bool has_graph(GraphCacheKey key) const noexcept;
 
@@ -111,8 +136,8 @@ private:
     std::array<cuda::CudaEvent, kScalarRingSlots> scalar_ring_events_{};
     std::array<bool, kScalarRingSlots>            scalar_ring_used_{};
 
-    cuda::DeviceBuffer      d_sample_params_;
-    cuda::PinnedBuffer      h_sample_params_pinned_; // kScalarRingSlots * sizeof(DeviceSampleParams)
+    cuda::DeviceBuffer      d_sample_params_;        // [kMaxBucketBatch] DeviceSampleParams
+    cuda::PinnedBuffer      h_sample_params_pinned_; // kScalarRingSlots * kMaxBucketBatch * sizeof(DeviceSampleParams)
     uint32_t                sample_ring_cursor_ = 0u;
     std::array<cuda::CudaEvent, kScalarRingSlots> sample_ring_events_{};
     std::array<bool, kScalarRingSlots>            sample_ring_used_{};
