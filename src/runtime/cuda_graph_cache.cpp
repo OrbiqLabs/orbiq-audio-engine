@@ -43,7 +43,9 @@ orbiq_status_t CudaGraphCache::init(const cuda::CudaDriver& driver, std::string*
     scalar_ring_cursor_ = 0u;
     scalar_ring_used_.fill(false);
 
-    st = d_sample_params_.allocate(driver, sizeof(cuda::DeviceSampleParams));
+    constexpr size_t kParamsEntryBytes =
+        static_cast<size_t>(GraphStepScalars::kMaxBucketBatch) * sizeof(cuda::DeviceSampleParams);
+    st = d_sample_params_.allocate(driver, kParamsEntryBytes);
     if (st != ORBIQ_OK) {
         if (err_out) *err_out = "CudaGraphCache: failed allocating device sample params";
         shutdown();
@@ -55,8 +57,7 @@ orbiq_status_t CudaGraphCache::init(const cuda::CudaDriver& driver, std::string*
         return st;
     }
 
-    const size_t sp_ring_bytes =
-        static_cast<size_t>(kScalarRingSlots) * sizeof(cuda::DeviceSampleParams);
+    const size_t sp_ring_bytes = static_cast<size_t>(kScalarRingSlots) * kParamsEntryBytes;
     st = h_sample_params_pinned_.allocate(driver, sp_ring_bytes, cuda::kCuMemHostAllocPortable);
     if (st != ORBIQ_OK) {
         if (err_out) *err_out = "CudaGraphCache: failed allocating pinned host sample params ring";
@@ -126,62 +127,94 @@ cuda::DevicePtr CudaGraphCache::device_positions() const noexcept {
     return initialized_ ? (d_scalars_.ptr() + offsetof(GraphStepScalars, positions)) : 0ULL;
 }
 
+cuda::DevicePtr CudaGraphCache::device_active_batch() const noexcept {
+    return initialized_ ? (d_scalars_.ptr() + offsetof(GraphStepScalars, active_batch)) : 0ULL;
+}
+
 cuda::DevicePtr CudaGraphCache::device_sample_params() const noexcept {
     return initialized_ ? d_sample_params_.ptr() : 0ULL;
 }
+
+namespace {
+
+template <size_t N>
+orbiq_status_t upload_ring_slot_async(
+    const cuda::CudaDriver&        driver,
+    cuda::DevicePtr                dst_dev,
+    void*                          ring_host_base,
+    size_t                         entry_stride_bytes,
+    const void*                    src_host,
+    size_t                         copy_bytes,
+    size_t                         zero_tail_bytes,
+    uint32_t&                      cursor,
+    std::array<cuda::CudaEvent, N>& events,
+    std::array<bool, N>&           used,
+    cuda::StreamHandle             stream
+) {
+    const uint32_t slot = cursor++ % static_cast<uint32_t>(N);
+    if (used[slot] && events[slot].valid()) {
+        const orbiq_status_t wst = events[slot].synchronize();
+        if (wst != ORBIQ_OK) return wst;
+        used[slot] = false;
+    }
+    uint8_t* h_slot =
+        static_cast<uint8_t*>(ring_host_base) + static_cast<size_t>(slot) * entry_stride_bytes;
+    if (copy_bytes > 0u && src_host != nullptr) {
+        std::memcpy(h_slot, src_host, copy_bytes);
+    }
+    if (zero_tail_bytes > 0u) {
+        std::memset(h_slot + copy_bytes, 0, zero_tail_bytes);
+    }
+    const size_t xfer_bytes = copy_bytes + zero_tail_bytes;
+    if (stream) {
+        orbiq_status_t st = driver.memcpy_htod_async(dst_dev, h_slot, xfer_bytes, stream);
+        if (st != ORBIQ_OK) return st;
+        st = events[slot].record(stream);
+        if (st != ORBIQ_OK) return st;
+        used[slot] = true;
+        return ORBIQ_OK;
+    }
+    return driver.memcpy_htod(dst_dev, h_slot, xfer_bytes);
+}
+
+} // namespace
 
 orbiq_status_t CudaGraphCache::update_step_scalars_async(
     const GraphStepScalars& scalars,
     cuda::StreamHandle      stream
 ) {
     if (!initialized_) return ORBIQ_ERR_INVALID_ARG;
-    const uint32_t slot = scalar_ring_cursor_++ % kScalarRingSlots;
-    if (scalar_ring_used_[slot] && scalar_ring_events_[slot].valid()) {
-        const orbiq_status_t wst = scalar_ring_events_[slot].synchronize();
-        if (wst != ORBIQ_OK) return wst;
-        scalar_ring_used_[slot] = false;
-    }
-    uint8_t* h_slot =
-        static_cast<uint8_t*>(h_scalars_pinned_.host_ptr()) +
-        static_cast<size_t>(slot) * sizeof(GraphStepScalars);
-    std::memcpy(h_slot, &scalars, sizeof(GraphStepScalars));
-    if (stream) {
-        orbiq_status_t st = driver_->memcpy_htod_async(
-            d_scalars_.ptr(), h_slot, sizeof(GraphStepScalars), stream);
-        if (st != ORBIQ_OK) return st;
-        st = scalar_ring_events_[slot].record(stream);
-        if (st != ORBIQ_OK) return st;
-        scalar_ring_used_[slot] = true;
-        return ORBIQ_OK;
-    }
-    return driver_->memcpy_htod(d_scalars_.ptr(), h_slot, sizeof(GraphStepScalars));
+    return upload_ring_slot_async(
+        *driver_, d_scalars_.ptr(), h_scalars_pinned_.host_ptr(), sizeof(GraphStepScalars),
+        &scalars, sizeof(GraphStepScalars), 0u,
+        scalar_ring_cursor_, scalar_ring_events_, scalar_ring_used_, stream);
 }
 
 orbiq_status_t CudaGraphCache::update_sample_params_async(
     const cuda::DeviceSampleParams& params,
     cuda::StreamHandle              stream
 ) {
-    if (!initialized_) return ORBIQ_ERR_INVALID_ARG;
-    const uint32_t slot = sample_ring_cursor_++ % kScalarRingSlots;
-    if (sample_ring_used_[slot] && sample_ring_events_[slot].valid()) {
-        const orbiq_status_t wst = sample_ring_events_[slot].synchronize();
-        if (wst != ORBIQ_OK) return wst;
-        sample_ring_used_[slot] = false;
+    return update_sample_params_batch_async(&params, 1u, stream);
+}
+
+orbiq_status_t CudaGraphCache::update_sample_params_batch_async(
+    const cuda::DeviceSampleParams* params,
+    uint32_t                        count,
+    cuda::StreamHandle              stream
+) {
+    if (!initialized_ || count > GraphStepScalars::kMaxBucketBatch ||
+        (count > 0u && params == nullptr)) {
+        return ORBIQ_ERR_INVALID_ARG;
     }
-    uint8_t* h_slot =
-        static_cast<uint8_t*>(h_sample_params_pinned_.host_ptr()) +
-        static_cast<size_t>(slot) * sizeof(cuda::DeviceSampleParams);
-    std::memcpy(h_slot, &params, sizeof(cuda::DeviceSampleParams));
-    if (stream) {
-        orbiq_status_t st = driver_->memcpy_htod_async(
-            d_sample_params_.ptr(), h_slot, sizeof(cuda::DeviceSampleParams), stream);
-        if (st != ORBIQ_OK) return st;
-        st = sample_ring_events_[slot].record(stream);
-        if (st != ORBIQ_OK) return st;
-        sample_ring_used_[slot] = true;
-        return ORBIQ_OK;
-    }
-    return driver_->memcpy_htod(d_sample_params_.ptr(), h_slot, sizeof(cuda::DeviceSampleParams));
+    if (count == 0u) return ORBIQ_OK;
+    constexpr size_t kEntryBytes =
+        static_cast<size_t>(GraphStepScalars::kMaxBucketBatch) * sizeof(cuda::DeviceSampleParams);
+    const size_t copy_bytes = static_cast<size_t>(count) * sizeof(cuda::DeviceSampleParams);
+    const size_t tail_bytes = (count == 1u) ? 0u : (kEntryBytes - copy_bytes);
+    return upload_ring_slot_async(
+        *driver_, d_sample_params_.ptr(), h_sample_params_pinned_.host_ptr(), kEntryBytes,
+        params, copy_bytes, tail_bytes,
+        sample_ring_cursor_, sample_ring_events_, sample_ring_used_, stream);
 }
 
 bool CudaGraphCache::has_graph(GraphCacheKey key) const noexcept {

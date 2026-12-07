@@ -59,6 +59,8 @@ orbiq_status_t run_moe_block(
     Drama3ExecContext& ctx,
     uint32_t           L,
     uint32_t           B,
+    cuda::DevicePtr    d_slot_ids_or_null,
+    bool               is_decode_step,
     cuda::StreamHandle stream,
     std::string*       err_out
 ) {
@@ -88,7 +90,7 @@ orbiq_status_t run_moe_block(
     if (ly.has_routed_moe) {
         if ((st = dispatch_linear(ctx.codec, ly.moe_router, ws.d_h_norm, ws.d_router_logits, B, stream, err_out)) != ORBIQ_OK ||
             (st = ctx.ops.router_softmax_topk(ws.d_router_logits, ws.d_topk_ids, ws.d_topk_w,
-                                              B, E, K, cfg.norm_topk_prob, stream)) != ORBIQ_OK) {
+                                              B, E, K, cfg.norm_topk_prob, stream, d_slot_ids_or_null)) != ORBIQ_OK) {
             return st;
         }
     }
@@ -104,8 +106,8 @@ orbiq_status_t run_moe_block(
     if (ly.has_routed_moe && !ctx.all_experts_resident) {
         if (ctx.uva_zero_sync_mode) {
             const size_t ids_bytes = static_cast<size_t>(B) * K * sizeof(int32_t);
-            const cuda::DevicePtr log_dst = (B == 1u)
-                ? (ws.d_step_topk_log + static_cast<size_t>(L) * K * sizeof(int32_t))
+            const cuda::DevicePtr log_dst = is_decode_step
+                ? (ws.d_step_topk_log + static_cast<size_t>(L) * B * K * sizeof(int32_t))
                 : (ws.d_prefill_topk_log + static_cast<size_t>(L) * B * K * sizeof(int32_t));
             st = ctx.driver.memcpy_dtod_async(log_dst, ws.d_topk_ids, ids_bytes, stream);
             if (st != ORBIQ_OK) return st;
@@ -223,6 +225,12 @@ void Drama3Workspace::reset() noexcept {
     h_prefill_topk_pinned.free();
     h_sem_token_pinned.free();
     h_mtp_codes_pinned.free();
+    h_slot_ids_pinned.free();
+    h_decode_seq_lens_pinned.free();
+    h_mtp_seq_lens_pinned.free();
+    h_mtp_sample_slot_ids_pinned.free();
+    h_sem_params_pinned.free();
+    h_mtp_params_pinned.free();
     slab.free();
     h_in_rows.clear();
     h_unseen_rows.clear();
@@ -230,25 +238,43 @@ void Drama3Workspace::reset() noexcept {
     h_mtp_codes_stage.clear();
     scratch_req_experts.clear();
     max_chunk          = 0u;
+    max_batch          = 0u;
     H                  = 0u;
     K_topk             = 0u;
+    res_vocab_cap      = 0u;
     mtp_emb_cap        = 0u;
     mtp_host_emb_slots = 0u;
     mtp_code_stride    = 0u;
+
+    d_h = d_h_norm = d_h_final = d_last_h_final = d_tmp_h = 0ULL;
+    d_qkv = d_z = d_k = d_v = d_a = d_b = d_attn_out = 0ULL;
+    d_router_logits = d_topk_ids = d_topk_w = 0ULL;
+    d_shared_g = d_shared_u = d_shared_act = 0ULL;
+    d_moe_x_f32 = d_moe_x_i8 = d_moe_x_sc = d_moe_x_sum = 0ULL;
+    d_moe_h_f32 = d_moe_h_data = d_moe_h_sc = d_moe_h_sum = 0ULL;
+    d_mtp_eh_cat = d_mtp_h_a = d_mtp_h_b = d_mtp_unseen = d_mtp_emb_rows = 0ULL;
+    d_mtp_g = d_mtp_u = d_mtp_act = 0ULL;
+    d_sem_logits = d_mtp_logits = d_mtp_codes = d_sem_token = 0ULL;
+    d_ras_ring = d_ras_hist_len = d_sem_rng = d_mtp_rng = 0ULL;
+    d_slot_id_buf = d_slot_ids = d_decode_seq_lens = d_mtp_seq_lens = 0ULL;
+    d_mtp_sample_slot_ids = d_sem_params = d_mtp_params = 0ULL;
+    d_step_topk_log = d_prefill_topk_log = 0ULL;
 }
 
 orbiq_status_t Drama3Workspace::init(
     const cuda::CudaDriver& driver,
     const Drama3Config&     cfg,
     uint32_t                chunk_cap,
-    std::string*            err_out
+    std::string*            err_out,
+    uint32_t                max_batch_size
 ) {
     reset();
-    if (!driver.is_open() || chunk_cap == 0u) {
+    if (!driver.is_open() || chunk_cap == 0u || max_batch_size == 0u) {
         set_err(err_out, "Drama3Workspace::init invalid arguments");
         return ORBIQ_ERR_INVALID_ARG;
     }
     max_chunk = chunk_cap;
+    max_batch = max_batch_size;
     H         = cfg.hidden_size;
     K_topk    = std::max<uint32_t>(cfg.top_k, 1u);
 
@@ -270,16 +296,19 @@ orbiq_status_t Drama3Workspace::init(
     const uint32_t E           = std::max<uint32_t>(cfg.num_experts, 1u);
     const uint32_t sem_rows    = cfg.semantic_head_rows();
     const uint32_t res_vocab   = std::max<uint32_t>(cfg.mtp.residual_vocab_size, 1024u);
+    res_vocab_cap              = res_vocab;
     const uint32_t n_b256_h    = std::max<uint32_t>(1u, H / 256u);
     const uint32_t n_b256_m    = std::max<uint32_t>(1u, moe_inter / 256u);
-    const size_t   B           = static_cast<size_t>(chunk_cap);
-    const size_t   BK          = B * K_topk;
+    const size_t   B_act       = static_cast<size_t>(std::max(chunk_cap, max_batch_size));
+    const size_t   B_pf        = static_cast<size_t>(chunk_cap);
+    const size_t   MB          = static_cast<size_t>(max_batch_size);
+    const size_t   BK          = B_act * K_topk;
     const uint32_t n_sh_cfg    = std::max<uint32_t>(cfg.mtp.shared_enrichment_layers, 4u);
     const uint32_t n_res_cfg   = std::max<uint32_t>(cfg.mtp.residual_layers, 12u);
-    const uint32_t emb_cap     = std::max<uint32_t>(chunk_cap, 16u);
+    const uint32_t emb_cap     = std::max<uint32_t>({chunk_cap, max_batch_size, 16u});
     const uint32_t host_slots  = std::max<uint32_t>(n_sh_cfg + 1u, 5u);
     const uint32_t code_stride = emb_cap;
-    const size_t   codes_elems = std::max<size_t>(16u, static_cast<size_t>(1u + n_res_cfg) * code_stride);
+    const size_t   codes_elems = std::max<size_t>(16u * MB, static_cast<size_t>(2u + n_res_cfg) * code_stride);
 
     mtp_emb_cap        = emb_cap;
     mtp_host_emb_slots = host_slots;
@@ -292,59 +321,65 @@ orbiq_status_t Drama3Workspace::init(
         return off;
     };
 
-    const size_t off_h          = add_sz(B * H * 4u);
-    const size_t off_h_norm     = add_sz(B * H * 4u);
-    const size_t off_h_final    = add_sz(B * H * 4u);
-    const size_t off_last_hf    = add_sz(static_cast<size_t>(H) * 4u);
-    const size_t off_tmp_h      = add_sz(B * H * 4u);
+    const size_t off_h          = add_sz(B_act * H * 4u);
+    const size_t off_h_norm     = add_sz(B_act * H * 4u);
+    const size_t off_h_final    = add_sz(B_act * H * 4u);
+    const size_t off_last_hf    = add_sz(MB * H * 4u);
+    const size_t off_tmp_h      = add_sz(B_act * H * 4u);
 
-    const size_t off_qkv        = add_sz(B * max_qkv_dim * 4u);
-    const size_t off_z          = add_sz(B * max_y_dim * 4u);
-    const size_t off_k          = add_sz(B * max_kv_dim * 4u);
-    const size_t off_v          = add_sz(B * max_kv_dim * 4u);
-    const size_t off_a          = add_sz(B * n_v * 4u);
-    const size_t off_b          = add_sz(B * n_v * 4u);
-    const size_t off_attn_out   = add_sz(B * max_y_dim * 4u);
+    const size_t off_qkv        = add_sz(B_act * max_qkv_dim * 4u);
+    const size_t off_z          = add_sz(B_act * max_y_dim * 4u);
+    const size_t off_k          = add_sz(B_act * max_kv_dim * 4u);
+    const size_t off_v          = add_sz(B_act * max_kv_dim * 4u);
+    const size_t off_a          = add_sz(B_act * n_v * 4u);
+    const size_t off_b          = add_sz(B_act * n_v * 4u);
+    const size_t off_attn_out   = add_sz(B_act * max_y_dim * 4u);
 
-    const size_t off_rlog       = add_sz(B * E * 4u);
+    const size_t off_rlog       = add_sz(B_act * E * 4u);
     const size_t off_tids       = add_sz(BK * 4u);
     const size_t off_tw         = add_sz(BK * 4u);
 
-    const size_t off_sh_g       = add_sz(B * sh_inter * 4u);
-    const size_t off_sh_u       = add_sz(B * sh_inter * 4u);
-    const size_t off_sh_a       = add_sz(B * sh_inter * 4u);
+    const size_t off_sh_g       = add_sz(B_act * sh_inter * 4u);
+    const size_t off_sh_u       = add_sz(B_act * sh_inter * 4u);
+    const size_t off_sh_a       = add_sz(B_act * sh_inter * 4u);
 
-    const size_t off_mx_f32     = add_sz(B * H * 4u);
-    const size_t off_mx_i8      = add_sz(B * H);
-    const size_t off_mx_sc      = add_sz(B * n_b256_h * 4u);
-    const size_t off_mx_sum     = add_sz(B * n_b256_h * 4u);
+    const size_t off_mx_f32     = add_sz(B_act * H * 4u);
+    const size_t off_mx_i8      = add_sz(B_act * H);
+    const size_t off_mx_sc      = add_sz(B_act * n_b256_h * 4u);
+    const size_t off_mx_sum     = add_sz(B_act * n_b256_h * 4u);
     const size_t off_mh_f32     = add_sz(BK * moe_inter * 4u);
     const size_t off_mh_data    = add_sz(BK * moe_inter * 4u);
     const size_t off_mh_sc      = add_sz(BK * n_b256_m * 4u);
     const size_t off_mh_sum     = add_sz(BK * n_b256_m * 4u);
 
-    const size_t off_mtp_eh     = add_sz(B * 2u * H * 4u);
-    const size_t off_mtp_ha     = add_sz(B * H * 4u);
-    const size_t off_mtp_hb     = add_sz(B * H * 4u);
-    const size_t off_mtp_un     = add_sz(B * H * 4u);
+    const size_t off_mtp_eh     = add_sz(B_act * 2u * H * 4u);
+    const size_t off_mtp_ha     = add_sz(B_act * H * 4u);
+    const size_t off_mtp_hb     = add_sz(B_act * H * 4u);
+    const size_t off_mtp_un     = add_sz(B_act * H * 4u);
     const size_t off_mtp_emb    = add_sz(static_cast<size_t>(host_slots) * emb_cap * H * 2u);
-    const size_t off_mtp_g      = add_sz(B * mtp_inter * 4u);
-    const size_t off_mtp_u      = add_sz(B * mtp_inter * 4u);
-    const size_t off_mtp_a      = add_sz(B * mtp_inter * 4u);
+    const size_t off_mtp_g      = add_sz(B_act * mtp_inter * 4u);
+    const size_t off_mtp_u      = add_sz(B_act * mtp_inter * 4u);
+    const size_t off_mtp_a      = add_sz(B_act * mtp_inter * 4u);
 
-    const size_t off_sem_log    = add_sz(static_cast<size_t>(sem_rows) * 4u);
-    const size_t off_mtp_log    = add_sz(static_cast<size_t>(res_vocab) * 4u);
-    const size_t off_mtp_codes  = add_sz(codes_elems * 4u);
-    const size_t off_sem_tok    = add_sz(4u);
-    const size_t off_ras_ring   = add_sz(64u * 4u);
-    const size_t off_ras_len    = add_sz(4u);
-    const size_t off_sem_rng    = add_sz(8u);
-    const size_t off_mtp_rng    = add_sz(8u);
-    const size_t off_slot_id    = add_sz(4u);
-    const size_t step_log_elems    = static_cast<size_t>(std::max<uint32_t>(cfg.num_layers, 1u)) * K_topk;
-    const size_t prefill_log_elems = step_log_elems * B;
-    const size_t off_step_topk     = add_sz(step_log_elems * sizeof(int32_t));
-    const size_t off_prefill_topk  = add_sz(prefill_log_elems * sizeof(int32_t));
+    const size_t off_sem_log         = add_sz(MB * sem_rows * 4u);
+    const size_t off_mtp_log         = add_sz(MB * res_vocab * 4u);
+    const size_t off_mtp_codes       = add_sz(codes_elems * 4u);
+    const size_t off_sem_tok         = add_sz(MB * 4u);
+    const size_t off_ras_ring        = add_sz(MB * 64u * 4u);
+    const size_t off_ras_len         = add_sz(MB * 4u);
+    const size_t off_sem_rng         = add_sz(MB * 8u);
+    const size_t off_mtp_rng         = add_sz(MB * 8u);
+    const size_t off_slot_id         = add_sz(MB * 4u);
+    const size_t off_dec_sl          = add_sz(MB * 4u);
+    const size_t off_mtp_sl          = add_sz(MB * 4u);
+    const size_t off_mtp_samp_slots  = add_sz(MB * 4u);
+    const size_t off_sem_params      = add_sz(MB * sizeof(cuda::DeviceSampleParams));
+    const size_t off_mtp_params      = add_sz(MB * sizeof(cuda::DeviceSampleParams));
+    const size_t layer_topk_elems    = static_cast<size_t>(std::max<uint32_t>(cfg.num_layers, 1u)) * K_topk;
+    const size_t step_log_elems      = layer_topk_elems * MB;
+    const size_t prefill_log_elems   = layer_topk_elems * B_pf;
+    const size_t off_step_topk       = add_sz(step_log_elems * sizeof(int32_t));
+    const size_t off_prefill_topk    = add_sz(prefill_log_elems * sizeof(int32_t));
 
     orbiq_status_t st = slab.allocate(driver, total);
     if (st != ORBIQ_OK) {
@@ -394,31 +429,44 @@ orbiq_status_t Drama3Workspace::init(
     d_mtp_u         = base + off_mtp_u;
     d_mtp_act       = base + off_mtp_a;
 
-    d_sem_logits    = base + off_sem_log;
-    d_mtp_logits    = base + off_mtp_log;
-    d_mtp_codes     = base + off_mtp_codes;
-    d_sem_token     = base + off_sem_tok;
-    d_ras_ring      = base + off_ras_ring;
-    d_ras_hist_len  = base + off_ras_len;
-    d_sem_rng          = base + off_sem_rng;
-    d_mtp_rng          = base + off_mtp_rng;
-    d_slot_id_buf      = base + off_slot_id;
-    d_step_topk_log    = base + off_step_topk;
-    d_prefill_topk_log = base + off_prefill_topk;
+    d_sem_logits          = base + off_sem_log;
+    d_mtp_logits          = base + off_mtp_log;
+    d_mtp_codes           = base + off_mtp_codes;
+    d_sem_token           = base + off_sem_tok;
+    d_ras_ring            = base + off_ras_ring;
+    d_ras_hist_len        = base + off_ras_len;
+    d_sem_rng             = base + off_sem_rng;
+    d_mtp_rng             = base + off_mtp_rng;
+    d_slot_id_buf         = base + off_slot_id;
+    d_slot_ids            = d_slot_id_buf;
+    d_decode_seq_lens     = base + off_dec_sl;
+    d_mtp_seq_lens        = base + off_mtp_sl;
+    d_mtp_sample_slot_ids = base + off_mtp_samp_slots;
+    d_sem_params          = base + off_sem_params;
+    d_mtp_params          = base + off_mtp_params;
+    d_step_topk_log       = base + off_step_topk;
+    d_prefill_topk_log    = base + off_prefill_topk;
 
+    const size_t pinned_mtp_codes_elems = std::max<size_t>(16u * MB, static_cast<size_t>(2u + n_res_cfg) * MB);
     if ((st = h_topk_ids_pinned.allocate(driver, BK * sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
         (st = h_step_topk_pinned.allocate(driver, step_log_elems * sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
         (st = h_prefill_topk_pinned.allocate(driver, prefill_log_elems * sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
-        (st = h_sem_token_pinned.allocate(driver, sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
-        (st = h_mtp_codes_pinned.allocate(driver, 16u * sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
+        (st = h_sem_token_pinned.allocate(driver, MB * sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
+        (st = h_mtp_codes_pinned.allocate(driver, pinned_mtp_codes_elems * sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
+        (st = h_slot_ids_pinned.allocate(driver, MB * sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
+        (st = h_decode_seq_lens_pinned.allocate(driver, MB * sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
+        (st = h_mtp_seq_lens_pinned.allocate(driver, MB * sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
+        (st = h_mtp_sample_slot_ids_pinned.allocate(driver, MB * sizeof(int32_t), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
+        (st = h_sem_params_pinned.allocate(driver, MB * sizeof(cuda::DeviceSampleParams), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
+        (st = h_mtp_params_pinned.allocate(driver, MB * sizeof(cuda::DeviceSampleParams), cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
         (st = topk_ready_ev.create(driver, cuda::kCuEventDisableTiming)) != ORBIQ_OK) {
         set_err(err_out, "Drama3Workspace: failed allocating pinned host staging or event");
         reset();
         return st;
     }
 
-    h_in_rows.assign(B * H, 0.0f);
-    h_unseen_rows.assign(B * H, 0.0f);
+    h_in_rows.assign(B_act * H, 0.0f);
+    h_unseen_rows.assign(B_act * H, 0.0f);
     h_mtp_emb_rows.assign(static_cast<size_t>(host_slots) * emb_cap * H, 0u);
     h_mtp_codes_stage.assign(codes_elems, 0);
     scratch_req_experts.reserve(BK);
@@ -471,7 +519,7 @@ orbiq_status_t dispatch_shared_linears(
     if (count == 0u || B == 0u) return ORBIQ_OK;
     if (!targets) return ORBIQ_ERR_INVALID_ARG;
 
-    if (count == 1u || count > 8u || B > ws.max_chunk || K > ws.H || K < 256u || (K % 256u) != 0u ||
+    if (count == 1u || count > 8u || B > std::max(ws.max_chunk, ws.max_batch) || K > ws.H || K < 256u || (K % 256u) != 0u ||
         x_f32 == ws.d_moe_x_f32) {
         for (uint32_t i = 0u; i < count; ++i) {
             if (!targets[i].w) return ORBIQ_ERR_INVALID_ARG;
@@ -575,10 +623,15 @@ orbiq_status_t dispatch_shared_linears(
     return ORBIQ_OK;
 }
 
-orbiq_status_t run_backbone_decode_step(
+namespace {
+
+orbiq_status_t run_backbone_layers_decode_impl(
     Drama3ExecContext& ctx,
-    uint32_t           slot_idx,
-    cuda::DevicePtr    d_seq_len_slot,
+    uint32_t           B,
+    uint32_t           single_slot_idx,
+    cuda::DevicePtr    bt_ptr,
+    cuda::DevicePtr    d_seq_lens,
+    cuda::DevicePtr    d_slot_ids_or_null,
     cuda::StreamHandle stream,
     std::string*       err_out
 ) {
@@ -589,37 +642,41 @@ orbiq_status_t run_backbone_decode_step(
     const float          eps = cfg.rms_norm_eps;
     const bool           zc  = cfg.zero_centered_rmsnorm;
 
-    const cuda::DevicePtr bt_slot   = ctx.kv_pool.device_block_table_slot(slot_idx);
-    const uint32_t        max_pages = ctx.kv_pool.max_pages_per_seq();
-
+    const uint32_t max_pages = ctx.kv_pool.max_pages_per_seq();
     const uint32_t n_layers = (ctx.max_layers > 0u && ctx.max_layers < cfg.num_layers)
         ? ctx.max_layers : cfg.num_layers;
-    const bool prof_on = (ctx.prof != nullptr && ctx.prof->enabled);
+    const bool prof_on = (ctx.prof != nullptr && ctx.prof->enabled && B == 1u);
+
     for (uint32_t L = 0u; L < n_layers; ++L) {
         const Drama3BackboneLayer& ly = w.layers()[L];
         if (prof_on) (void)ctx.driver.stream_synchronize(stream);
         const auto ta0 = std::chrono::steady_clock::now();
         orbiq_status_t st = ctx.ops.zero_centered_rmsnorm(
-            ws.d_h, ly.input_norm.ptr, ws.d_h_norm, 1u, H, eps, stream, zc, ly.input_norm.is_f32);
+            ws.d_h, ly.input_norm.ptr, ws.d_h_norm, B, H, eps, stream, zc, ly.input_norm.is_f32);
         if (st != ORBIQ_OK) return st;
 
         if (!ly.is_full_attn) {
             const cuda::DeltaNetConfig dc = make_gdn_cfg(cfg, ly);
+            const cuda::DevicePtr conv_state = (d_slot_ids_or_null != 0ULL)
+                ? ctx.kv_pool.gdn_conv_layer(ly.gdn_layer_idx)
+                : ctx.kv_pool.gdn_conv_slot(ly.gdn_layer_idx, single_slot_idx);
+            const cuda::DevicePtr ssm_state = (d_slot_ids_or_null != 0ULL)
+                ? ctx.kv_pool.gdn_ssm_layer(ly.gdn_layer_idx)
+                : ctx.kv_pool.gdn_ssm_slot(ly.gdn_layer_idx, single_slot_idx);
             const LinearProjTarget gdn_in[4] = {
                 {&ly.gdn_in_qkv, ws.d_qkv},
                 {&ly.gdn_in_z,   ws.d_z},
                 {&ly.gdn_in_a,   ws.d_a},
                 {&ly.gdn_in_b,   ws.d_b}
             };
-            if ((st = dispatch_shared_linears(ctx.codec, ws, ws.d_h_norm, 1u, H, gdn_in, 4u, stream, err_out)) != ORBIQ_OK ||
+            if ((st = dispatch_shared_linears(ctx.codec, ws, ws.d_h_norm, B, H, gdn_in, 4u, stream, err_out)) != ORBIQ_OK ||
                 (st = ctx.ops.deltanet_step(
                     ws.d_qkv, ws.d_z, ws.d_a, ws.d_b,
-                    ly.gdn_conv_w.ptr, ctx.kv_pool.gdn_conv_slot(ly.gdn_layer_idx, slot_idx),
+                    ly.gdn_conv_w.ptr, conv_state,
                     ly.gdn_a_log.ptr, ly.gdn_dt_bias.ptr, ly.gdn_norm.ptr,
-                    ctx.kv_pool.gdn_ssm_slot(ly.gdn_layer_idx, slot_idx),
-                    ws.d_attn_out, 1u, stream, dc, 0ULL)) != ORBIQ_OK ||
-                (st = dispatch_linear(ctx.codec, ly.gdn_out, ws.d_attn_out, ws.d_tmp_h, 1u, stream, err_out)) != ORBIQ_OK ||
-                (st = ctx.ops.axpy(ws.d_h, ws.d_tmp_h, 1.0f, H, stream)) != ORBIQ_OK) {
+                    ssm_state, ws.d_attn_out, B, stream, dc, d_slot_ids_or_null)) != ORBIQ_OK ||
+                (st = dispatch_linear(ctx.codec, ly.gdn_out, ws.d_attn_out, ws.d_tmp_h, B, stream, err_out)) != ORBIQ_OK ||
+                (st = ctx.ops.axpy(ws.d_h, ws.d_tmp_h, 1.0f, B * H, stream)) != ORBIQ_OK) {
                 return st;
             }
         } else {
@@ -630,14 +687,14 @@ orbiq_status_t run_backbone_decode_step(
                 {&ly.attn_k, ws.d_k},
                 {&ly.attn_v, ws.d_v}
             };
-            if ((st = dispatch_shared_linears(ctx.codec, ws, ws.d_h_norm, 1u, H, attn_qkv, 3u, stream, err_out)) != ORBIQ_OK ||
+            if ((st = dispatch_shared_linears(ctx.codec, ws, ws.d_h_norm, B, H, attn_qkv, 3u, stream, err_out)) != ORBIQ_OK ||
                 (st = ctx.ops.paged_gqa_decode(
                     ws.d_qkv, ws.d_k, ws.d_v,
                     ly.attn_q_norm.valid() ? ly.attn_q_norm.ptr : 0ULL,
                     ly.attn_k_norm.valid() ? ly.attn_k_norm.ptr : 0ULL,
-                    kv_pages, bt_slot, max_pages, d_seq_len_slot, ws.d_attn_out, 1u, stream, ac)) != ORBIQ_OK ||
-                (st = dispatch_linear(ctx.codec, ly.attn_o, ws.d_attn_out, ws.d_tmp_h, 1u, stream, err_out)) != ORBIQ_OK ||
-                (st = ctx.ops.axpy(ws.d_h, ws.d_tmp_h, 1.0f, H, stream)) != ORBIQ_OK) {
+                    kv_pages, bt_ptr, max_pages, d_seq_lens, ws.d_attn_out, B, stream, ac, d_slot_ids_or_null)) != ORBIQ_OK ||
+                (st = dispatch_linear(ctx.codec, ly.attn_o, ws.d_attn_out, ws.d_tmp_h, B, stream, err_out)) != ORBIQ_OK ||
+                (st = ctx.ops.axpy(ws.d_h, ws.d_tmp_h, 1.0f, B * H, stream)) != ORBIQ_OK) {
                 return st;
             }
         }
@@ -646,11 +703,43 @@ orbiq_status_t run_backbone_decode_step(
             ctx.prof->attn_gdn_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta0).count();
         }
 
-        if ((st = run_moe_block(ctx, L, 1u, stream, err_out)) != ORBIQ_OK) return st;
+        if ((st = run_moe_block(ctx, L, B, d_slot_ids_or_null, true, stream, err_out)) != ORBIQ_OK) return st;
     }
 
     return ctx.ops.zero_centered_rmsnorm(
-        ws.d_h, w.final_norm().ptr, ws.d_last_h_final, 1u, H, eps, stream, zc, w.final_norm().is_f32);
+        ws.d_h, w.final_norm().ptr, ws.d_last_h_final, B, H, eps, stream, zc, w.final_norm().is_f32);
+}
+
+} // namespace
+
+orbiq_status_t run_backbone_decode_step(
+    Drama3ExecContext& ctx,
+    uint32_t           slot_idx,
+    cuda::DevicePtr    d_seq_len_slot,
+    cuda::StreamHandle stream,
+    std::string*       err_out
+) {
+    const cuda::DevicePtr bt_slot = ctx.kv_pool.device_block_table_slot(slot_idx);
+    return run_backbone_layers_decode_impl(
+        ctx, 1u, slot_idx, bt_slot, d_seq_len_slot, 0ULL, stream, err_out);
+}
+
+orbiq_status_t run_backbone_decode_step_batched(
+    Drama3ExecContext& ctx,
+    uint32_t           batch_bucket,
+    cuda::DevicePtr    d_slot_ids,
+    cuda::DevicePtr    d_seq_lens,
+    cuda::StreamHandle stream,
+    std::string*       err_out
+) {
+    if (batch_bucket == 0u) return ORBIQ_OK;
+    if (!d_slot_ids || !d_seq_lens || batch_bucket > ctx.ws.max_batch) {
+        set_err(err_out, "run_backbone_decode_step_batched: invalid batch_bucket or device pointer");
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+    const cuda::DevicePtr bt_all = ctx.kv_pool.device_block_table_all();
+    return run_backbone_layers_decode_impl(
+        ctx, batch_bucket, 0u, bt_all, d_seq_lens, d_slot_ids, stream, err_out);
 }
 
 orbiq_status_t run_backbone_prefill_range(
@@ -755,7 +844,7 @@ orbiq_status_t run_backbone_prefill_range(
                     }
                 }
 
-                if ((st = run_moe_block(ctx, L, B, stream, err_out)) != ORBIQ_OK) return st;
+                if ((st = run_moe_block(ctx, L, B, 0ULL, false, stream, err_out)) != ORBIQ_OK) return st;
             }
 
             if ((st = ctx.ops.zero_centered_rmsnorm(

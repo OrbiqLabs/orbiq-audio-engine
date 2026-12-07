@@ -104,6 +104,7 @@ struct AttentionConfig {
     bool         qknorm_w_is_f32      = true;
     uint32_t     q_row_stride         = 0u; // 0 => auto from gate_mode/n_q/head_dim
     uint32_t     kv_row_stride        = 0u; // 0 => auto n_kv * head_dim
+    bool         allow_splitk         = true;
 };
 
 // Layer-2 Backbone Operator Dispatcher (Norm, RoPE, Router, GPU RAS Sampler,
@@ -230,7 +231,8 @@ public:
         uint32_t     num_experts,
         uint32_t     top_k,
         bool         norm_topk_prob,
-        StreamHandle stream
+        StreamHandle stream,
+        DevicePtr    slot_ids_or_null = 0ULL
     ) const;
 
     // 3. GPU-Side Semantic / Codebook Sampler with Rep-Penalty + RAS Ring Buffer
@@ -246,7 +248,9 @@ public:
         uint32_t               batch,
         uint32_t               vocab_slice,
         StreamHandle           stream,
-        DevicePtr              d_sample_params_or_null = 0ULL
+        DevicePtr              d_sample_params_or_null = 0ULL,
+        bool                   params_per_batch        = false,
+        DevicePtr              slot_ids_or_null        = 0ULL
     ) const;
 
     // 4. Gated DeltaNet (Recurrent Decode Step + Chunk-64 WY Prefill)
@@ -286,6 +290,28 @@ public:
     );
 
     // 5. Paged GQA Decode & Causal FlashAttention Prefill
+    // Fused QK-Norm + Partial RoPE + Paged FP16 KV Append.
+    // When `is_batched_decode == true`, `seq_lens_or_null` (`int32[n_tokens]`) determines
+    // `pos = seq_lens_or_null[b] - 1` and optional `slot_ids_or_null` maps batch lane `b` -> `slot`.
+    orbiq_status_t qknorm_rope_paged_append(
+        DevicePtr              q_and_gate,
+        DevicePtr              k,
+        DevicePtr              v,
+        DevicePtr              q_norm_w,
+        DevicePtr              k_norm_w,
+        DevicePtr              kv_pages,
+        DevicePtr              block_table,
+        uint32_t               max_pages_per_seq,
+        DevicePtr              seq_lens_or_null,
+        uint32_t               start_pos,
+        DevicePtr              q_rot_out,
+        uint32_t               n_tokens,
+        bool                   is_batched_decode,
+        StreamHandle           stream,
+        const AttentionConfig& cfg              = {},
+        DevicePtr              slot_ids_or_null = 0ULL
+    ) const;
+
     // Note: `seq_lens` (device int32[batch]) holds TOTAL length including the new token (>= 1),
     // so the new token is written to `pos = seq_lens[b] - 1` and attends over `[0, seq_lens[b])`.
     orbiq_status_t paged_gqa_decode(
@@ -301,7 +327,8 @@ public:
         DevicePtr              out,
         uint32_t               batch,
         StreamHandle           stream,
-        const AttentionConfig& cfg = {}
+        const AttentionConfig& cfg              = {},
+        DevicePtr              slot_ids_or_null = 0ULL
     );
 
     // Single-sequence chunked prefill: writes K/V into `[start_pos, start_pos + seq_len)`

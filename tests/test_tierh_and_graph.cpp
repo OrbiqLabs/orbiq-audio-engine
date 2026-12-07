@@ -1075,4 +1075,477 @@ ORBIQ_TEST(TierHAndGraph, CudaGraphHardeningSingleGraphMtpAndTierSMBorrowRestore
     EXPECT_EQ(driver.live_graph_exec_count(), 0ULL);
 }
 
+ORBIQ_TEST(TierHAndGraph, MultiBucketCudaGraphRingAndSparseSampleReplay) {
+    using namespace orbiq::cuda;
+    using namespace orbiq::runtime;
+
+    auto det_val = [](uint64_t seed, size_t idx, float scale) -> float {
+        uint64_t x = seed * 0x9E3779B97F4A7C15ULL ^
+                     static_cast<uint64_t>(idx) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+        x ^= (x >> 31);
+        const float u = static_cast<float>(x & 0xFFFFFFu) / static_cast<float>(0x1000000u);
+        return (u * 2.0f - 1.0f) * scale;
+    };
+    auto f32_to_fp16 = [](float f) -> uint16_t {
+        uint32_t x = 0;
+        std::memcpy(&x, &f, sizeof(float));
+        const uint32_t sign = (x >> 16) & 0x8000u;
+        const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+        uint32_t mant = x & 0x7FFFFFu;
+        if (exp <= 0) return static_cast<uint16_t>(sign);
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+    };
+
+    EXPECT_EQ(CudaGraphCache::bucket_for_batch(1), 1u);
+    EXPECT_EQ(CudaGraphCache::bucket_for_batch(2), 2u);
+    EXPECT_EQ(CudaGraphCache::bucket_for_batch(3), 4u);
+    EXPECT_EQ(CudaGraphCache::bucket_for_batch(4), 4u);
+    EXPECT_EQ(CudaGraphCache::bucket_for_batch(5), 8u);
+    EXPECT_EQ(CudaGraphCache::bucket_for_batch(8), 8u);
+
+    CudaDriver driver;
+    std::string err;
+    REQUIRE_EQ(driver.open(0, &err), ORBIQ_OK);
+    const uint64_t live_before = driver.live_alloc_bytes();
+
+    {
+        PtxKernelRegistry registry;
+        REQUIRE_EQ(registry.load_all(driver, true, &err), ORBIQ_OK);
+
+        CudaOpsDispatcher ops;
+        REQUIRE_EQ(ops.init(driver, registry, &err), ORBIQ_OK);
+        REQUIRE_EQ(ops.reserve_workspace(64u, &err), ORBIQ_OK);
+
+        CudaStream stream;
+        REQUIRE_EQ(stream.create(driver), ORBIQ_OK);
+
+        CudaGraphCache graph_cache;
+        REQUIRE_EQ(graph_cache.init(driver, &err), ORBIQ_OK);
+
+        constexpr uint32_t kSteps = 16u;
+        constexpr uint32_t kMaxB = 4u;
+        constexpr uint32_t kMaxSlots = 4u;
+
+        // Attention config
+        AttentionConfig acfg{};
+        acfg.head_dim = 64u;
+        acfg.n_q = 4u;
+        acfg.n_kv = 2u;
+        acfg.page_size = 16u;
+        acfg.partial_rope = 1.0f;
+        acfg.rope_theta = 10000.0f;
+        acfg.eps = 1e-6f;
+        acfg.gate_mode = AttnGateMode::InterleavedPerHead;
+        acfg.rotary_interleaved = false;
+        acfg.zero_centered_qknorm = true;
+        acfg.qknorm_w_is_f32 = true;
+        acfg.allow_splitk = false;
+        constexpr uint32_t kMaxPagesPerSeq = 4u;
+        const uint32_t qg_dim = acfg.n_q * acfg.head_dim * 2u;
+        const uint32_t kv_dim = acfg.n_kv * acfg.head_dim;
+        const uint32_t attn_out_dim = acfg.n_q * acfg.head_dim;
+        const size_t kv_bytes = static_cast<size_t>(kMaxSlots) * kMaxPagesPerSeq * 2ULL *
+                                acfg.n_kv * acfg.page_size * acfg.head_dim * sizeof(uint16_t);
+
+        // DeltaNet config
+        DeltaNetConfig dcfg{};
+        dcfg.n_k = 2u;
+        dcfg.n_v = 4u;
+        dcfg.head_dim = 16u;
+        dcfg.eps = 1e-6f;
+        const uint32_t qkv_dim = (2u * dcfg.n_k + dcfg.n_v) * dcfg.head_dim;
+        const uint32_t v_dim = dcfg.n_v * dcfg.head_dim;
+        const size_t conv_bytes = static_cast<size_t>(kMaxSlots) * 3u * qkv_dim * sizeof(float);
+        const size_t ssm_bytes = static_cast<size_t>(kMaxSlots) * dcfg.n_v * dcfg.head_dim * dcfg.head_dim * sizeof(float);
+
+        // Sampler config
+        constexpr uint32_t kVocab = 128u;
+        constexpr uint32_t kRingCap = 64u;
+        const size_t ring_bytes = static_cast<size_t>(kMaxSlots) * kRingCap * sizeof(int32_t);
+        const size_t hlen_bytes = static_cast<size_t>(kMaxSlots) * sizeof(int32_t);
+        const size_t rng_bytes = static_cast<size_t>(kMaxSlots) * sizeof(uint64_t);
+
+        std::vector<uint16_t> h_kv_init(kv_bytes / sizeof(uint16_t));
+        for (size_t i = 0; i < h_kv_init.size(); ++i) h_kv_init[i] = f32_to_fp16(det_val(101ULL, i, 0.25f));
+        std::vector<int32_t> h_bt(static_cast<size_t>(kMaxSlots) * kMaxPagesPerSeq, 0);
+        for (uint32_t s = 0; s < kMaxSlots; ++s) {
+            for (uint32_t p = 0; p < kMaxPagesPerSeq; ++p) {
+                h_bt[static_cast<size_t>(s) * kMaxPagesPerSeq + p] = static_cast<int32_t>(s * kMaxPagesPerSeq + p);
+            }
+        }
+        std::vector<float> h_qnw(acfg.head_dim), h_knw(acfg.head_dim);
+        for (uint32_t i = 0; i < acfg.head_dim; ++i) {
+            h_qnw[i] = det_val(102ULL, i, 0.1f);
+            h_knw[i] = det_val(103ULL, i, 0.1f);
+        }
+
+        std::vector<float> h_cw(static_cast<size_t>(qkv_dim) * 4u);
+        std::vector<float> h_dt(dcfg.n_v), h_A(dcfg.n_v), h_nw(dcfg.head_dim);
+        for (size_t i = 0; i < h_cw.size(); ++i) h_cw[i] = det_val(104ULL, i, 0.2f);
+        for (uint32_t h = 0; h < dcfg.n_v; ++h) {
+            h_dt[h] = det_val(105ULL, h, 0.25f);
+            h_A[h] = -0.4f + det_val(106ULL, h, 0.15f);
+        }
+        for (uint32_t d = 0; d < dcfg.head_dim; ++d) h_nw[d] = 0.95f + det_val(107ULL, d, 0.08f);
+
+        std::vector<float> h_conv_init(conv_bytes / sizeof(float));
+        std::vector<float> h_ssm_init(ssm_bytes / sizeof(float));
+        for (size_t i = 0; i < h_conv_init.size(); ++i) h_conv_init[i] = det_val(108ULL, i, 0.2f);
+        for (size_t i = 0; i < h_ssm_init.size(); ++i) h_ssm_init[i] = det_val(109ULL, i, 0.2f);
+
+        std::vector<int32_t> h_ring_init(kMaxSlots * kRingCap);
+        for (size_t i = 0; i < h_ring_init.size(); ++i) h_ring_init[i] = static_cast<int32_t>((i * 73u + 11u) % kVocab);
+        const std::vector<int32_t> h_hlen_init = {5, 7, 11, 13};
+        const std::vector<uint64_t> h_rng_init = {
+            0x1111222233334444ULL, 0x5555666677778888ULL,
+            0x9999AAAABBBBCCCCULL, 0xDDDDEEEEFFFF0001ULL
+        };
+
+        std::vector<float> h_qg_all(kSteps * kMaxB * qg_dim);
+        std::vector<float> h_k_all(kSteps * kMaxB * kv_dim);
+        std::vector<float> h_v_all(kSteps * kMaxB * kv_dim);
+        std::vector<float> h_qkv_all(kSteps * kMaxB * qkv_dim);
+        std::vector<float> h_z_all(kSteps * kMaxB * v_dim);
+        std::vector<float> h_a_all(kSteps * kMaxB * dcfg.n_v);
+        std::vector<float> h_bin_all(kSteps * kMaxB * dcfg.n_v);
+        std::vector<float> h_logits_all(kSteps * kMaxB * kVocab);
+        for (size_t i = 0; i < h_qg_all.size(); ++i) h_qg_all[i] = det_val(201ULL, i, 0.35f);
+        for (size_t i = 0; i < h_k_all.size(); ++i) h_k_all[i] = det_val(202ULL, i, 0.35f);
+        for (size_t i = 0; i < h_v_all.size(); ++i) h_v_all[i] = det_val(203ULL, i, 0.35f);
+        for (size_t i = 0; i < h_qkv_all.size(); ++i) h_qkv_all[i] = det_val(204ULL, i, 0.3f);
+        for (size_t i = 0; i < h_z_all.size(); ++i) h_z_all[i] = det_val(207ULL, i, 0.3f);
+        for (size_t i = 0; i < h_a_all.size(); ++i) h_a_all[i] = det_val(205ULL, i, 0.4f) - 0.5f;
+        for (size_t i = 0; i < h_bin_all.size(); ++i) h_bin_all[i] = det_val(206ULL, i, 0.4f);
+        for (size_t i = 0; i < h_logits_all.size(); ++i) h_logits_all[i] = det_val(208ULL, i, 2.5f);
+
+        DeviceBuffer g_bt, g_qnw, g_knw, g_cw, g_dt, g_A, g_nw;
+        DeviceBuffer g_qg_all, g_k_all, g_v_all, g_qkv_all, g_z_all, g_a_all, g_bin_all, g_log_all;
+        DeviceBuffer g_step_qg, g_step_k, g_step_v, g_step_qkv, g_step_z, g_step_a, g_step_bin, g_step_log;
+        DeviceBuffer g_step_attn_out, g_step_gdn_out, g_step_tok_out;
+        DeviceBuffer g_kv_g, g_conv_g, g_ssm_g, g_ring_g, g_hlen_g, g_rng_g;
+        DeviceBuffer g_kv_e, g_conv_e, g_ssm_e, g_ring_e, g_hlen_e, g_rng_e;
+        DeviceBuffer g_attn_all_g, g_gdn_all_g, g_tok_all_g;
+        DeviceBuffer g_attn_all_e, g_gdn_all_e, g_tok_all_e;
+        DeviceBuffer g_eager_slots, g_eager_seqs, g_eager_params;
+
+        REQUIRE_EQ(g_bt.allocate(driver, h_bt.size() * sizeof(int32_t)), ORBIQ_OK);
+        REQUIRE_EQ(g_qnw.allocate(driver, h_qnw.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_knw.allocate(driver, h_knw.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_cw.allocate(driver, h_cw.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_dt.allocate(driver, h_dt.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_A.allocate(driver, h_A.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_nw.allocate(driver, h_nw.size() * sizeof(float)), ORBIQ_OK);
+
+        REQUIRE_EQ(g_qg_all.allocate(driver, h_qg_all.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_k_all.allocate(driver, h_k_all.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_v_all.allocate(driver, h_v_all.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_qkv_all.allocate(driver, h_qkv_all.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_z_all.allocate(driver, h_z_all.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_a_all.allocate(driver, h_a_all.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_bin_all.allocate(driver, h_bin_all.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_log_all.allocate(driver, h_logits_all.size() * sizeof(float)), ORBIQ_OK);
+
+        REQUIRE_EQ(g_step_qg.allocate(driver, static_cast<size_t>(kMaxB) * qg_dim * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_step_k.allocate(driver, static_cast<size_t>(kMaxB) * kv_dim * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_step_v.allocate(driver, static_cast<size_t>(kMaxB) * kv_dim * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_step_qkv.allocate(driver, static_cast<size_t>(kMaxB) * qkv_dim * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_step_z.allocate(driver, static_cast<size_t>(kMaxB) * v_dim * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_step_a.allocate(driver, static_cast<size_t>(kMaxB) * dcfg.n_v * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_step_bin.allocate(driver, static_cast<size_t>(kMaxB) * dcfg.n_v * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_step_log.allocate(driver, static_cast<size_t>(kMaxB) * kVocab * sizeof(float)), ORBIQ_OK);
+
+        REQUIRE_EQ(g_step_attn_out.allocate(driver, static_cast<size_t>(kMaxB) * attn_out_dim * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_step_gdn_out.allocate(driver, static_cast<size_t>(kMaxB) * v_dim * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_step_tok_out.allocate(driver, static_cast<size_t>(kMaxB) * sizeof(int32_t)), ORBIQ_OK);
+
+        REQUIRE_EQ(g_kv_g.allocate(driver, kv_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_conv_g.allocate(driver, conv_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_ssm_g.allocate(driver, ssm_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_ring_g.allocate(driver, ring_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_hlen_g.allocate(driver, hlen_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_rng_g.allocate(driver, rng_bytes), ORBIQ_OK);
+
+        REQUIRE_EQ(g_kv_e.allocate(driver, kv_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_conv_e.allocate(driver, conv_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_ssm_e.allocate(driver, ssm_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_ring_e.allocate(driver, ring_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_hlen_e.allocate(driver, hlen_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_rng_e.allocate(driver, rng_bytes), ORBIQ_OK);
+
+        REQUIRE_EQ(g_attn_all_g.allocate(driver, static_cast<size_t>(kSteps) * kMaxB * attn_out_dim * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_gdn_all_g.allocate(driver, static_cast<size_t>(kSteps) * kMaxB * v_dim * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_tok_all_g.allocate(driver, static_cast<size_t>(kSteps) * kMaxB * sizeof(int32_t)), ORBIQ_OK);
+
+        REQUIRE_EQ(g_attn_all_e.allocate(driver, static_cast<size_t>(kSteps) * kMaxB * attn_out_dim * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_gdn_all_e.allocate(driver, static_cast<size_t>(kSteps) * kMaxB * v_dim * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(g_tok_all_e.allocate(driver, static_cast<size_t>(kSteps) * kMaxB * sizeof(int32_t)), ORBIQ_OK);
+
+        REQUIRE_EQ(g_eager_slots.allocate(driver, 8u * sizeof(int32_t)), ORBIQ_OK);
+        REQUIRE_EQ(g_eager_seqs.allocate(driver, 8u * sizeof(int32_t)), ORBIQ_OK);
+        REQUIRE_EQ(g_eager_params.allocate(driver, 8u * sizeof(DeviceSampleParams)), ORBIQ_OK);
+
+        REQUIRE_EQ(g_bt.copy_from_host(h_bt.data(), g_bt.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_qnw.copy_from_host(h_qnw.data(), g_qnw.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_knw.copy_from_host(h_knw.data(), g_knw.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_cw.copy_from_host(h_cw.data(), g_cw.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_dt.copy_from_host(h_dt.data(), g_dt.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_A.copy_from_host(h_A.data(), g_A.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_nw.copy_from_host(h_nw.data(), g_nw.size()), ORBIQ_OK);
+
+        REQUIRE_EQ(g_qg_all.copy_from_host(h_qg_all.data(), g_qg_all.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_k_all.copy_from_host(h_k_all.data(), g_k_all.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_v_all.copy_from_host(h_v_all.data(), g_v_all.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_qkv_all.copy_from_host(h_qkv_all.data(), g_qkv_all.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_z_all.copy_from_host(h_z_all.data(), g_z_all.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_a_all.copy_from_host(h_a_all.data(), g_a_all.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_bin_all.copy_from_host(h_bin_all.data(), g_bin_all.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_log_all.copy_from_host(h_logits_all.data(), g_log_all.size()), ORBIQ_OK);
+
+        REQUIRE_EQ(g_kv_g.copy_from_host(h_kv_init.data(), kv_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_conv_g.copy_from_host(h_conv_init.data(), conv_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_ssm_g.copy_from_host(h_ssm_init.data(), ssm_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_ring_g.copy_from_host(h_ring_init.data(), ring_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_hlen_g.copy_from_host(h_hlen_init.data(), hlen_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_rng_g.copy_from_host(h_rng_init.data(), rng_bytes), ORBIQ_OK);
+
+        REQUIRE_EQ(g_kv_e.copy_from_host(h_kv_init.data(), kv_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_conv_e.copy_from_host(h_conv_init.data(), conv_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_ssm_e.copy_from_host(h_ssm_init.data(), ssm_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_ring_e.copy_from_host(h_ring_init.data(), ring_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_hlen_e.copy_from_host(h_hlen_init.data(), hlen_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_rng_e.copy_from_host(h_rng_init.data(), rng_bytes), ORBIQ_OK);
+
+        g_attn_all_g.zero();
+        g_gdn_all_g.zero();
+        g_tok_all_g.zero();
+        g_attn_all_e.zero();
+        g_gdn_all_e.zero();
+        g_tok_all_e.zero();
+
+        struct StepSchedule {
+            uint32_t bucket;
+            int32_t slots[4];
+        };
+        const StepSchedule kPlan[kSteps] = {
+            {1u, {2, -1, -1, -1}},
+            {4u, {2, -1, 0, -1}},
+            {2u, {3, 1, -1, -1}},
+            {4u, {-1, 3, -1, 1}},
+            {1u, {0, -1, -1, -1}},
+            {2u, {0, 2, -1, -1}},
+            {4u, {1, 2, 0, 3}},
+            {4u, {2, -1, 0, -1}},
+            {2u, {1, 3, -1, -1}},
+            {1u, {3, -1, -1, -1}},
+            {4u, {-1, -1, 2, 1}},
+            {2u, {2, 0, -1, -1}},
+            {1u, {1, -1, -1, -1}},
+            {4u, {3, 0, -1, 2}},
+            {2u, {0, 3, -1, -1}},
+            {4u, {2, -1, 0, -1}},
+        };
+
+        RasSampleParams host_ras_default{};
+        host_ras_default.temperature = 0.0f;
+        host_ras_default.top_k = 1;
+        host_ras_default.top_p = 1.0f;
+        host_ras_default.eps_cut = 0.0f;
+        host_ras_default.repetition_penalty = 1.0f;
+        host_ras_default.rep_window = 32u;
+        host_ras_default.ras_window = 16u;
+        host_ras_default.ras_max_repeats = 1u;
+        host_ras_default.eos_index = 0;
+        host_ras_default.update_ring = true;
+
+        std::vector<GraphStepScalars> h_scalars(kSteps);
+        std::vector<std::vector<DeviceSampleParams>> h_step_params(kSteps, std::vector<DeviceSampleParams>(8));
+        int32_t cur_seq[4] = {8, 10, 12, 14};
+        for (uint32_t t = 0; t < kSteps; ++t) {
+            const uint32_t B = kPlan[t].bucket;
+            h_scalars[t] = GraphStepScalars{};
+            h_scalars[t].active_batch = B;
+            h_scalars[t].step_index = t;
+            for (uint32_t b = 0; b < 8u; ++b) {
+                if (b < B && kPlan[t].slots[b] >= 0) {
+                    const uint32_t s = static_cast<uint32_t>(kPlan[t].slots[b]);
+                    cur_seq[s] += 1;
+                    h_scalars[t].slot_ids[b] = static_cast<int32_t>(s);
+                    h_scalars[t].seq_lens[b] = cur_seq[s];
+                    h_scalars[t].positions[b] = cur_seq[s] - 1;
+                } else {
+                    h_scalars[t].slot_ids[b] = -1;
+                    h_scalars[t].seq_lens[b] = 999; // poison dummy seq_len
+                    h_scalars[t].positions[b] = 999;
+                }
+                RasSampleParams rp = host_ras_default;
+                if (b % 2u != 0u) {
+                    rp.temperature = 0.65f + 0.1f * static_cast<float>(t % 3u);
+                    rp.top_p = 0.85f;
+                    rp.repetition_penalty = 1.12f;
+                    rp.top_k = 24;
+                }
+                h_step_params[t][b] = DeviceSampleParams::from_ras_params(rp);
+            }
+        }
+
+        // Launch all 16 mixed-bucket CUDA Graph capture/replays back-to-back WITHOUT per-step stream.synchronize()!
+        for (uint32_t t = 0; t < kSteps; ++t) {
+            const uint32_t B = kPlan[t].bucket;
+            REQUIRE_EQ(driver.memcpy_dtod_async(
+                g_step_qg.ptr(), g_qg_all.ptr() + static_cast<size_t>(t) * kMaxB * qg_dim * sizeof(float),
+                static_cast<size_t>(B) * qg_dim * sizeof(float), stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(driver.memcpy_dtod_async(
+                g_step_k.ptr(), g_k_all.ptr() + static_cast<size_t>(t) * kMaxB * kv_dim * sizeof(float),
+                static_cast<size_t>(B) * kv_dim * sizeof(float), stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(driver.memcpy_dtod_async(
+                g_step_v.ptr(), g_v_all.ptr() + static_cast<size_t>(t) * kMaxB * kv_dim * sizeof(float),
+                static_cast<size_t>(B) * kv_dim * sizeof(float), stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(driver.memcpy_dtod_async(
+                g_step_qkv.ptr(), g_qkv_all.ptr() + static_cast<size_t>(t) * kMaxB * qkv_dim * sizeof(float),
+                static_cast<size_t>(B) * qkv_dim * sizeof(float), stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(driver.memcpy_dtod_async(
+                g_step_z.ptr(), g_z_all.ptr() + static_cast<size_t>(t) * kMaxB * v_dim * sizeof(float),
+                static_cast<size_t>(B) * v_dim * sizeof(float), stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(driver.memcpy_dtod_async(
+                g_step_a.ptr(), g_a_all.ptr() + static_cast<size_t>(t) * kMaxB * dcfg.n_v * sizeof(float),
+                static_cast<size_t>(B) * dcfg.n_v * sizeof(float), stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(driver.memcpy_dtod_async(
+                g_step_bin.ptr(), g_bin_all.ptr() + static_cast<size_t>(t) * kMaxB * dcfg.n_v * sizeof(float),
+                static_cast<size_t>(B) * dcfg.n_v * sizeof(float), stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(driver.memcpy_dtod_async(
+                g_step_log.ptr(), g_log_all.ptr() + static_cast<size_t>(t) * kMaxB * kVocab * sizeof(float),
+                static_cast<size_t>(B) * kVocab * sizeof(float), stream.handle()), ORBIQ_OK);
+
+            REQUIRE_EQ(graph_cache.upload_scalars_async(h_scalars[t], stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(graph_cache.update_sample_params_batch_async(
+                h_step_params[t].data(), B, stream.handle()), ORBIQ_OK);
+
+            const GraphCacheKey key{B, 1u};
+            auto record_fn = [&](StreamHandle cap_stream) -> orbiq_status_t {
+                const DevicePtr d_slots = graph_cache.device_slot_ids();
+                const DevicePtr d_seqs = graph_cache.device_seq_lens();
+                const DevicePtr d_params = graph_cache.device_sample_params();
+                orbiq_status_t st = ops.deltanet_step(
+                    g_step_qkv.ptr(), g_step_z.ptr(), g_step_a.ptr(), g_step_bin.ptr(),
+                    g_cw.ptr(), g_conv_g.ptr(), g_A.ptr(), g_dt.ptr(), g_nw.ptr(), g_ssm_g.ptr(),
+                    g_step_gdn_out.ptr(), B, cap_stream, dcfg, d_slots);
+                if (st != ORBIQ_OK) return st;
+                st = ops.paged_gqa_decode(
+                    g_step_qg.ptr(), g_step_k.ptr(), g_step_v.ptr(),
+                    g_qnw.ptr(), g_knw.ptr(), g_kv_g.ptr(), g_bt.ptr(), kMaxPagesPerSeq,
+                    d_seqs, g_step_attn_out.ptr(), B, cap_stream, acfg, d_slots);
+                if (st != ORBIQ_OK) return st;
+                return ops.sample_semantic_ras_gpu(
+                    g_step_log.ptr(), g_ring_g.ptr(), g_hlen_g.ptr(), 0, kRingCap, host_ras_default,
+                    g_rng_g.ptr(), g_step_tok_out.ptr(), B, kVocab, cap_stream, d_params, true, d_slots);
+            };
+            bool was_captured = false;
+            REQUIRE_EQ(graph_cache.capture_or_replay(key, stream.handle(), record_fn, &was_captured, &err), ORBIQ_OK);
+
+            REQUIRE_EQ(driver.memcpy_dtod_async(
+                g_attn_all_g.ptr() + static_cast<size_t>(t) * kMaxB * attn_out_dim * sizeof(float),
+                g_step_attn_out.ptr(), static_cast<size_t>(B) * attn_out_dim * sizeof(float),
+                stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(driver.memcpy_dtod_async(
+                g_gdn_all_g.ptr() + static_cast<size_t>(t) * kMaxB * v_dim * sizeof(float),
+                g_step_gdn_out.ptr(), static_cast<size_t>(B) * v_dim * sizeof(float),
+                stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(driver.memcpy_dtod_async(
+                g_tok_all_g.ptr() + static_cast<size_t>(t) * kMaxB * sizeof(int32_t),
+                g_step_tok_out.ptr(), static_cast<size_t>(B) * sizeof(int32_t),
+                stream.handle()), ORBIQ_OK);
+        }
+        REQUIRE_EQ(stream.synchronize(), ORBIQ_OK);
+        EXPECT_EQ(graph_cache.stats().cached_count, 3u); // buckets {1, 2, 4} captured once each
+
+        // Eager ground-truth replay over the exact same 16-step sequence
+        for (uint32_t t = 0; t < kSteps; ++t) {
+            const uint32_t B = kPlan[t].bucket;
+            REQUIRE_EQ(g_eager_slots.copy_from_host(h_scalars[t].slot_ids, 8u * sizeof(int32_t)), ORBIQ_OK);
+            REQUIRE_EQ(g_eager_seqs.copy_from_host(h_scalars[t].seq_lens, 8u * sizeof(int32_t)), ORBIQ_OK);
+            REQUIRE_EQ(g_eager_params.copy_from_host(h_step_params[t].data(), 8u * sizeof(DeviceSampleParams)), ORBIQ_OK);
+
+            REQUIRE_EQ(ops.deltanet_step(
+                g_qkv_all.ptr() + static_cast<size_t>(t) * kMaxB * qkv_dim * sizeof(float),
+                g_z_all.ptr() + static_cast<size_t>(t) * kMaxB * v_dim * sizeof(float),
+                g_a_all.ptr() + static_cast<size_t>(t) * kMaxB * dcfg.n_v * sizeof(float),
+                g_bin_all.ptr() + static_cast<size_t>(t) * kMaxB * dcfg.n_v * sizeof(float),
+                g_cw.ptr(), g_conv_e.ptr(), g_A.ptr(), g_dt.ptr(), g_nw.ptr(), g_ssm_e.ptr(),
+                g_gdn_all_e.ptr() + static_cast<size_t>(t) * kMaxB * v_dim * sizeof(float),
+                B, stream.handle(), dcfg, g_eager_slots.ptr()), ORBIQ_OK);
+
+            REQUIRE_EQ(ops.paged_gqa_decode(
+                g_qg_all.ptr() + static_cast<size_t>(t) * kMaxB * qg_dim * sizeof(float),
+                g_k_all.ptr() + static_cast<size_t>(t) * kMaxB * kv_dim * sizeof(float),
+                g_v_all.ptr() + static_cast<size_t>(t) * kMaxB * kv_dim * sizeof(float),
+                g_qnw.ptr(), g_knw.ptr(), g_kv_e.ptr(), g_bt.ptr(), kMaxPagesPerSeq,
+                g_eager_seqs.ptr(),
+                g_attn_all_e.ptr() + static_cast<size_t>(t) * kMaxB * attn_out_dim * sizeof(float),
+                B, stream.handle(), acfg, g_eager_slots.ptr()), ORBIQ_OK);
+
+            REQUIRE_EQ(ops.sample_semantic_ras_gpu(
+                g_log_all.ptr() + static_cast<size_t>(t) * kMaxB * kVocab * sizeof(float),
+                g_ring_e.ptr(), g_hlen_e.ptr(), 0, kRingCap, host_ras_default,
+                g_rng_e.ptr(),
+                g_tok_all_e.ptr() + static_cast<size_t>(t) * kMaxB * sizeof(int32_t),
+                B, kVocab, stream.handle(), g_eager_params.ptr(), true, g_eager_slots.ptr()), ORBIQ_OK);
+            REQUIRE_EQ(stream.synchronize(), ORBIQ_OK);
+        }
+
+        std::vector<float> h_attn_g(kSteps * kMaxB * attn_out_dim), h_attn_e(kSteps * kMaxB * attn_out_dim);
+        std::vector<float> h_gdn_g(kSteps * kMaxB * v_dim), h_gdn_e(kSteps * kMaxB * v_dim);
+        std::vector<int32_t> h_tok_g(kSteps * kMaxB), h_tok_e(kSteps * kMaxB);
+        REQUIRE_EQ(g_attn_all_g.copy_to_host(h_attn_g.data(), g_attn_all_g.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_attn_all_e.copy_to_host(h_attn_e.data(), g_attn_all_e.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_gdn_all_g.copy_to_host(h_gdn_g.data(), g_gdn_all_g.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_gdn_all_e.copy_to_host(h_gdn_e.data(), g_gdn_all_e.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_tok_all_g.copy_to_host(h_tok_g.data(), g_tok_all_g.size()), ORBIQ_OK);
+        REQUIRE_EQ(g_tok_all_e.copy_to_host(h_tok_e.data(), g_tok_all_e.size()), ORBIQ_OK);
+
+        for (uint32_t t = 0; t < kSteps; ++t) {
+            const uint32_t B = kPlan[t].bucket;
+            for (uint32_t b = 0; b < B; ++b) {
+                EXPECT_EQ(h_tok_g[t * kMaxB + b], h_tok_e[t * kMaxB + b]);
+                if (kPlan[t].slots[b] < 0) {
+                    EXPECT_EQ(h_tok_g[t * kMaxB + b], 0);
+                }
+                for (uint32_t d = 0; d < attn_out_dim; ++d) {
+                    const float diff = std::abs(
+                        h_attn_g[(t * kMaxB + b) * attn_out_dim + d] -
+                        h_attn_e[(t * kMaxB + b) * attn_out_dim + d]);
+                    EXPECT_LE(diff, 5e-4f);
+                }
+                for (uint32_t d = 0; d < v_dim; ++d) {
+                    const float diff = std::abs(
+                        h_gdn_g[(t * kMaxB + b) * v_dim + d] -
+                        h_gdn_e[(t * kMaxB + b) * v_dim + d]);
+                    EXPECT_LE(diff, 1e-4f);
+                }
+            }
+        }
+
+        // Verify persistent GPU states match bit-for-bit between graph & eager
+        std::vector<int32_t> h_ring_g(kMaxSlots * kRingCap), h_ring_e(kMaxSlots * kRingCap);
+        std::vector<int32_t> h_hlen_g(kMaxSlots), h_hlen_e(kMaxSlots);
+        std::vector<uint64_t> h_rng_g(kMaxSlots), h_rng_e(kMaxSlots);
+        REQUIRE_EQ(g_ring_g.copy_to_host(h_ring_g.data(), ring_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_ring_e.copy_to_host(h_ring_e.data(), ring_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_hlen_g.copy_to_host(h_hlen_g.data(), hlen_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_hlen_e.copy_to_host(h_hlen_e.data(), hlen_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_rng_g.copy_to_host(h_rng_g.data(), rng_bytes), ORBIQ_OK);
+        REQUIRE_EQ(g_rng_e.copy_to_host(h_rng_e.data(), rng_bytes), ORBIQ_OK);
+        EXPECT_EQ(std::memcmp(h_ring_g.data(), h_ring_e.data(), ring_bytes), 0);
+        EXPECT_EQ(std::memcmp(h_hlen_g.data(), h_hlen_e.data(), hlen_bytes), 0);
+        EXPECT_EQ(std::memcmp(h_rng_g.data(), h_rng_e.data(), rng_bytes), 0);
+
+        graph_cache.shutdown();
+    }
+
+    EXPECT_EQ(driver.live_alloc_bytes(), live_before);
+    EXPECT_EQ(driver.live_graph_exec_count(), 0ULL);
+}
+
 ORBIQ_TEST_MAIN("test_tierh_and_graph")

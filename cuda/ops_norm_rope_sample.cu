@@ -280,7 +280,8 @@ void orbiq_router_softmax_topk_f32(
     u32 batch,
     u32 num_experts,
     u32 top_k,
-    i32 norm_topk_prob
+    i32 norm_topk_prob,
+    const i32* __restrict__ slot_ids_or_null
 ) {
     const u32 tok = blockIdx.x;
     if (tok >= batch || num_experts == 0u || top_k == 0u) return;
@@ -289,6 +290,15 @@ void orbiq_router_softmax_topk_f32(
     const float* row = logits + (unsigned long long)tok * num_experts;
     i32*   out_ids = d_topk_ids + (unsigned long long)tok * top_k;
     float* out_w   = d_topk_w   + (unsigned long long)tok * top_k;
+    if (slot_ids_or_null != nullptr && slot_ids_or_null[tok] < 0) {
+        if (lane == 0u) {
+            for (u32 k = 0u; k < top_k; ++k) {
+                out_ids[k] = -1;
+                out_w[k]   = 0.0f;
+            }
+        }
+        return;
+    }
 
     if (num_experts == 256u) {
         // Pure-register 8-element/lane fast path for Drama-3 (256 experts): zero SMEM!
@@ -1038,15 +1048,24 @@ void orbiq_sample_semantic_ras_gpu(
     i32 update_ring,
     u64* __restrict__ d_rng_state,
     i32* __restrict__ d_out_token,
-    const DeviceSampleParamsDev* __restrict__ d_params
+    const DeviceSampleParamsDev* __restrict__ d_params,
+    i32 params_per_batch,
+    const i32* __restrict__ slot_ids_or_null
 ) {
     const u32 b = blockIdx.x;
     if (b >= batch || vocab_slice <= 0) return;
     const u32 tid = threadIdx.x;
 
+    const i32 slot_i = (slot_ids_or_null != nullptr) ? slot_ids_or_null[b] : (i32)b;
+    if (slot_i < 0) {
+        if (tid == 0u) d_out_token[b] = 0;
+        return;
+    }
+    const u32 slot = (u32)slot_i;
+
     // Optional device-scalar parameter override (enables sampling-parameter-invariant CUDA Graphs).
     if (d_params != nullptr) {
-        const DeviceSampleParamsDev dp = *d_params;
+        const DeviceSampleParamsDev dp = (params_per_batch != 0) ? d_params[b] : d_params[0];
         temperature     = dp.temperature;
         top_p           = dp.top_p;
         eps_cut         = dp.eps_cut;
@@ -1079,13 +1098,13 @@ void orbiq_sample_semantic_ras_gpu(
     __shared__ i32   s_hlen;
 
     if (tid == 0u) {
-        const i32 hlen = (d_hist_len_io != nullptr) ? d_hist_len_io[b] : hist_len_scalar;
+        const i32 hlen = (d_hist_len_io != nullptr) ? d_hist_len_io[slot] : hist_len_scalar;
         s_hlen = (hlen > 0) ? hlen : 0;
 
         u32 nrp = 0u;
         u32 nras = 0u;
         if (d_history_ring != nullptr && ring_cap > 0u && s_hlen > 0) {
-            const i32* hring = d_history_ring + (unsigned long long)b * ring_cap;
+            const i32* hring = d_history_ring + (unsigned long long)slot * ring_cap;
             if (rep_penalty > 1.0001f && rep_window > 0u) {
                 u32 w_rp = ((u32)s_hlen < rep_window) ? (u32)s_hlen : rep_window;
                 if (w_rp > ring_cap) w_rp = ring_cap;
@@ -1114,7 +1133,7 @@ void orbiq_sample_semantic_ras_gpu(
         s_n_rp  = nrp;
         s_n_ras = nras;
 
-        u64 rng = (d_rng_state != nullptr) ? d_rng_state[b] : (0x123456789ABCDEF0ULL ^ (u64)b);
+        u64 rng = (d_rng_state != nullptr) ? d_rng_state[slot] : (0x123456789ABCDEF0ULL ^ (u64)slot);
         s_seed0 = rng;
         s_seed1 = rng + 0x9E3779B97F4A7C15ULL;
     }
@@ -1173,12 +1192,12 @@ void orbiq_sample_semantic_ras_gpu(
                 next_s += 0x9E3779B97F4A7C15ULL;
                 if (triggered_ras) next_s += 0x9E3779B97F4A7C15ULL;
             }
-            d_rng_state[b] = next_s;
+            d_rng_state[slot] = next_s;
         }
         if (update_ring != 0 && d_history_ring != nullptr && ring_cap > 0u) {
             const u32 pos = (u32)s_hlen % ring_cap;
-            d_history_ring[(unsigned long long)b * ring_cap + pos] = tok;
-            if (d_hist_len_io != nullptr) d_hist_len_io[b] = s_hlen + 1;
+            d_history_ring[(unsigned long long)slot * ring_cap + pos] = tok;
+            if (d_hist_len_io != nullptr) d_hist_len_io[slot] = s_hlen + 1;
         }
     }
 }

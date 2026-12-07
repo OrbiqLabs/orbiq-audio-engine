@@ -47,6 +47,27 @@ orbiq_status_t run_mtp_decode_step(
     runtime::CudaGraphCache* graph_cache = nullptr
 );
 
+// Batched 13-layer Codebook-MTP decode step (`B = batch_bucket` in `{1, 2, 4, 8}`).
+// All host/device batch arrays are indexed by batch lane `b in [0, batch_bucket)`.
+// Lanes with `slot_ids_host[b] < 0` are dummy padded lanes (KV/RNG untouched, `c_res = 0`).
+// Lanes with `slot_ids_host[b] >= 0 && !is_sem_host[b]` update MTP KV cache without advancing RNG (`c_res = 0`).
+// Output `c_res_out_batched` has row-major shape `[batch_bucket, n_res]`.
+orbiq_status_t run_mtp_decode_step_batched(
+    Drama3ExecContext&              ctx,
+    uint32_t                        batch_bucket,
+    const int32_t*                  slot_ids_host,
+    const uint32_t*                 mtp_pos_host,
+    cuda::DevicePtr                 d_last_h_final,
+    const int32_t*                  c0_host,
+    const bool*                     is_sem_host,
+    const float*                    h_unseen_rows_batched,
+    const cuda::DeviceSampleParams* per_slot_params_host,
+    int32_t*                        c_res_out_batched,
+    cuda::StreamHandle              stream,
+    std::string*                    err_out     = nullptr,
+    runtime::CudaGraphCache*        graph_cache = nullptr
+);
+
 } // namespace orbiq::models::drama3
 
 #endif // ORBIQ_MODELS_DRAMA3_DRAMA3_MTP_H
