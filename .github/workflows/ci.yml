@@ -69,6 +69,7 @@ jobs:
               build-cov/test_format_and_tok_unit \
               build-cov/test_runtime_cpu \
               build-cov/test_model_registry \
+              build-cov/test_longform_and_guards \
               build-cov/test_http_server_unit \
               build-cov/liborbiq_engine.so
 
