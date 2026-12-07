@@ -162,13 +162,22 @@ orbiq_status_t ModelBundleResolver::resolve(
     if (fs::is_directory(p, ec)) {
         dir = p;
         std::vector<fs::path> omoe_files;
-        for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        fs::directory_iterator it(dir, ec);
+        if (ec) {
+            set_err(err_out, "ModelBundleResolver: failed opening directory: " + base_path);
+            return ORBIQ_ERR_IO;
+        }
+        const fs::directory_iterator end;
+        while (it != end) {
+            std::error_code entry_ec;
+            if (it->is_regular_file(entry_ec) && !entry_ec &&
+                ends_with_ci(path_to_utf8(it->path().filename()), ".omoe")) {
+                omoe_files.push_back(it->path());
+            }
+            it.increment(ec);
             if (ec) {
                 set_err(err_out, "ModelBundleResolver: failed enumerating directory: " + base_path);
                 return ORBIQ_ERR_IO;
-            }
-            if (entry.is_regular_file(ec) && ends_with_ci(path_to_utf8(entry.path().filename()), ".omoe")) {
-                omoe_files.push_back(entry.path());
             }
         }
         std::sort(omoe_files.begin(), omoe_files.end(),

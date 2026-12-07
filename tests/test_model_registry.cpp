@@ -231,6 +231,15 @@ ORBIQ_TEST(ModelRegistry, BundleResolverSingleMultiQuantAliasesAndUtf8) {
     REQUIRE_TRUE(write_text_utf8(utf8_dir + "/config.json", "{\"architectures\":[\"FishOmniModel\"]}"));
     REQUIRE_TRUE(write_text_utf8(utf8_dir + "/tokenizer.json", "{}"));
     REQUIRE_TRUE(write_bytes_utf8(utf8_dir + "/codec.pth", {1, 2, 3, 4}));
+    // Non-regular sibling directory & optional dangling symlink must not abort `.omoe` discovery
+    REQUIRE_TRUE(fs::create_directories(ModelBundleResolver::utf8_to_path(utf8_dir + "/nested.omoe")));
+    {
+        std::error_code sym_ec;
+        fs::create_symlink(
+            ModelBundleResolver::utf8_to_path(utf8_dir + "/nonexistent_target.omoe"),
+            ModelBundleResolver::utf8_to_path(utf8_dir + "/dangling.omoe"),
+            sym_ec);
+    }
 
     REQUIRE_EQ(ModelBundleResolver::resolve(utf8_dir, res, &err), ORBIQ_OK);
     std::error_code eq_ec;
@@ -581,6 +590,22 @@ ORBIQ_TEST(ModelRegistry, PinnedExpertStoreDenseLeadingLayersAndW1W2W3) {
     EXPECT_EQ(fp.num_deltanet_layers, 0u);
     EXPECT_GT(fp.pinned_core_weights_bytes, 0ULL);
     EXPECT_GT(fp.routed_experts_bytes, 0ULL);
+
+    // Verify TierPlan::lru_slot_count counts only routed MoE experts (3 MoE layers * 3 experts = 9, NOT 15)
+    orbiq_open_options_t ds_opts{};
+    orbiq_open_options_default(&ds_opts);
+    const TierPlan ds_plan = MemoryPlanner::plan(
+        reader, 0ULL, 8ULL * MemoryPlanner::kGiB, ds_opts, 8ULL * MemoryPlanner::kGiB, false);
+    EXPECT_TRUE(ds_plan.fits_budget);
+    EXPECT_EQ(ds_plan.lru_slot_count, 9u);
+
+    // Also verify Tier H slot cap respects total_routed_experts == 9 (not 15)
+    ds_opts.tier = ORBIQ_TIER_H;
+    const TierPlan ds_tierh = MemoryPlanner::plan(
+        reader, 0ULL, 8ULL * MemoryPlanner::kGiB, ds_opts, 8ULL * MemoryPlanner::kGiB, false);
+    EXPECT_EQ(ds_tierh.tier, ORBIQ_TIER_H);
+    EXPECT_TRUE(ds_tierh.fits_budget);
+    EXPECT_EQ(ds_tierh.lru_slot_count, 9u);
 
     // Verify PinnedExpertStore skips dense leading layers 0..1 cleanly and loads w1/w3/w2 on layers 2..4
     PinnedExpertStore store;

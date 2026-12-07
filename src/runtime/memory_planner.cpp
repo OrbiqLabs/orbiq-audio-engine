@@ -327,11 +327,13 @@ TierPlan MemoryPlanner::plan_from_footprint(
 
     const orbiq_tier_t forced = static_cast<orbiq_tier_t>(opts.tier);
     const uint32_t user_batch = opts.max_batch_size;
-    const uint64_t total_experts =
-        (fp.effective_moe_layers() > 0u && fp.num_experts_per_layer > 0u)
+    const uint64_t total_routed_experts =
+        static_cast<uint64_t>(fp.effective_moe_layers()) * static_cast<uint64_t>(fp.num_experts_per_layer);
+    const uint64_t table_entries =
+        (total_routed_experts > 0ULL)
             ? static_cast<uint64_t>(fp.num_layers) * static_cast<uint64_t>(fp.num_experts_per_layer)
             : 0ULL;
-    const uint64_t table_bytes = total_experts * 56ULL;
+    const uint64_t table_bytes = table_entries * 56ULL;
 
     const uint64_t per_slot_bytes = estimate_per_slot_state_bytes(fp, opts.max_seq_len);
     auto arena_for_batch = [per_slot_bytes](uint32_t B) noexcept -> uint64_t {
@@ -360,7 +362,7 @@ TierPlan MemoryPlanner::plan_from_footprint(
         p.pinned_core_bytes        = fp.pinned_core_weights_bytes + fp.dac_decoder_bytes + p.dense_unpack_extra_bytes;
         p.kv_gdn_arena_bytes       = arena_for_batch(p.max_batch_size);
         p.expert_cache_bytes       = fp.routed_experts_bytes + table_bytes;
-        p.lru_slot_count           = static_cast<uint32_t>(total_experts);
+        p.lru_slot_count           = static_cast<uint32_t>(total_routed_experts);
         p.estimated_peak_vram_bytes = p.pinned_core_bytes + p.kv_gdn_arena_bytes + p.expert_cache_bytes;
         p.fits_budget              = fits;
     };
@@ -474,7 +476,7 @@ TierPlan MemoryPlanner::plan_from_footprint(
             p.kv_gdn_arena_bytes + table_bytes + kTierHSafetyMarginBytes;
 
         // Prefer U6_b256 dense unpack on Tier H when budget still leaves >= 64 expert cache slots.
-        const uint64_t min_u6_slots = std::min<uint64_t>(64ULL, total_experts);
+        const uint64_t min_u6_slots = std::min<uint64_t>(64ULL, total_routed_experts);
         if (fp.dense_q4_bytes > 0ULL &&
             budget >= base_fixed + extra_u6 + min_u6_slots * slot_sz) {
             p.dense_unpack_mode        = DenseUnpackMode::U6_b256;
@@ -490,11 +492,11 @@ TierPlan MemoryPlanner::plan_from_footprint(
             p.pinned_core_bytes + p.kv_gdn_arena_bytes + table_bytes + kTierHSafetyMarginBytes;
         const uint64_t avail_for_lru = (budget > fixed_bytes) ? (budget - fixed_bytes) : 0ULL;
         const uint64_t raw_slots     = avail_for_lru / slot_sz;
-        p.lru_slot_count             = static_cast<uint32_t>(std::min(raw_slots, total_experts));
+        p.lru_slot_count             = static_cast<uint32_t>(std::min(raw_slots, total_routed_experts));
         p.expert_cache_bytes         = static_cast<uint64_t>(p.lru_slot_count) * slot_sz + table_bytes;
         p.estimated_peak_vram_bytes  = p.pinned_core_bytes + p.kv_gdn_arena_bytes + p.expert_cache_bytes;
 
-        const uint64_t min_required_slots = std::min<uint64_t>(8ULL, total_experts);
+        const uint64_t min_required_slots = std::min<uint64_t>(8ULL, total_routed_experts);
         p.fits_budget = (budget > 0ULL) &&
                         (p.estimated_peak_vram_bytes <= budget) &&
                         (static_cast<uint64_t>(p.lru_slot_count) >= min_required_slots);
