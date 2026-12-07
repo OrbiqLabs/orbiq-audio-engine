@@ -289,7 +289,7 @@ private:
     std::mutex                   batch_mu_;
     std::condition_variable      batch_cv_;
     std::deque<std::shared_ptr<BatchJob>> batch_queue_;
-    bool                         batch_stop_ = false;
+    std::atomic<bool>            batch_stop_{false};
     std::thread                  batch_worker_thread_;
 
     std::atomic<uint64_t>        vram_free_at_open_{0ULL};

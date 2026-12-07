@@ -466,14 +466,14 @@ void Drama3Runner::stop_batch_worker() noexcept {
     if (batch_worker_thread_.joinable()) {
         {
             std::lock_guard<std::mutex> lk(batch_mu_);
-            batch_stop_ = true;
+            batch_stop_.store(true, std::memory_order_release);
             leftovers.swap(batch_queue_);
         }
         batch_cv_.notify_all();
         batch_worker_thread_.join();
     } else {
         std::lock_guard<std::mutex> lk(batch_mu_);
-        batch_stop_ = false;
+        batch_stop_.store(false, std::memory_order_release);
         leftovers.swap(batch_queue_);
     }
     for (auto& job : leftovers) {
@@ -923,7 +923,7 @@ orbiq_status_t Drama3Runner::load(
     if (max_b > 1u) {
         {
             std::lock_guard<std::mutex> lk(batch_mu_);
-            batch_stop_ = false;
+            batch_stop_.store(false, std::memory_order_release);
             batch_queue_.clear();
         }
         batch_worker_thread_ = std::thread(&Drama3Runner::batch_worker_loop, this);
@@ -2020,7 +2020,7 @@ orbiq_status_t Drama3Runner::submit_batch_job(std::shared_ptr<BatchJob> job) {
     if (!job) return ORBIQ_ERR_INVALID_ARG;
     {
         std::lock_guard<std::mutex> lk(batch_mu_);
-        if (batch_stop_ || !batch_worker_thread_.joinable()) {
+        if (batch_stop_.load(std::memory_order_acquire) || !batch_worker_thread_.joinable()) {
             return ORBIQ_ERR_CANCELLED;
         }
         batch_queue_.push_back(job);
@@ -2038,7 +2038,7 @@ void Drama3Runner::batch_worker_loop() noexcept {
         std::deque<std::shared_ptr<BatchJob>> leftovers;
         {
             std::lock_guard<std::mutex> lk(batch_mu_);
-            batch_stop_ = true;
+            batch_stop_.store(true, std::memory_order_release);
             leftovers.swap(batch_queue_);
         }
         for (auto& j : leftovers) {
@@ -2117,7 +2117,28 @@ void Drama3Runner::batch_worker_loop() noexcept {
     PendingDacJob                          pending_dac{};
     uint32_t                               pending_topk_lanes = 0u;
     bool                                   promo_in_flight    = false;
+    bool                                   bb_h2d_pending     = false;
     uint64_t                               step_counter       = 0ULL;
+
+    cuda::CudaEvent bb_h2d_ev;
+    if (const orbiq_status_t ev_st = bb_h2d_ev.create(driver_, cuda::kCuEventDisableTiming); ev_st != ORBIQ_OK) {
+        const std::string err = "Drama3Runner batch worker: failed creating bb_h2d_ev";
+        std::deque<std::shared_ptr<BatchJob>> leftovers;
+        {
+            std::lock_guard<std::mutex> lk(batch_mu_);
+            batch_stop_.store(true, std::memory_order_release);
+            leftovers.swap(batch_queue_);
+        }
+        for (auto& j : leftovers) {
+            if (!j) continue;
+            std::lock_guard<std::mutex> jlk(j->done_mu);
+            j->status    = ev_st;
+            j->error_msg = err;
+            j->completed = true;
+            j->done_cv.notify_all();
+        }
+        return;
+    }
 
     std::vector<float>                    batch_unseen_stage(static_cast<size_t>(ws_cap) * H, 0.0f);
     std::vector<int32_t>                  c_res_batched(static_cast<size_t>(ws_cap) * std::max<uint32_t>(n_res, 1u), 0);
@@ -2258,6 +2279,7 @@ void Drama3Runner::batch_worker_loop() noexcept {
         if (async_dma_.copy_stream()) (void)driver_.stream_synchronize(async_dma_.copy_stream());
         pending_topk_lanes = 0u;
         promo_in_flight    = false;
+        bb_h2d_pending     = false;
     };
 
     auto admit_synth_job = [&](const std::shared_ptr<BatchJob>& job) {
@@ -2336,6 +2358,7 @@ void Drama3Runner::batch_worker_loop() noexcept {
         if (async_dma_.copy_stream()) (void)driver_.stream_synchronize(async_dma_.copy_stream());
         pending_topk_lanes = 0u;
         promo_in_flight    = false;
+        bb_h2d_pending     = false;
         for (auto& r : active_reqs) {
             (void)scheduler_.cancel_request(r.req_id, st_c);
             finalize_req_entry(r, r.cancelled ? ORBIQ_ERR_CANCELLED : st,
@@ -2346,18 +2369,25 @@ void Drama3Runner::batch_worker_loop() noexcept {
     };
 
     for (;;) {
+        // 0. Prompt shutdown abort even while active slots are mid-decode.
+        if (batch_stop_.load(std::memory_order_acquire)) {
+            break;
+        }
+
         // 1. Drain newly queued jobs non-blocking (wait only when completely idle).
         std::deque<std::shared_ptr<BatchJob>> incoming;
         bool should_exit = false;
         {
             std::unique_lock<std::mutex> lk(batch_mu_);
             if (batch_queue_.empty() && active_reqs.empty() && deferred_evals.empty() && !scheduler_.has_pending_work()) {
-                batch_cv_.wait(lk, [&]() { return batch_stop_ || !batch_queue_.empty(); });
+                batch_cv_.wait(lk, [&]() {
+                    return batch_stop_.load(std::memory_order_acquire) || !batch_queue_.empty();
+                });
             }
-            if (!batch_queue_.empty()) {
-                incoming.swap(batch_queue_);
-            } else if (batch_stop_ && active_reqs.empty() && deferred_evals.empty() && !scheduler_.has_pending_work()) {
+            if (batch_stop_.load(std::memory_order_acquire)) {
                 should_exit = true;
+            } else if (!batch_queue_.empty()) {
+                incoming.swap(batch_queue_);
             }
         }
         if (should_exit) break;
@@ -2489,7 +2519,7 @@ void Drama3Runner::batch_worker_loop() noexcept {
                 }
                 deferred_evals.clear();
             }
-            if (batch_stop_) break;
+            if (batch_stop_.load(std::memory_order_acquire)) break;
             continue;
         }
 
@@ -2532,6 +2562,8 @@ void Drama3Runner::batch_worker_loop() noexcept {
         }
 
         if (step.kind == runtime::ScheduledStepKind::ChunkedPrefill) {
+            // `ChunkedPrefill` may execute `B == 1` tails overwriting `ws_.d_step_topk_log` / `h_step_topk_pinned`.
+            pending_topk_lanes = 0u;
             ActiveBatchReq* r = find_active(step.prefill_req_id);
             if (!r) {
                 (void)scheduler_.cancel_request(step.prefill_req_id, st_c);
@@ -2715,6 +2747,17 @@ void Drama3Runner::batch_worker_loop() noexcept {
             }
         }
 
+        // Ensure prior non-graph pinned H2D (`ws_.h_slot_ids_pinned` / `ws_.h_decode_seq_lens_pinned`)
+        // has been consumed by GPU before overwriting pinned staging for Stage 5A.
+        if (bb_h2d_pending) {
+            st = bb_h2d_ev.synchronize();
+            bb_h2d_pending = false;
+            if (st != ORBIQ_OK) {
+                fail_all_active(st, "Pinned backbone step scalar H2D sync failed");
+                continue;
+            }
+        }
+
         // Gather each active slot's saved `d_last_h_final` into contiguous batch lanes `ws_.d_last_h_final[0..bucket)`.
         int32_t* h_sem_slots = static_cast<int32_t*>(ws_.h_slot_ids_pinned.host_ptr());
         auto*    h_sem_pars  = static_cast<cuda::DeviceSampleParams*>(ws_.h_sem_params_pinned.host_ptr());
@@ -2830,7 +2873,10 @@ void Drama3Runner::batch_worker_loop() noexcept {
             if (r->job->cancel_flag && r->job->cancel_flag->load(std::memory_order_acquire)) {
                 r->cancelled = true;
             }
-            if (r->cancelled || r->error_st != ORBIQ_OK) {
+            const bool guard_aborted_now =
+                (r->job->guard_opt != nullptr &&
+                 r->job->guard_opt->abort_reason() != drama3::GuardAbortReason::None);
+            if (r->cancelled || r->error_st != ORBIQ_OK || guard_aborted_now) {
                 eos_flags[b] = true;
                 continue;
             }
@@ -2938,11 +2984,14 @@ void Drama3Runner::batch_worker_loop() noexcept {
             continue;
         }
 
-        // Check if `enqueue_async_dac` discovered any cancelled or errored sibling from a prior flushed DAC chunk.
+        // Check if `enqueue_async_dac` discovered any cancelled/errored/guard-aborted sibling from a flushed DAC chunk.
         for (uint32_t b = 0u; b < active_n; ++b) {
             if (bb_slots[b] < 0) continue;
             const ActiveBatchReq* r = find_active(step.decode_items[b].req_id);
-            if (!r || r->cancelled || r->error_st != ORBIQ_OK) {
+            const bool guard_aborted_now =
+                (r != nullptr && r->job->guard_opt != nullptr &&
+                 r->job->guard_opt->abort_reason() != drama3::GuardAbortReason::None);
+            if (!r || r->cancelled || r->error_st != ORBIQ_OK || guard_aborted_now) {
                 bb_slots[b]    = -1;
                 bb_seq_lens[b] = 0;
                 std::memset(ws_.h_in_rows.data() + static_cast<size_t>(b) * H, 0,
@@ -2992,7 +3041,9 @@ void Drama3Runner::batch_worker_loop() noexcept {
                     if ((st = driver_.memcpy_htod_async(ws_.d_slot_ids, h_bb_slots,
                                                         bucket * sizeof(int32_t), st_c)) == ORBIQ_OK &&
                         (st = driver_.memcpy_htod_async(ws_.d_decode_seq_lens, h_bb_sl,
-                                                        bucket * sizeof(int32_t), st_c)) == ORBIQ_OK) {
+                                                        bucket * sizeof(int32_t), st_c)) == ORBIQ_OK &&
+                        (st = bb_h2d_ev.record(st_c)) == ORBIQ_OK) {
+                        bb_h2d_pending = true;
                         st = drama3::run_backbone_decode_step_batched(
                             ctx, bucket, ws_.d_slot_ids, ws_.d_decode_seq_lens, st_c, &step_err);
                     }
@@ -3076,6 +3127,7 @@ void Drama3Runner::batch_worker_loop() noexcept {
         if (!cancel_post_ids.empty() || !finish_post_ids.empty()) {
             (void)driver_.stream_synchronize(st_c);
             if (dac_stream_.valid()) (void)driver_.stream_synchronize(st_d);
+            bb_h2d_pending = false;
         }
 
         for (uint64_t cid : cancel_post_ids) {

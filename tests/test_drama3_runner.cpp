@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -325,7 +326,7 @@ ORBIQ_TEST(Drama3RunnerE2E, LoadPrefillParityDeterminismCancelRasAndRefPrefixCac
     EXPECT_GT(tel_s1.expert_cache_hits, 0ULL);
     EXPECT_LE(tel_s1.peak_vram_bytes, kTierHMaxVramBytes);
 
-    // 5. Mid-stream cancellation with exact 0 B live VRAM leak
+    // 5. Mid-stream cancellation with exact 0 B live VRAM leak (both pcm_cb and atomic cancel_flag)
     {
         const uint64_t vram_before_cancel = runner->vram_used_bytes();
         PcmCollector pcm_cancel{};
@@ -337,6 +338,26 @@ ORBIQ_TEST(Drama3RunnerE2E, LoadPrefillParityDeterminismCancelRasAndRefPrefixCac
         EXPECT_FALSE(runner->expert_cache().is_borrow_active());
         EXPECT_EQ(runner->expert_cache().usable_slots(), runner->expert_cache().capacity_slots());
         EXPECT_EQ(runner->vram_used_bytes(), vram_before_cancel); // Exact 0 B leak!
+        EXPECT_LE(runner->peak_vram_bytes(), kTierHMaxVramBytes);
+
+        // Also test live std::atomic<bool> cancel_flag via synthesize_tts_cancellable() in B == 1
+        struct AtomicCancelCtx {
+            std::atomic<bool>* flag = nullptr;
+            uint32_t           callbacks = 0u;
+        };
+        std::atomic<bool> cancel_flag{false};
+        AtomicCancelCtx cctx{&cancel_flag, 0u};
+        auto flip_flag_cb = [](const float*, size_t, uint32_t, void* ud) -> int {
+            auto* c = static_cast<AtomicCancelCtx*>(ud);
+            ++c->callbacks;
+            c->flag->store(true, std::memory_order_release);
+            return 0; // Return 0 to prove cancel_flag triggers cancellation cleanly!
+        };
+        orbiq_telemetry_t tel_cf{};
+        EXPECT_EQ(runner->synthesize_tts_cancellable(speech_req, flip_flag_cb, &cctx, &cancel_flag, &tel_cf, &err),
+                  ORBIQ_ERR_CANCELLED);
+        EXPECT_EQ(cctx.callbacks, 1u);
+        EXPECT_EQ(runner->vram_used_bytes(), vram_before_cancel);
         EXPECT_LE(runner->peak_vram_bytes(), kTierHMaxVramBytes);
     }
 
@@ -541,99 +562,111 @@ ORBIQ_TEST(Drama3RunnerE2E, ContinuousBatchingB2ParityCancelAndMultiVoiceLru) {
 
     const uint64_t vram_baseline = r.vram_used_bytes();
 
-    // 2. Concurrent B=2: reqA (temp=0, seed=42, 16 frames) + reqB (temp=0.7, seed=101, 20 frames)
+    // 2. Concurrent B=2 cross-slot isolation proof:
+    //    Pair reqA (temp=0, seed=42, 16 frames) with two completely distinct short (<= 32 tok, 1 chunk)
+    //    concurrent partners reqB1 and reqB2. Verify batched_decode_steps() advances by >= 16 on each pair
+    //    AND reqA produces bit-exact 160/160 codes across both pairs (zero cross-slot leakage!).
     {
-        TtsRequest reqB{};
-        reqB.text_utf8 = "Xin chào Việt Nam, luồng thứ hai đang chạy song song.";
-        init_tts_params(reqB.params);
-        reqB.params.temperature        = 0.7f;
-        reqB.params.top_p              = 0.8f;
-        reqB.params.top_k              = 30u;
-        reqB.params.repetition_penalty = 1.05f;
-        reqB.params.max_audio_frames   = 20u;
-        reqB.params.seed               = 101ULL;
+        auto run_pair = [&](
+            const char*           partner_text,
+            float                 partner_temp,
+            uint64_t              partner_seed,
+            std::vector<int32_t>& out_codes_A,
+            std::vector<int32_t>& out_codes_B,
+            PcmCollector&         out_pcmA,
+            PcmCollector&         out_pcmB,
+            orbiq_telemetry_t&    out_telA,
+            orbiq_telemetry_t&    out_telB,
+            uint64_t&             out_batched_delta
+        ) {
+            TtsRequest reqB{};
+            reqB.text_utf8 = partner_text;
+            init_tts_params(reqB.params);
+            reqB.params.temperature        = partner_temp;
+            reqB.params.top_p              = 0.8f;
+            reqB.params.top_k              = 30u;
+            reqB.params.repetition_penalty = 1.05f;
+            reqB.params.max_audio_frames   = 20u;
+            reqB.params.seed               = partner_seed;
 
-        std::vector<int32_t> codes_A_b2, codes_B_b2;
-        PcmCollector pcmA{}, pcmB{};
-        orbiq_telemetry_t telA{}, telB{};
-        std::string errA, errB;
-        orbiq_status_t stA = ORBIQ_ERR_INTERNAL, stB = ORBIQ_ERR_INTERNAL;
+            std::string errA, errB;
+            orbiq_status_t stA = ORBIQ_ERR_INTERNAL, stB = ORBIQ_ERR_INTERNAL;
+            const uint64_t steps_before = r.batched_decode_steps();
 
-        std::mutex start_mu;
-        std::condition_variable start_cv;
-        int ready_threads = 0;
-        bool go = false;
-        auto wait_barrier = [&]() {
-            std::unique_lock<std::mutex> lk(start_mu);
-            ++ready_threads;
-            if (ready_threads == 2) start_cv.notify_all();
-            start_cv.wait(lk, [&]() { return go; });
+            std::atomic<bool> partner_started{false};
+            std::thread thB([&]() {
+                partner_started.store(true, std::memory_order_release);
+                stB = r.synthesize_tts_with_codes(reqB, out_codes_B, collect_pcm_cb, &out_pcmB, &out_telB, &errB);
+            });
+            std::thread thA([&]() {
+                while (!partner_started.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                // Brief stagger ensures reqB begins prefill first so all 16 frames of reqA overlap in B=2.
+                std::this_thread::sleep_for(std::chrono::milliseconds(3));
+                stA = r.synthesize_tts_with_codes(reqA, out_codes_A, collect_pcm_cb, &out_pcmA, &out_telA, &errA);
+            });
+
+            thB.join();
+            thA.join();
+            out_batched_delta = r.batched_decode_steps() - steps_before;
+
+            REQUIRE_EQ(stA, ORBIQ_OK);
+            REQUIRE_EQ(stB, ORBIQ_OK);
+            EXPECT_EQ(out_telA.generated_tokens, 16ULL);
+            EXPECT_EQ(out_telB.generated_tokens, 20ULL);
+
+            double rmsA = 0.0, rmsB = 0.0;
+            float  peakA = 0.0f, peakB = 0.0f;
+            REQUIRE_TRUE(compute_pcm_stats(out_pcmA.samples, rmsA, peakA));
+            REQUIRE_TRUE(compute_pcm_stats(out_pcmB.samples, rmsB, peakB));
+            EXPECT_GT(rmsA, 0.005);
+            EXPECT_LE(peakA, 1.0f);
+            EXPECT_GT(rmsB, 0.005);
+            EXPECT_LE(peakB, 1.0f);
         };
 
-        std::thread thA([&]() {
-            wait_barrier();
-            stA = r.synthesize_tts_with_codes(reqA, codes_A_b2, collect_pcm_cb, &pcmA, &telA, &errA);
-        });
-        std::thread thB([&]() {
-            wait_barrier();
-            stB = r.synthesize_tts_with_codes(reqB, codes_B_b2, collect_pcm_cb, &pcmB, &telB, &errB);
-        });
+        std::vector<int32_t> codes_A_p1, codes_B_p1, codes_A_p2, codes_B_p2;
+        PcmCollector pcmA1{}, pcmB1{}, pcmA2{}, pcmB2{};
+        orbiq_telemetry_t telA1{}, telB1{}, telA2{}, telB2{};
+        uint64_t delta_p1 = 0ULL, delta_p2 = 0ULL;
 
-        {
-            std::unique_lock<std::mutex> lk(start_mu);
-            start_cv.wait(lk, [&]() { return ready_threads == 2; });
-            go = true;
-        }
-        start_cv.notify_all();
-        thA.join();
-        thB.join();
-
-        REQUIRE_EQ(stA, ORBIQ_OK);
-        REQUIRE_EQ(stB, ORBIQ_OK);
-
-        double rmsA = 0.0, rmsB = 0.0;
-        float  peakA = 0.0f, peakB = 0.0f;
-        REQUIRE_TRUE(compute_pcm_stats(pcmA.samples, rmsA, peakA));
-        REQUIRE_TRUE(compute_pcm_stats(pcmB.samples, rmsB, peakB));
-        EXPECT_GT(rmsA, 0.005);
-        EXPECT_LE(peakA, 1.0f);
-        EXPECT_GT(rmsB, 0.005);
-        EXPECT_LE(peakB, 1.0f);
+        run_pair("Alpha partner concurrent voice test.", 0.7f, 101ULL,
+                 codes_A_p1, codes_B_p1, pcmA1, pcmB1, telA1, telB1, delta_p1);
+        run_pair("Beta second completely distinct prompt.", 0.9f, 202ULL,
+                 codes_A_p2, codes_B_p2, pcmA2, pcmB2, telA2, telB2, delta_p2);
 
         EXPECT_GE(r.max_observed_batch_size(), 2u);
-        EXPECT_GT(r.batched_decode_steps(), 0ULL);
-        EXPECT_NE(codes_A_b2, codes_B_b2);
+        EXPECT_GE(delta_p1, 16ULL);
+        EXPECT_GE(delta_p2, 16ULL);
+        EXPECT_NE(codes_A_p1, codes_B_p1);
+        EXPECT_NE(codes_A_p2, codes_B_p2);
+        EXPECT_NE(codes_B_p1, codes_B_p2);
+        EXPECT_EQ(codes_A_p1.size(), 16u * r.config().mtp.num_codebooks);
+        EXPECT_EQ(codes_A_p1, codes_A_p2); // Bit-exact 160/160 codes across distinct B=2 partners!
+        EXPECT_EQ(codes_A_p1[0], codes_b1[0]);
 
-        const uint32_t n_cb = r.config().mtp.num_codebooks;
-        const size_t min_frames = std::min(codes_b1.size(), codes_A_b2.size()) / n_cb;
-        REQUIRE_GT(min_frames, 0u);
-        size_t c0_matches = 0u;
-        size_t full_code_matches = 0u;
-        for (size_t fi = 0u; fi < min_frames; ++fi) {
-            if (codes_b1[fi * n_cb] == codes_A_b2[fi * n_cb]) ++c0_matches;
-            for (uint32_t cb = 0u; cb < n_cb; ++cb) {
-                if (codes_b1[fi * n_cb + cb] == codes_A_b2[fi * n_cb + cb]) ++full_code_matches;
-            }
-        }
-        const double c0_ratio = static_cast<double>(c0_matches) / static_cast<double>(min_frames);
-        std::printf("[B=2 concurrent] max_b=%u batched_steps=%llu framesA=%zu framesB=%zu "
-                    "c0_match=%zu/%zu (%.1f%%) full_codes=%zu/%zu rmsA=%.4f rmsB=%.4f peak_vram=%.2f MiB\n",
+        double rmsA1 = 0.0;
+        float  peakA1 = 0.0f;
+        REQUIRE_TRUE(compute_pcm_stats(pcmA1.samples, rmsA1, peakA1));
+        std::printf("[B=2 concurrent isolation] max_b=%u steps_p1=%llu steps_p2=%llu "
+                    "codesA=%zu bit_exact=%d rmsA=%.4f peak_vram=%.2f MiB\n",
                     r.max_observed_batch_size(),
-                    static_cast<unsigned long long>(r.batched_decode_steps()),
-                    codes_A_b2.size() / n_cb, codes_B_b2.size() / n_cb,
-                    c0_matches, min_frames, 100.0 * c0_ratio,
-                    full_code_matches, min_frames * n_cb, rmsA, rmsB,
+                    static_cast<unsigned long long>(delta_p1),
+                    static_cast<unsigned long long>(delta_p2),
+                    codes_A_p1.size(), (codes_A_p1 == codes_A_p2) ? 1 : 0, rmsA1,
                     static_cast<double>(r.peak_vram_bytes()) / static_cast<double>(kMiB));
-        EXPECT_EQ(codes_A_b2[0], codes_b1[0]);
+
         EXPECT_EQ(r.kv_pool().free_kv_pages(), total_pages);
         EXPECT_EQ(r.vram_used_bytes(), vram_baseline);
         EXPECT_LE(r.peak_vram_bytes(), kTierHMaxVramBytes);
     }
 
-    // 3. Mid-batch per-slot cancellation isolation (reqC cancels on chunk 1, reqD finishes 24 frames cleanly)
+    // 3. Mid-batch per-slot cancellation isolation via live std::atomic<bool> cancel_flag
+    //    (reqC sets cancel_flag on chunk 1 via synthesize_tts_cancellable, reqD finishes 24 frames cleanly)
     {
         TtsRequest reqC{};
-        reqC.text_utf8 = "This cancelled slot produces at least sixteen frames and cancels on chunk one cleanly.";
+        reqC.text_utf8 = "Cancelled slot produces sixteen frames then flips atomic cancel.";
         init_tts_params(reqC.params);
         reqC.params.temperature      = 0.5f;
         reqC.params.top_k            = 30u;
@@ -642,7 +675,7 @@ ORBIQ_TEST(Drama3RunnerE2E, ContinuousBatchingB2ParityCancelAndMultiVoiceLru) {
         reqC.params.seed             = 77ULL;
 
         TtsRequest reqD{};
-        reqD.text_utf8 = "Surviving request D continues generating clean speech while sibling cancels.";
+        reqD.text_utf8 = "Surviving slot D generates clean speech.";
         init_tts_params(reqD.params);
         reqD.params.temperature      = 0.5f;
         reqD.params.top_k            = 30u;
@@ -650,43 +683,45 @@ ORBIQ_TEST(Drama3RunnerE2E, ContinuousBatchingB2ParityCancelAndMultiVoiceLru) {
         reqD.params.max_audio_frames = 24u;
         reqD.params.seed             = 88ULL;
 
-        PcmCollector pcmC{}, pcmD{};
-        pcmC.cancel_after_first = true;
+        struct CancelSlotCtx {
+            std::atomic<bool>* flag      = nullptr;
+            uint32_t           callbacks = 0u;
+        };
+        std::atomic<bool> cancelC{false};
+        CancelSlotCtx ctxC{&cancelC, 0u};
+        auto cb_cancel_C = [](const float*, size_t, uint32_t, void* ud) -> int {
+            auto* c = static_cast<CancelSlotCtx*>(ud);
+            ++c->callbacks;
+            c->flag->store(true, std::memory_order_release);
+            return 0; // Return 0 to exercise live cancel_flag check on chunk 1!
+        };
+
+        PcmCollector pcmD{};
         orbiq_telemetry_t telC{}, telD{};
         std::string errC, errD;
         orbiq_status_t stC = ORBIQ_OK, stD = ORBIQ_ERR_INTERNAL;
+        const uint64_t steps_before_cancel = r.batched_decode_steps();
 
-        std::mutex start_mu;
-        std::condition_variable start_cv;
-        int ready_threads = 0;
-        bool go = false;
-        auto wait_barrier = [&]() {
-            std::unique_lock<std::mutex> lk(start_mu);
-            ++ready_threads;
-            if (ready_threads == 2) start_cv.notify_all();
-            start_cv.wait(lk, [&]() { return go; });
-        };
-
-        std::thread thC([&]() {
-            wait_barrier();
-            stC = r.synthesize_tts(reqC, collect_pcm_cb, &pcmC, &telC, &errC);
-        });
+        std::atomic<bool> d_started{false};
         std::thread thD([&]() {
-            wait_barrier();
+            d_started.store(true, std::memory_order_release);
             stD = r.synthesize_tts(reqD, collect_pcm_cb, &pcmD, &telD, &errD);
         });
+        std::thread thC([&]() {
+            while (!d_started.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(3));
+            stC = r.synthesize_tts_cancellable(reqC, cb_cancel_C, &ctxC, &cancelC, &telC, &errC);
+        });
 
-        {
-            std::unique_lock<std::mutex> lk(start_mu);
-            start_cv.wait(lk, [&]() { return ready_threads == 2; });
-            go = true;
-        }
-        start_cv.notify_all();
-        thC.join();
         thD.join();
+        thC.join();
 
+        const uint64_t cancel_batched_steps = r.batched_decode_steps() - steps_before_cancel;
+        EXPECT_GT(cancel_batched_steps, 0ULL);
         EXPECT_EQ(stC, ORBIQ_ERR_CANCELLED);
-        EXPECT_EQ(pcmC.callbacks, 1u);
+        EXPECT_EQ(ctxC.callbacks, 1u);
         REQUIRE_EQ(stD, ORBIQ_OK);
         EXPECT_EQ(telD.generated_tokens, 24ULL);
         double rmsD = 0.0;

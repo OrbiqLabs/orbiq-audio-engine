@@ -503,6 +503,7 @@ ORBIQ_TEST(CApiAndServerE2E, ConcurrentBatchingB2HttpSpeechZeroLeak) {
         EXPECT_GT(rms, 0.005);
         EXPECT_LE(peak, 1.0f);
     }
+    EXPECT_NE(r1.body, r2.body);
 
     orbiq_model_info_t info_after{};
     info_after.struct_size = sizeof(orbiq_model_info_t);
