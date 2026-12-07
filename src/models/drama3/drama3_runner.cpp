@@ -497,14 +497,14 @@ orbiq_status_t Drama3Runner::load(
     const uint64_t used_so_far = driver_.live_alloc_bytes();
     constexpr uint64_t kSafetyReserve   = 128ULL * 1024ULL * 1024ULL;
     constexpr uint64_t kMinFreeHeadroom = 64ULL * 1024ULL * 1024ULL;
-    constexpr uint64_t kTierHAllocCap   = 4650ULL * 1024ULL * 1024ULL;
-    constexpr uint64_t kSmallGpuMaxVram = 6656ULL * 1024ULL * 1024ULL;
 
     // Never exceed `plan_.vram_budget_bytes` (which already accounts for WDDM reserve & explicit
     // `--vram-budget-mb`); only enforce `kTierHAllocCap` on <= 6.5 GiB Windows WDDM GPUs when
     // the user did not specify an explicit `--vram-budget-mb`.
     uint64_t eff_budget = plan_.vram_budget_bytes;
 #if defined(_WIN32)
+    constexpr uint64_t kTierHAllocCap   = 4650ULL * 1024ULL * 1024ULL;
+    constexpr uint64_t kSmallGpuMaxVram = 6656ULL * 1024ULL * 1024ULL;
     if (plan_.tier == ORBIQ_TIER_H && opts.vram_budget_mb == 0u && vram_total_at_open_ <= kSmallGpuMaxVram) {
         eff_budget = std::min(eff_budget, kTierHAllocCap);
     }
@@ -515,7 +515,6 @@ orbiq_status_t Drama3Runner::load(
     const uint64_t live_rem = (free_now > kMinFreeHeadroom) ? (free_now - kMinFreeHeadroom) : 0ULL;
     const uint64_t table_bytes = static_cast<uint64_t>(total_experts) * sizeof(cuda::DeviceExpertSlot);
     const uint32_t min_slots   = std::min<uint32_t>(8u, total_experts);
-    const uint64_t min_cache_total = table_bytes + static_cast<uint64_t>(min_slots) * slot_bytes;
 
     uint64_t avail_for_cache = std::min(budget_rem, live_rem);
 #if defined(_WIN32)
@@ -524,6 +523,7 @@ orbiq_status_t Drama3Runner::load(
     // via WDDM surface paging. When live_rem falls below the minimum cache floor on Tier H while
     // `budget_rem` still has headroom, cap the fallback LRU cache to 256 MiB so we stay responsive
     // without thrashing desktop VRAM.
+    const uint64_t min_cache_total = table_bytes + static_cast<uint64_t>(min_slots) * slot_bytes;
     if (opts.tier != ORBIQ_TIER_S && opts.tier != ORBIQ_TIER_M &&
         avail_for_cache < min_cache_total && budget_rem >= min_cache_total) {
         constexpr uint64_t kWddmContendedFallbackCap = 256ULL * 1024ULL * 1024ULL;
