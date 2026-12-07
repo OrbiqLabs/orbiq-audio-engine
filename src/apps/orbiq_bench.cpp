@@ -2,6 +2,7 @@
 #include "backend/cuda/cuda_driver.h"
 #include "backend/cuda/ptx_registry.h"
 #include "format/omoe_reader.h"
+#include "models/model_bundle_resolver.h"
 #include "orbiq/engine.h"
 
 #include <algorithm>
@@ -11,7 +12,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
-#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <limits>
@@ -188,92 +188,6 @@ const char* tier_name(uint32_t tier) noexcept {
         case ORBIQ_TIER_H:    return "H";
         default:              return "UNKNOWN";
     }
-}
-
-std::string resolve_omoe_file(const std::string& path_utf8, bool& has_codec_pth, std::string* err_out = nullptr) {
-    namespace fs = std::filesystem;
-    std::string base_path = path_utf8;
-    std::string quant_hint;
-    const size_t colon = path_utf8.rfind(':');
-    if (colon != std::string::npos && colon > 1u) {
-        const std::string tail = path_utf8.substr(colon + 1u);
-        if (!tail.empty() && tail.find('/') == std::string::npos && tail.find('\\') == std::string::npos) {
-            base_path = path_utf8.substr(0u, colon);
-            quant_hint = tail;
-        }
-    }
-
-    const auto* u8 = reinterpret_cast<const char8_t*>(base_path.data());
-    const fs::path p(std::u8string_view(u8, base_path.size()));
-    std::error_code ec;
-    if (fs::is_directory(p, ec)) {
-        has_codec_pth = fs::is_regular_file(p / "codec.pth", ec);
-        std::vector<fs::path> omoe_files;
-        for (const auto& entry : fs::directory_iterator(p, ec)) {
-            if (!entry.is_regular_file(ec)) continue;
-            const auto ext = entry.path().extension().string();
-            if (ext == ".omoe" || ext == ".OMOE") {
-                omoe_files.push_back(entry.path());
-            }
-        }
-        std::sort(omoe_files.begin(), omoe_files.end());
-
-        auto to_utf8 = [](const fs::path& fp) -> std::string {
-            const auto s = fp.u8string();
-            return std::string(reinterpret_cast<const char*>(s.data()), s.size());
-        };
-        auto to_upper = [](std::string_view sv) -> std::string {
-            std::string out;
-            out.reserve(sv.size());
-            for (unsigned char c : sv) out.push_back(static_cast<char>(std::toupper(c)));
-            return out;
-        };
-
-        if (!quant_hint.empty()) {
-            std::string q = to_upper(quant_hint);
-            std::replace(q.begin(), q.end(), '-', '_');
-            if (q == "Q2_PRO") q = "OQ2_M";
-            else if (q == "Q4_STUDIO") q = "OQ4_L";
-            for (const auto& fp : omoe_files) {
-                const std::string fname = to_upper(to_utf8(fp.filename()));
-                std::string stem = to_upper(to_utf8(fp.stem()));
-                std::replace(stem.begin(), stem.end(), '-', '_');
-                const bool exact_suffix =
-                    (stem.size() > q.size() &&
-                     stem[stem.size() - q.size() - 1u] == '_' &&
-                     stem.compare(stem.size() - q.size(), q.size(), q) == 0);
-                if (fname == q || stem == q || exact_suffix) {
-                    return to_utf8(fp);
-                }
-            }
-            if (err_out) {
-                *err_out = "No .omoe file matching quant '" + quant_hint + "' found in " + base_path;
-            }
-            return {};
-        }
-        if (fs::is_regular_file(p / "model.omoe", ec)) {
-            return to_utf8(p / "model.omoe");
-        }
-        if (omoe_files.size() == 1u) {
-            return to_utf8(omoe_files.front());
-        }
-        if (omoe_files.empty()) {
-            if (err_out) *err_out = "No .omoe file found in bundle directory: " + base_path;
-            return {};
-        }
-        if (err_out) {
-            std::string avail;
-            for (size_t i = 0u; i < omoe_files.size(); ++i) {
-                if (i > 0u) avail += ", ";
-                avail += to_utf8(omoe_files[i].filename());
-            }
-            *err_out = "Multiple .omoe quants found in " + base_path + " (" + avail +
-                       "); pass an explicit .omoe path or --quant <QUANT>";
-        }
-        return {};
-    }
-    has_codec_pth = fs::is_regular_file(p.parent_path() / "codec.pth", ec);
-    return base_path;
 }
 
 struct MicroBenchResult {
@@ -660,30 +574,28 @@ int main(int argc, char** argv) {
             for (unsigned char c : s) out.push_back(static_cast<char>(std::tolower(c)));
             return out;
         };
-        const size_t colon = model_path.rfind(':');
-        if (colon != std::string::npos && colon > 1u) {
-            const std::string tail = model_path.substr(colon + 1u);
-            if (!tail.empty() && tail.find('/') == std::string::npos && tail.find('\\') == std::string::npos) {
-                if (lower_ascii(tail) != lower_ascii(quant_recipe)) {
-                    std::cerr << "Error: conflicting quant specifiers: --model already specifies ':"
-                              << tail << "' while --quant specifies '" << quant_recipe << "'\n";
-                    return 2;
-                }
-            } else {
-                model_path += ":" + quant_recipe;
+        std::string base_part;
+        std::string tail_part;
+        orbiq::models::ModelBundleResolver::split_quant_spec(model_path, base_part, tail_part);
+        if (!tail_part.empty()) {
+            if (lower_ascii(tail_part) != lower_ascii(quant_recipe)) {
+                std::cerr << "Error: conflicting quant specifiers: --model already specifies ':"
+                          << tail_part << "' while --quant specifies '" << quant_recipe << "'\n";
+                return 2;
             }
         } else {
             model_path += ":" + quant_recipe;
         }
     }
 
-    bool has_codec_pth = false;
+    orbiq::models::ResolvedModelBundle resolved{};
     std::string resolve_err;
-    const std::string omoe_file = resolve_omoe_file(model_path, has_codec_pth, &resolve_err);
-    if (omoe_file.empty()) {
+    if (orbiq::models::ModelBundleResolver::resolve(model_path, resolved, &resolve_err) != ORBIQ_OK) {
         std::cerr << "Error: " << resolve_err << "\n";
         return 1;
     }
+    const std::string& omoe_file = resolved.omoe_path;
+    const bool has_codec_pth = resolved.has_audio_codec;
     if (mode == "auto") {
         mode = has_codec_pth ? "all" : "micro";
     }

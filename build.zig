@@ -64,6 +64,11 @@ const drama3_srcs = [_][]const u8{
     "src/models/drama3/drama3_runner.cpp",
 };
 
+const models_base_srcs = [_][]const u8{
+    "src/models/model_bundle_resolver.cpp",
+    "src/models/model_registry.cpp",
+};
+
 const api_srcs = [_][]const u8{
     "src/api/engine_impl.cpp",
     "src/api/c_api.cpp",
@@ -437,9 +442,22 @@ pub fn build(b: *std.Build) void {
     });
     b.installArtifact(lib_audio_dac);
 
+    // Layer 2D: Model Bundle Resolver & Pluggable Architecture Registry
+    const models_base_mod = makeCppModule(b, target, optimize, sanitize);
+    models_base_mod.addCSourceFiles(.{ .files = &models_base_srcs, .flags = cpp_flags });
+    models_base_mod.linkLibrary(lib_format);
+    models_base_mod.linkLibrary(lib_core);
+    const lib_models_base = b.addLibrary(.{
+        .name = "orbiq_models_base",
+        .linkage = .static,
+        .root_module = models_base_mod,
+    });
+    b.installArtifact(lib_models_base);
+
     // Layer 3: MemoryPlanner, ExpertLruCache, AsyncExpertDma, KvGdnPool, CudaGraphCache, Scheduler
     const runtime_mod = makeCppModule(b, target, optimize, sanitize);
     runtime_mod.addCSourceFiles(.{ .files = &runtime_srcs, .flags = cpp_flags });
+    runtime_mod.linkLibrary(lib_models_base);
     runtime_mod.linkLibrary(lib_cuda_base);
     runtime_mod.linkLibrary(lib_format);
     runtime_mod.linkLibrary(lib_core);
@@ -457,6 +475,7 @@ pub fn build(b: *std.Build) void {
     const drama3_mod = makeCppModule(b, target, optimize, sanitize);
     drama3_mod.addCSourceFiles(.{ .files = &drama3_srcs, .flags = cpp_flags });
     drama3_mod.linkLibrary(lib_runtime);
+    drama3_mod.linkLibrary(lib_models_base);
     drama3_mod.linkLibrary(lib_audio_dac);
     drama3_mod.linkLibrary(lib_cuda_codecs);
     drama3_mod.linkLibrary(lib_cuda_ops);
@@ -479,6 +498,7 @@ pub fn build(b: *std.Build) void {
     engine_mod.addCSourceFiles(.{ .files = &api_srcs, .flags = cpp_shared_build_flags });
     engine_mod.linkLibrary(lib_drama3);
     engine_mod.linkLibrary(lib_runtime);
+    engine_mod.linkLibrary(lib_models_base);
     engine_mod.linkLibrary(lib_audio_dac);
     engine_mod.linkLibrary(lib_cuda_codecs);
     engine_mod.linkLibrary(lib_cuda_ops);
@@ -503,6 +523,7 @@ pub fn build(b: *std.Build) void {
     api_static_mod.addCSourceFiles(.{ .files = &api_srcs, .flags = cpp_flags });
     api_static_mod.linkLibrary(lib_drama3);
     api_static_mod.linkLibrary(lib_runtime);
+    api_static_mod.linkLibrary(lib_models_base);
     api_static_mod.linkLibrary(lib_audio_dac);
     api_static_mod.linkLibrary(lib_cuda_codecs);
     api_static_mod.linkLibrary(lib_cuda_ops);
@@ -569,6 +590,7 @@ pub fn build(b: *std.Build) void {
     bench_mod.addCSourceFile(.{ .file = b.path("src/apps/orbiq_bench.cpp"), .flags = cpp_shared_use_flags });
     bench_mod.linkLibrary(lib_engine);
     addOriginRPath(bench_mod, target);
+    bench_mod.linkLibrary(lib_models_base);
     bench_mod.linkLibrary(lib_cuda_codecs);
     bench_mod.linkLibrary(lib_cuda_base);
     bench_mod.linkLibrary(lib_format);
@@ -629,6 +651,7 @@ pub fn build(b: *std.Build) void {
     rt_cpu_mod.linkLibrary(lib_test_fixtures);
     rt_cpu_mod.linkLibrary(lib_api_static);
     rt_cpu_mod.linkLibrary(lib_runtime);
+    rt_cpu_mod.linkLibrary(lib_models_base);
     rt_cpu_mod.linkLibrary(lib_format);
     rt_cpu_mod.linkLibrary(lib_core);
     if (target.result.os.tag == .windows) {
@@ -640,6 +663,25 @@ pub fn build(b: *std.Build) void {
     const exe_test_rt_cpu = b.addExecutable(.{
         .name = "test_runtime_cpu",
         .root_module = rt_cpu_mod,
+    });
+
+    const model_reg_mod = makeTestCppModule(b, target, optimize, sanitize);
+    model_reg_mod.addCSourceFile(.{ .file = b.path("tests/test_model_registry.cpp"), .flags = cpp_flags });
+    model_reg_mod.linkLibrary(lib_test_fixtures);
+    model_reg_mod.linkLibrary(lib_api_static);
+    model_reg_mod.linkLibrary(lib_runtime);
+    model_reg_mod.linkLibrary(lib_models_base);
+    model_reg_mod.linkLibrary(lib_format);
+    model_reg_mod.linkLibrary(lib_core);
+    if (target.result.os.tag == .windows) {
+        model_reg_mod.linkSystemLibrary("psapi", .{});
+    } else if (target.result.os.tag == .linux) {
+        model_reg_mod.linkSystemLibrary("dl", .{});
+        model_reg_mod.linkSystemLibrary("pthread", .{});
+    }
+    const exe_test_model_reg = b.addExecutable(.{
+        .name = "test_model_registry",
+        .root_module = model_reg_mod,
     });
 
     const http_unit_mod = makeTestCppModule(b, target, optimize, sanitize);
@@ -665,6 +707,7 @@ pub fn build(b: *std.Build) void {
         exe_test_core,
         exe_test_fmt_unit,
         exe_test_rt_cpu,
+        exe_test_model_reg,
         exe_test_http_unit,
     };
     chainSequentialTests(b, test_cpu_step, &cpu_tests, strict_no_skip, test_filter);
@@ -722,6 +765,7 @@ pub fn build(b: *std.Build) void {
     rt_test_mod.addCSourceFile(.{ .file = b.path("tests/test_tierh_and_graph.cpp"), .flags = cpp_flags });
     rt_test_mod.linkLibrary(lib_test_fixtures);
     rt_test_mod.linkLibrary(lib_runtime);
+    rt_test_mod.linkLibrary(lib_models_base);
     rt_test_mod.linkLibrary(lib_cuda_ops);
     rt_test_mod.linkLibrary(lib_cuda_codecs);
     rt_test_mod.linkLibrary(lib_cuda_base);
@@ -785,6 +829,7 @@ pub fn build(b: *std.Build) void {
     drama3_test_mod.linkLibrary(lib_test_fixtures);
     drama3_test_mod.linkLibrary(lib_drama3);
     drama3_test_mod.linkLibrary(lib_runtime);
+    drama3_test_mod.linkLibrary(lib_models_base);
     drama3_test_mod.linkLibrary(lib_audio_dac);
     drama3_test_mod.linkLibrary(lib_cuda_codecs);
     drama3_test_mod.linkLibrary(lib_cuda_ops);
@@ -852,6 +897,7 @@ pub fn build(b: *std.Build) void {
         exe_test_core,
         exe_test_fmt_unit,
         exe_test_rt_cpu,
+        exe_test_model_reg,
         exe_test_http_unit,
         exe_test_rht,
         exe_test_codecs,

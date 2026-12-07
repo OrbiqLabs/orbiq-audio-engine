@@ -1,12 +1,17 @@
 #include "api/engine_impl.h"
 
+#include "core/json_reader.h"
 #include "format/omoe_reader.h"
-#include "models/drama3/drama3_runner.h"
+#include "models/model_bundle_resolver.h"
+#include "models/model_registry.h"
 
-#include <cctype>
 #include <cmath>
 #include <cstring>
-#include <filesystem>
+#include <mutex>
+
+namespace orbiq::models::drama3 {
+void register_drama3_architecture();
+} // namespace orbiq::models::drama3
 
 namespace orbiq::api {
 
@@ -15,27 +20,18 @@ namespace {
 thread_local std::string g_thread_last_error;
 thread_local std::string g_thread_engine_last_error;
 
+void ensure_builtin_architectures_registered() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        models::drama3::register_drama3_architecture();
+    });
+}
+
 void copy_cstr(char* dst, size_t dst_cap, std::string_view src) noexcept {
     if (!dst || dst_cap == 0u) return;
     const size_t n = (src.size() < dst_cap - 1u) ? src.size() : (dst_cap - 1u);
     if (n > 0u) std::memcpy(dst, src.data(), n);
     dst[n] = '\0';
-}
-
-bool is_blank_utf8(std::string_view s) noexcept {
-    for (unsigned char c : s) {
-        if (c > 0x20u) return false;
-        if (c != ' ' && c != '\t' && c != '\r' && c != '\n' && c != '\v' && c != '\f') {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool has_remote_scheme(std::string_view p) noexcept {
-    return p.rfind("http://", 0) == 0 ||
-           p.rfind("https://", 0) == 0 ||
-           p.rfind("hf://", 0) == 0;
 }
 
 } // namespace
@@ -57,24 +53,13 @@ orbiq_status_t resolve_local_omoe_path(
     out_omoe_path.clear();
     out_has_codec_pth = false;
 
-    if (bundle_or_omoe_path.empty() || is_blank_utf8(bundle_or_omoe_path)) {
-        if (err_out) *err_out = "Model path must not be empty";
-        return ORBIQ_ERR_INVALID_ARG;
-    }
-    if (has_remote_scheme(bundle_or_omoe_path)) {
-        if (err_out) {
-            *err_out = "Native C++ runtime loads local paths only; use python orbiq_engine.OrbiqEngine.from_pretrained() for HuggingFace downloads";
-        }
-        return ORBIQ_ERR_INVALID_ARG;
-    }
+    models::ResolvedModelBundle resolved{};
+    const orbiq_status_t st = models::ModelBundleResolver::resolve(
+        bundle_or_omoe_path, resolved, err_out);
+    if (st != ORBIQ_OK) return st;
 
-    models::drama3::Drama3Config cfg{};
-    const orbiq_status_t rp = models::drama3::Drama3Config::resolve_paths(bundle_or_omoe_path, cfg, err_out);
-    if (rp != ORBIQ_OK) {
-        return (rp == ORBIQ_ERR_NOT_FOUND) ? ORBIQ_ERR_IO : rp;
-    }
-    out_omoe_path     = cfg.omoe_path;
-    out_has_codec_pth = cfg.has_audio_codec;
+    out_omoe_path     = std::move(resolved.omoe_path);
+    out_has_codec_pth = resolved.has_audio_codec;
     return ORBIQ_OK;
 }
 
@@ -92,14 +77,29 @@ orbiq_status_t inspect_local_path(
         return ORBIQ_ERR_INVALID_ARG;
     }
 
-    std::string omoe_path;
-    bool has_codec = false;
-    orbiq_status_t st = resolve_local_omoe_path(bundle_or_omoe_path, omoe_path, has_codec, err_out);
+    ensure_builtin_architectures_registered();
+
+    models::ResolvedModelBundle resolved{};
+    orbiq_status_t st = models::ModelBundleResolver::resolve(bundle_or_omoe_path, resolved, err_out);
     if (st != ORBIQ_OK) return st;
 
     format::OmoeReader reader;
-    st = reader.open(omoe_path, err_out);
+    st = reader.open(resolved.omoe_path, err_out);
     if (st != ORBIQ_OK) return st;
+
+    std::string detected_arch;
+    core::JsonValue config_json;
+    const core::JsonValue* cfg_ptr = nullptr;
+    if (models::detect_model_architecture(
+            reader, resolved.config_path, detected_arch,
+            resolved.config_path.empty() ? nullptr : &config_json, nullptr) == ORBIQ_OK &&
+        config_json.is_object()) {
+        cfg_ptr = &config_json;
+    }
+
+    const auto arch_desc = models::ModelArchitectureRegistry::instance().find(detected_arch);
+    const models::LayerTopologySpec topo = models::resolve_layer_topology(
+        arch_desc ? &(*arch_desc) : nullptr, reader, cfg_ptr, resolved.has_audio_codec ? 1ULL : 0ULL);
 
     std::memset(out_info, 0, sizeof(*out_info));
     out_info->struct_size       = sizeof(orbiq_model_info_t);
@@ -108,28 +108,59 @@ orbiq_status_t inspect_local_path(
     out_info->active_tier       = ORBIQ_TIER_AUTO;
     out_info->tensor_count      = static_cast<uint64_t>(reader.tensor_count());
     out_info->codec_table_count = static_cast<uint32_t>(reader.codec_tables().size());
-    out_info->has_audio_codec   = has_codec ? 1u : 0u;
+    out_info->has_audio_codec   = resolved.has_audio_codec ? 1u : 0u;
     out_info->model_file_bytes  = reader.file_size_bytes();
+
+    out_info->num_layers            = topo.num_layers;
+    out_info->hidden_size           = topo.hidden_size;
+    out_info->moe_intermediate_size = topo.moe_intermediate_size;
+    out_info->num_experts           = topo.num_experts_per_layer;
+
+    const core::JsonValue* cfg_fields = nullptr;
+    if (cfg_ptr) {
+        if (const auto* tc = cfg_ptr->find("text_config"); tc && tc->is_object()) {
+            cfg_fields = tc;
+        } else {
+            cfg_fields = cfg_ptr;
+        }
+    }
+    if (cfg_fields) {
+        if (const auto* v = cfg_fields->find("vocab_size")) {
+            out_info->vocab_size = static_cast<uint32_t>(v->as_uint64(out_info->vocab_size));
+        }
+        if (const auto* v = cfg_fields->find("num_experts_per_tok")) {
+            out_info->top_k = static_cast<uint32_t>(v->as_uint64(out_info->top_k));
+        }
+    }
 
     const auto& mm = reader.header().model_metadata;
     if (mm.is_object()) {
-        if (const auto* v = mm.find("num_layers"))            out_info->num_layers = static_cast<uint32_t>(v->as_uint64());
-        if (const auto* v = mm.find("hidden_size"))           out_info->hidden_size = static_cast<uint32_t>(v->as_uint64());
-        if (const auto* v = mm.find("moe_intermediate_size")) out_info->moe_intermediate_size = static_cast<uint32_t>(v->as_uint64());
-        if (const auto* v = mm.find("vocab_size"))            out_info->vocab_size = static_cast<uint32_t>(v->as_uint64());
-        if (const auto* v = mm.find("num_experts"))           out_info->num_experts = static_cast<uint32_t>(v->as_uint64());
-        if (const auto* v = mm.find("top_k"))                 out_info->top_k = static_cast<uint32_t>(v->as_uint64());
-        if (const auto* v = mm.find("architecture"))          copy_cstr(out_info->architecture, sizeof(out_info->architecture), v->as_string());
-        if (const auto* v = mm.find("recipe"))                copy_cstr(out_info->recipe, sizeof(out_info->recipe), v->as_string());
-        else if (const auto* v2 = mm.find("release_profile")) copy_cstr(out_info->recipe, sizeof(out_info->recipe), v2->as_string());
+        if (const auto* v = mm.find("vocab_size"))            out_info->vocab_size = static_cast<uint32_t>(v->as_uint64(out_info->vocab_size));
+        if (const auto* v = mm.find("top_k"))                 out_info->top_k = static_cast<uint32_t>(v->as_uint64(out_info->top_k));
+        if (const auto* v = mm.find("num_experts_per_tok"))   out_info->top_k = static_cast<uint32_t>(v->as_uint64(out_info->top_k));
+        if (const auto* v = mm.find("recipe"))                copy_cstr(out_info->recipe, sizeof(out_info->recipe), models::ModelBundleResolver::canonicalize_quant_alias(v->as_string()));
+        else if (const auto* v2 = mm.find("release_profile")) copy_cstr(out_info->recipe, sizeof(out_info->recipe), models::ModelBundleResolver::canonicalize_quant_alias(v2->as_string()));
     }
+    if (!detected_arch.empty()) {
+        copy_cstr(out_info->architecture, sizeof(out_info->architecture), detected_arch);
+    }
+
     if (out_info->vocab_size == 0u) {
-        if (const auto* emb = reader.find_tensor("model.language_model.embed_tokens.weight")) {
-            if (!emb->shape.empty() && emb->shape[0] > 0) {
-                out_info->vocab_size = static_cast<uint32_t>(emb->shape[0]);
+        auto try_embed = [&](std::string_view tname) {
+            if (out_info->vocab_size != 0u) return;
+            if (const auto* emb = reader.find_tensor(tname)) {
+                if (!emb->shape.empty() && emb->shape[0] > 0) {
+                    out_info->vocab_size = static_cast<uint32_t>(emb->shape[0]);
+                }
             }
+        };
+        if (arch_desc) {
+            for (const auto& tname : arch_desc->embed_tensor_names) try_embed(tname);
         }
+        try_embed("model.language_model.embed_tokens.weight");
+        try_embed("model.embed_tokens.weight");
     }
+
     const omoe_codec_id_t moe_cid = format::parse_omoe_codec_id(reader.header().default_moe_codec);
     const omoe_codec_id_t sh_cid  = format::parse_omoe_codec_id(reader.header().shared_expert_codec);
     copy_cstr(out_info->default_moe_codec, sizeof(out_info->default_moe_codec),
@@ -203,10 +234,37 @@ orbiq_status_t EngineImpl::open(
         return ORBIQ_ERR_INVALID_ARG;
     }
 
-    std::string omoe_path;
-    bool has_codec = false;
+    ensure_builtin_architectures_registered();
+
+    models::ResolvedModelBundle resolved{};
     std::string err;
-    orbiq_status_t st = resolve_local_omoe_path(bundle_or_omoe_path, omoe_path, has_codec, &err);
+    orbiq_status_t st = models::ModelBundleResolver::resolve(bundle_or_omoe_path, resolved, &err);
+    if (st != ORBIQ_OK) {
+        record_error(err);
+        if (err_out) *err_out = err;
+        return st;
+    }
+
+    std::string arch;
+    {
+        format::OmoeReader probe_reader;
+        st = probe_reader.open(resolved.omoe_path, &err);
+        if (st != ORBIQ_OK) {
+            record_error(err);
+            if (err_out) *err_out = err;
+            return st;
+        }
+        st = models::detect_model_architecture(
+            probe_reader, resolved.config_path, arch, nullptr, &err);
+        if (st != ORBIQ_OK) {
+            record_error(err);
+            if (err_out) *err_out = err;
+            return st;
+        }
+    }
+
+    std::unique_ptr<models::IModelRunner> runner;
+    st = models::ModelArchitectureRegistry::instance().create_runner(arch, runner, &err);
     if (st != ORBIQ_OK) {
         record_error(err);
         if (err_out) *err_out = err;
@@ -219,14 +277,6 @@ orbiq_status_t EngineImpl::open(
         runner_->close();
         runner_.reset();
         refresh_metadata_locked();
-    }
-
-    auto runner = models::create_drama3_runner();
-    if (!runner) {
-        err = "Failed to allocate Drama3Runner";
-        record_error(err);
-        if (err_out) *err_out = err;
-        return ORBIQ_ERR_INTERNAL;
     }
 
     st = runner->load(bundle_or_omoe_path, opts, &err);
@@ -317,7 +367,7 @@ orbiq_status_t EngineImpl::synthesize_tts(
     }
     const size_t eff_len = (text_len > 0u) ? text_len : std::strlen(text_utf8);
     const std::string_view prompt_sv(text_utf8, eff_len);
-    if (prompt_sv.empty() || is_blank_utf8(prompt_sv)) {
+    if (prompt_sv.empty() || models::ModelBundleResolver::is_blank_utf8(prompt_sv)) {
         record_error("TTS prompt must not be empty or blank");
         return ORBIQ_ERR_INVALID_ARG;
     }
@@ -398,7 +448,7 @@ orbiq_status_t EngineImpl::generate_text(
     }
     const size_t eff_len = (prompt_len > 0u) ? prompt_len : std::strlen(prompt_utf8);
     const std::string_view prompt_sv(prompt_utf8, eff_len);
-    if (prompt_sv.empty() || is_blank_utf8(prompt_sv)) {
+    if (prompt_sv.empty() || models::ModelBundleResolver::is_blank_utf8(prompt_sv)) {
         record_error("Prompt must not be empty or blank");
         return ORBIQ_ERR_INVALID_ARG;
     }

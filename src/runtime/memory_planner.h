@@ -2,9 +2,11 @@
 #define ORBIQ_RUNTIME_MEMORY_PLANNER_H
 
 #include "format/omoe_reader.h"
+#include "models/model_registry.h"
 #include "orbiq/engine.h"
 #include "orbiq/omoe_format.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -18,31 +20,57 @@ enum class DenseUnpackMode : uint8_t {
 
 // Summarizes weight & architecture memory requirements of an `.omoe` v1 bundle.
 struct ModelMemoryFootprint {
-    uint64_t        routed_experts_bytes      = 0ULL; // Total bytes of all routed MoE experts
-    uint64_t        single_expert_slot_bytes  = 0ULL; // Aligned GPU slab stride for 1 tiled expert
-    uint64_t        pinned_core_weights_bytes = 0ULL; // Non-MoE GPU-resident core (excl. host-mmap tensors)
-    uint64_t        dense_q4_bytes            = 0ULL; // Q4_KWT_L16 dense + MTP bytes eligible for U6/I8 unpack
-    uint64_t        embed_tokens_bytes        = 0ULL; // embed_tokens (host mmap in Phase 1)
-    uint64_t        dac_decoder_bytes         = 0ULL; // Decoder-only FP16 DAC + stream state (~480 MiB)
-    uint32_t        num_layers                = 40u;
-    uint32_t        num_experts_per_layer     = 256u;
-    uint32_t        num_kv_layers             = 10u;
-    uint32_t        num_mtp_kv_layers         = 0u;   // Additional Codebook-MTP KV layers (13 on Drama-3)
-    uint32_t        num_kv_heads              = 2u;
-    uint32_t        kv_head_dim               = 256u;
-    uint32_t        num_deltanet_layers       = 30u;
-    uint32_t        deltanet_v_heads          = 32u;
-    uint32_t        deltanet_head_dim         = 128u;
-    uint32_t        deltanet_conv_dim         = 8192u;
-    uint32_t        default_max_seq_len       = 2048u;
-    uint32_t        hidden_size               = 2048u;
-    uint32_t        moe_intermediate_size     = 512u;
-    omoe_codec_id_t default_moe_codec         = OMOE_CODEC_Q2_IHT_F12;
+    static constexpr uint32_t kAllLayersMoE = 0xFFFFFFFFu;
 
-    // Inspect an open `.omoe` v1 container to compute exact byte footprints.
+    uint64_t        routed_experts_bytes       = 0ULL; // Total bytes of all routed MoE experts
+    uint64_t        single_expert_slot_bytes   = 0ULL; // Aligned GPU slab stride for 1 tiled expert
+    uint64_t        pinned_core_weights_bytes  = 0ULL; // Non-MoE GPU-resident core (excl. host-mmap tensors)
+    uint64_t        dense_q4_bytes             = 0ULL; // Q4_KWT_L16 dense + MTP bytes eligible for U6/I8 unpack
+    uint64_t        embed_tokens_bytes         = 0ULL; // embed_tokens (host mmap in Phase 1)
+    uint64_t        dac_decoder_bytes          = 0ULL; // Decoder-only FP16 audio codec VRAM footprint
+    uint64_t        per_slot_audio_codec_bytes = 0ULL; // Per-slot audio stream state (0 if no audio codec)
+    uint32_t        num_layers                 = 40u;
+    uint32_t        num_moe_layers             = kAllLayersMoE; // kAllLayersMoE => num_layers
+    uint32_t        num_experts_per_layer      = 256u;
+    uint32_t        num_kv_layers              = 10u;
+    uint32_t        num_mtp_kv_layers          = 0u;   // Additional Codebook-MTP KV layers (13 on Drama-3)
+    uint32_t        num_kv_heads               = 2u;
+    uint32_t        kv_head_dim                = 256u;
+    uint32_t        num_deltanet_layers        = 30u;
+    uint32_t        deltanet_v_heads           = 32u;
+    uint32_t        deltanet_head_dim          = 128u;
+    uint32_t        deltanet_conv_dim          = 8192u;
+    uint32_t        default_max_seq_len        = 2048u;
+    uint32_t        hidden_size                = 2048u;
+    uint32_t        moe_intermediate_size      = 512u;
+    omoe_codec_id_t default_moe_codec          = OMOE_CODEC_Q2_IHT_F12;
+    bool            has_audio_codec            = false;
+
+    uint32_t effective_moe_layers() const noexcept {
+        return (num_moe_layers == kAllLayersMoE)
+            ? num_layers
+            : std::min(num_moe_layers, num_layers);
+    }
+
+    // Inspect an open `.omoe` v1 container using `ModelArchitectureRegistry` topology rules.
     static ModelMemoryFootprint analyze(
         const format::OmoeReader& reader,
         uint64_t                  dac_decoder_bytes
+    );
+
+    // Inspect an open `.omoe` v1 container with an explicit resolved topology & optional descriptor.
+    static ModelMemoryFootprint analyze(
+        const format::OmoeReader&                  reader,
+        uint64_t                                   dac_decoder_bytes,
+        const models::LayerTopologySpec&           topology,
+        const models::ModelArchitectureDescriptor* arch_desc = nullptr
+    );
+
+    // Inspect an open `.omoe` v1 container together with an optional companion `config.json`.
+    static ModelMemoryFootprint analyze_bundle(
+        const format::OmoeReader& reader,
+        uint64_t                  dac_decoder_bytes,
+        const std::string&        config_json_path
     );
 
     // Reference profiles for deterministic planner simulation & unit testing.

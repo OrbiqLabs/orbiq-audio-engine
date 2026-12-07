@@ -24,8 +24,8 @@ jobs:
       - name: Install build-time NVRTC (no GPU required) & pytest
         run: |
           python3 -m pip install --break-system-packages nvidia-cuda-nvrtc-cu12 pytest
-          NVRTC_DIR=$(python3 -c "import nvidia.cuda_nvrtc, pathlib; print(pathlib.Path(nvidia.cuda_nvrtc.__file__).parent / 'lib')")
-          echo "ORBIQ_NVRTC_DIR=$NVRTC_DIR" >> "$GITHUB_ENV"
+          NVRTC_DIR=$(python3 -c "import nvidia.cuda_nvrtc, pathlib; p = pathlib.Path(nvidia.cuda_nvrtc.__path__[0]); cands = [p / 'bin', p / 'lib']; d = next((c for c in cands if c.is_dir() and (any(c.glob('libnvrtc.so*')) or any(c.glob('nvrtc64_*.dll')))), None) or next((c for c in cands if c.is_dir()), p); print(d)")
+          printf 'ORBIQ_NVRTC_DIR=%s\n' "$NVRTC_DIR" >> "$GITHUB_ENV"
 
       - name: Configure & build (Clang + ASan + UBSan)
         run: |
@@ -68,6 +68,7 @@ jobs:
               build-cov/test_core_utils \
               build-cov/test_format_and_tok_unit \
               build-cov/test_runtime_cpu \
+              build-cov/test_model_registry \
               build-cov/test_http_server_unit \
               build-cov/liborbiq_engine.so
 
@@ -98,8 +99,8 @@ jobs:
         shell: bash
         run: |
           python -m pip install nvidia-cuda-nvrtc-cu12 pytest
-          NVRTC_DIR=$(python -c "import nvidia.cuda_nvrtc, pathlib; p = pathlib.Path(nvidia.cuda_nvrtc.__file__).parent; print(p / ('bin' if (p / 'bin').is_dir() else 'lib'))")
-          echo "ORBIQ_NVRTC_DIR=$NVRTC_DIR" >> "$GITHUB_ENV"
+          NVRTC_DIR=$(python -c "import nvidia.cuda_nvrtc, pathlib; p = pathlib.Path(nvidia.cuda_nvrtc.__path__[0]); cands = [p / 'bin', p / 'lib']; d = next((c for c in cands if c.is_dir() and (any(c.glob('nvrtc64_*.dll')) or any(c.glob('libnvrtc.so*')))), None) or next((c for c in cands if c.is_dir()), p); print(d)")
+          printf 'ORBIQ_NVRTC_DIR=%s\n' "$NVRTC_DIR" >> "$GITHUB_ENV"
 
       - name: Build artifacts & run Tier-1 CPU tests
         shell: bash

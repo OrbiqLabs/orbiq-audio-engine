@@ -4,6 +4,7 @@
 #include "backend/cuda/codec_backend.h"
 #include "backend/cuda/cuda_driver.h"
 #include "format/omoe_reader.h"
+#include "models/model_registry.h"
 #include "orbiq/engine.h"
 #include "orbiq/omoe_format.h"
 #include "runtime/expert_lru_cache.h"
@@ -73,12 +74,22 @@ public:
         std::string* err_out = nullptr
     );
 
-    // Populate from a real `.omoe` v1 container (indexes `layers.<L>.mlp.experts.<E>.{gate,up,down}_proj`).
+    // Populate from an `.omoe` v1 container using Drama-3 default `ExpertNamingSpec`.
     orbiq_status_t init_from_omoe(
         const format::OmoeReader& reader,
         uint32_t                  num_layers,
         uint32_t                  experts_per_layer,
         std::string*              err_out = nullptr
+    );
+
+    // Populate from an `.omoe` v1 container using an architecture-specific `ExpertNamingSpec`
+    // (supports non-uniform dense leading layers and custom tensor names such as `w1/w2/w3`).
+    orbiq_status_t init_from_omoe(
+        const format::OmoeReader&       reader,
+        uint32_t                        num_layers,
+        uint32_t                        experts_per_layer,
+        const models::ExpertNamingSpec& naming,
+        std::string*                    err_out = nullptr
     );
 
     // Register or update an individual expert descriptor (used by tests & custom loaders).
@@ -106,11 +117,14 @@ public:
     const ExpertHostDesc* find(uint32_t layer_idx, uint32_t expert_idx) const noexcept;
     uint32_t              num_layers() const noexcept { return num_layers_; }
     uint32_t              experts_per_layer() const noexcept { return experts_per_layer_; }
+    bool                  is_moe_layer(uint32_t layer_idx) const noexcept;
+    uint32_t              moe_layer_count() const noexcept;
     bool                  has_pinned_uva() const noexcept { return !pinned_backing_.empty(); }
 
 private:
     uint32_t                    num_layers_        = 0u;
     uint32_t                    experts_per_layer_ = 0u;
+    std::vector<uint8_t>        layer_has_moe_;
     std::vector<ExpertHostDesc> experts_;
     std::vector<ExpertHostDesc> orig_experts_;
     cuda::PinnedBuffer          pinned_backing_;

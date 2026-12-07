@@ -160,6 +160,13 @@ add_library(orbiq_audio_dac STATIC
 target_link_libraries(orbiq_audio_dac PUBLIC orbiq_cuda_base orbiq_format orbiq_core)
 target_compile_options(orbiq_audio_dac PRIVATE ${ORBIQ_CXX_FLAGS})
 
+add_library(orbiq_models_base STATIC
+    src/models/model_bundle_resolver.cpp
+    src/models/model_registry.cpp
+)
+target_link_libraries(orbiq_models_base PUBLIC orbiq_format orbiq_core)
+target_compile_options(orbiq_models_base PRIVATE ${ORBIQ_CXX_FLAGS})
+
 add_library(orbiq_runtime STATIC
     src/runtime/memory_planner.cpp
     src/runtime/expert_lru_cache.cpp
@@ -168,7 +175,7 @@ add_library(orbiq_runtime STATIC
     src/runtime/cuda_graph_cache.cpp
     src/runtime/scheduler.cpp
 )
-target_link_libraries(orbiq_runtime PUBLIC orbiq_cuda_base orbiq_format orbiq_core)
+target_link_libraries(orbiq_runtime PUBLIC orbiq_models_base orbiq_cuda_base orbiq_format orbiq_core)
 if(WIN32)
     target_link_libraries(orbiq_runtime PRIVATE psapi)
 endif()
@@ -183,6 +190,7 @@ add_library(orbiq_drama3 STATIC
 )
 target_link_libraries(orbiq_drama3 PUBLIC
     orbiq_runtime
+    orbiq_models_base
     orbiq_audio_dac
     orbiq_cuda_codecs
     orbiq_cuda_ops
@@ -209,6 +217,7 @@ target_link_options(orbiq_engine PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
 target_link_libraries(orbiq_engine PRIVATE
     orbiq_drama3
     orbiq_runtime
+    orbiq_models_base
     orbiq_audio_dac
     orbiq_cuda_codecs
     orbiq_cuda_ops
@@ -248,6 +257,7 @@ target_link_options(orbiq-server PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
 add_executable(orbiq-bench src/apps/orbiq_bench.cpp)
 target_link_libraries(orbiq-bench PRIVATE
     orbiq_engine
+    orbiq_models_base
     orbiq_cuda_codecs
     orbiq_cuda_base
     orbiq_format
@@ -271,6 +281,7 @@ if(ORBIQ_BUILD_TESTS)
     target_link_libraries(orbiq_api_static PUBLIC
         orbiq_drama3
         orbiq_runtime
+        orbiq_models_base
         orbiq_audio_dac
         orbiq_cuda_codecs
         orbiq_cuda_ops
@@ -316,7 +327,7 @@ if(ORBIQ_BUILD_TESTS)
     set_tests_properties(test_format_and_tok_unit PROPERTIES LABELS "cpu")
 
     add_executable(test_runtime_cpu tests/test_runtime_cpu.cpp)
-    target_link_libraries(test_runtime_cpu PRIVATE orbiq_test_fixtures orbiq_api_static orbiq_runtime orbiq_format orbiq_core)
+    target_link_libraries(test_runtime_cpu PRIVATE orbiq_test_fixtures orbiq_api_static orbiq_runtime orbiq_models_base orbiq_format orbiq_core)
     if(UNIX AND NOT APPLE)
         target_link_libraries(test_runtime_cpu PRIVATE pthread)
     endif()
@@ -324,6 +335,16 @@ if(ORBIQ_BUILD_TESTS)
     target_link_options(test_runtime_cpu PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
     add_test(NAME test_runtime_cpu COMMAND test_runtime_cpu --strict-no-skip)
     set_tests_properties(test_runtime_cpu PROPERTIES LABELS "cpu")
+
+    add_executable(test_model_registry tests/test_model_registry.cpp)
+    target_link_libraries(test_model_registry PRIVATE orbiq_test_fixtures orbiq_api_static orbiq_runtime orbiq_models_base orbiq_format orbiq_core)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(test_model_registry PRIVATE pthread)
+    endif()
+    target_compile_options(test_model_registry PRIVATE ${ORBIQ_CXX_FLAGS})
+    target_link_options(test_model_registry PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
+    add_test(NAME test_model_registry COMMAND test_model_registry --strict-no-skip)
+    set_tests_properties(test_model_registry PROPERTIES LABELS "cpu")
 
     add_executable(test_http_server_unit
         tests/test_http_server_unit.cpp

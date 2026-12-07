@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cstdio>
 #include <sstream>
-#include <unordered_set>
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -51,16 +50,28 @@ bool ends_with(std::string_view s, std::string_view suffix) noexcept {
     return s.size() >= suffix.size() && s.substr(s.size() - suffix.size()) == suffix;
 }
 
-bool is_host_mmap_only_tensor(const format::OmoeTensorView& tv) noexcept {
-    const std::string_view name = tv.name;
-    if (name == "lm_head.weight" || ends_with(name, ".lm_head.weight")) return true;
-    if (name.find("codebook_embeddings") != std::string_view::npos) return true;
-    if (name.find("audio_decoder_mtp_shared.layers.") != std::string_view::npos &&
-        name.find("semantic_embedding") != std::string_view::npos) {
-        return true;
+bool is_embed_tensor(
+    const format::OmoeTensorView&              tv,
+    const models::ModelArchitectureDescriptor* arch_desc
+) noexcept {
+    if (tv.role != OMOE_ROLE_EMBEDDING) return false;
+    if (arch_desc) {
+        for (const auto& cand : arch_desc->embed_tensor_names) {
+            if (tv.name == cand) return true;
+        }
     }
-    if (name == "audio_decoder_mtp.layers.0.codebook_embedding.weight") return true;
-    return false;
+    return tv.name.find("embed_tokens") != std::string_view::npos;
+}
+
+bool is_host_mmap_only_tensor(
+    const format::OmoeTensorView&              tv,
+    const models::ModelArchitectureDescriptor* arch_desc
+) noexcept {
+    if (arch_desc && arch_desc->is_host_mmap_tensor) {
+        return arch_desc->is_host_mmap_tensor(tv);
+    }
+    const std::string_view name = tv.name;
+    return name == "lm_head.weight" || ends_with(name, ".lm_head.weight");
 }
 
 std::string format_mib(uint64_t bytes) {
@@ -92,48 +103,39 @@ const char* unpack_name(DenseUnpackMode m) noexcept {
 } // namespace
 
 ModelMemoryFootprint ModelMemoryFootprint::analyze(
-    const format::OmoeReader& reader,
-    uint64_t                  dac_decoder_bytes
+    const format::OmoeReader&                  reader,
+    uint64_t                                   dac_decoder_bytes,
+    const models::LayerTopologySpec&           topology,
+    const models::ModelArchitectureDescriptor* arch_desc
 ) {
     ModelMemoryFootprint fp{};
-    fp.dac_decoder_bytes = dac_decoder_bytes;
+    fp.has_audio_codec            = topology.has_audio_codec && (dac_decoder_bytes > 0ULL);
+    fp.dac_decoder_bytes          = fp.has_audio_codec ? dac_decoder_bytes : 0ULL;
+    fp.per_slot_audio_codec_bytes = fp.has_audio_codec ? topology.per_slot_audio_codec_bytes : 0ULL;
+    fp.num_layers                 = topology.num_layers;
+    fp.num_moe_layers             = topology.num_moe_layers;
+    fp.num_experts_per_layer      = topology.num_experts_per_layer;
+    fp.num_kv_layers              = topology.num_kv_layers;
+    fp.num_mtp_kv_layers          = topology.num_mtp_kv_layers;
+    fp.num_kv_heads               = topology.num_kv_heads;
+    fp.kv_head_dim                = topology.kv_head_dim;
+    fp.num_deltanet_layers        = topology.num_deltanet_layers;
+    fp.deltanet_v_heads           = topology.deltanet_v_heads;
+    fp.deltanet_head_dim          = topology.deltanet_head_dim;
+    fp.deltanet_conv_dim          = topology.deltanet_conv_dim;
+    fp.default_max_seq_len        = (topology.default_max_seq_len > 0u) ? topology.default_max_seq_len : 2048u;
+    fp.hidden_size                = topology.hidden_size;
+    fp.moe_intermediate_size      = topology.moe_intermediate_size;
+
     if (!reader.is_open()) return fp;
 
-    const auto& hdr = reader.header();
-    fp.default_moe_codec = format::parse_omoe_codec_id(hdr.default_moe_codec);
-    if (const auto* nl = hdr.model_metadata.find("num_layers")) {
-        fp.num_layers = static_cast<uint32_t>(nl->as_uint64(40u));
-    }
-    if (const auto* ne = hdr.model_metadata.find("num_experts")) {
-        fp.num_experts_per_layer = static_cast<uint32_t>(ne->as_uint64(256u));
-    }
-    if (const auto* hs = hdr.model_metadata.find("hidden_size")) {
-        fp.hidden_size = static_cast<uint32_t>(hs->as_uint64(2048u));
-    }
-    if (const auto* mi = hdr.model_metadata.find("moe_intermediate_size")) {
-        fp.moe_intermediate_size = static_cast<uint32_t>(mi->as_uint64(512u));
-    }
+    fp.default_moe_codec = format::parse_omoe_codec_id(reader.header().default_moe_codec);
 
     uint64_t max_gate_w = 0ULL, max_gate_s = 0ULL;
     uint64_t max_up_w   = 0ULL, max_up_s   = 0ULL;
     uint64_t max_down_w = 0ULL, max_down_s = 0ULL;
 
-    std::unordered_set<std::string> mtp_layer_keys;
-
     for (const auto& tv : reader.tensors()) {
-        // Detect distinct Codebook-MTP KV layers (`audio_decoder_mtp_shared.layers.N.*`,
-        // `audio_decoder_mtp.layers.N.*`).
-        auto track_mtp = [&](std::string_view pfx) {
-            if (tv.name.size() > pfx.size() && tv.name.compare(0u, pfx.size(), pfx) == 0) {
-                const size_t dot = tv.name.find('.', pfx.size());
-                if (dot != std::string::npos) {
-                    mtp_layer_keys.insert(tv.name.substr(0u, dot));
-                }
-            }
-        };
-        track_mtp("audio_decoder_mtp_shared.layers.");
-        track_mtp("audio_decoder_mtp.layers.");
-
         const uint64_t pbytes = compute_tiled_payload_bytes(tv);
         const uint64_t sbytes = compute_tiled_scales_bytes(tv);
         const uint64_t total  = align_up_256(pbytes) + align_up_256(sbytes);
@@ -150,12 +152,10 @@ ModelMemoryFootprint ModelMemoryFootprint::analyze(
             fp.routed_experts_bytes += total;
             max_down_w = std::max(max_down_w, pbytes);
             max_down_s = std::max(max_down_s, sbytes);
-        } else if (tv.role == OMOE_ROLE_EMBEDDING &&
-                   tv.name.find("embed_tokens") != std::string::npos) {
+        } else if (is_embed_tensor(tv, arch_desc)) {
             fp.embed_tokens_bytes += total;
-        } else if (is_host_mmap_only_tensor(tv)) {
-            // Host-mmap-only tensors (lm_head.weight, codebook_embeddings, host MTP embeddings)
-            // are never uploaded in full to VRAM.
+        } else if (is_host_mmap_only_tensor(tv, arch_desc)) {
+            // Host-mmap-only tensors are never uploaded in full to VRAM.
         } else {
             fp.pinned_core_weights_bytes += total;
             if (tv.codec_id == OMOE_CODEC_Q4_KWT_L16 &&
@@ -166,34 +166,65 @@ ModelMemoryFootprint ModelMemoryFootprint::analyze(
         }
     }
 
-    fp.num_mtp_kv_layers = static_cast<uint32_t>(mtp_layer_keys.size());
-
     fp.single_expert_slot_bytes =
         align_up_256(max_gate_w) + align_up_256(max_gate_s) +
         align_up_256(max_up_w)   + align_up_256(max_up_s)   +
         align_up_256(max_down_w) + align_up_256(max_down_s);
-    if (fp.single_expert_slot_bytes == 0ULL) {
+    if (fp.single_expert_slot_bytes == 0ULL &&
+        fp.effective_moe_layers() > 0u &&
+        fp.num_experts_per_layer > 0u) {
         fp.single_expert_slot_bytes = 800ULL * 1024ULL;
     }
     return fp;
 }
 
+ModelMemoryFootprint ModelMemoryFootprint::analyze(
+    const format::OmoeReader& reader,
+    uint64_t                  dac_decoder_bytes
+) {
+    return analyze_bundle(reader, dac_decoder_bytes, {});
+}
+
+ModelMemoryFootprint ModelMemoryFootprint::analyze_bundle(
+    const format::OmoeReader& reader,
+    uint64_t                  dac_decoder_bytes,
+    const std::string&        config_json_path
+) {
+    std::string arch_name;
+    core::JsonValue config_json;
+    const core::JsonValue* cfg_ptr = nullptr;
+    if (models::detect_model_architecture(
+            reader, config_json_path, arch_name,
+            config_json_path.empty() ? nullptr : &config_json, nullptr) == ORBIQ_OK &&
+        config_json.is_object()) {
+        cfg_ptr = &config_json;
+    }
+    const auto desc_opt = models::ModelArchitectureRegistry::instance().find(arch_name);
+    const models::ModelArchitectureDescriptor* desc_ptr = desc_opt ? &(*desc_opt) : nullptr;
+    const models::LayerTopologySpec topo =
+        models::resolve_layer_topology(desc_ptr, reader, cfg_ptr, dac_decoder_bytes);
+    return analyze(reader, dac_decoder_bytes, topo, desc_ptr);
+}
+
 ModelMemoryFootprint ModelMemoryFootprint::drama3_q2_profile(uint64_t dac_decoder_bytes) noexcept {
     ModelMemoryFootprint fp{};
-    fp.default_moe_codec         = OMOE_CODEC_Q2_IHT_F12;
-    fp.num_layers                = 40u;
-    fp.num_experts_per_layer     = 256u;
-    fp.num_kv_layers             = 10u;
-    fp.num_mtp_kv_layers         = 13u;
-    fp.num_deltanet_layers       = 30u;
-    fp.hidden_size               = 2048u;
-    fp.moe_intermediate_size     = 512u;
-    fp.pinned_core_weights_bytes = 1750ULL * MemoryPlanner::kMiB; // Dense + shared + audio + MTP (excl. host-mmap)
-    fp.dense_q4_bytes            = 1150ULL * MemoryPlanner::kMiB; // Q4_KWT_L16 dense + MTP eligible for U6/I8 unpack
-    fp.embed_tokens_bytes        = 250ULL * MemoryPlanner::kMiB;  // Q4_KWT_L16 embed_tokens (host mmap)
-    fp.single_expert_slot_bytes  = 792576ULL;                     // ~0.756 MiB (aligned 256B Q2 expert)
-    fp.routed_experts_bytes      = 7700ULL * MemoryPlanner::kMiB; // 10,240 Q2 experts (with L0 zero-skip)
-    fp.dac_decoder_bytes         = dac_decoder_bytes;
+    fp.default_moe_codec          = OMOE_CODEC_Q2_IHT_F12;
+    fp.num_layers                 = 40u;
+    fp.num_moe_layers             = 40u;
+    fp.num_experts_per_layer      = 256u;
+    fp.num_kv_layers              = 10u;
+    fp.num_mtp_kv_layers          = 13u;
+    fp.num_deltanet_layers        = 30u;
+    fp.hidden_size                = 2048u;
+    fp.moe_intermediate_size      = 512u;
+    fp.pinned_core_weights_bytes  = 1750ULL * MemoryPlanner::kMiB; // Dense + shared + audio + MTP (excl. host-mmap)
+    fp.dense_q4_bytes             = 1150ULL * MemoryPlanner::kMiB; // Q4_KWT_L16 dense + MTP eligible for U6/I8 unpack
+    fp.embed_tokens_bytes         = 250ULL * MemoryPlanner::kMiB;  // Q4_KWT_L16 embed_tokens (host mmap)
+    fp.single_expert_slot_bytes   = 792576ULL;                     // ~0.756 MiB (aligned 256B Q2 expert)
+    fp.routed_experts_bytes       = 7700ULL * MemoryPlanner::kMiB; // 10,240 Q2 experts (with L0 zero-skip)
+    fp.dac_decoder_bytes          = dac_decoder_bytes;
+    fp.has_audio_codec            = (dac_decoder_bytes > 0ULL);
+    fp.per_slot_audio_codec_bytes = (dac_decoder_bytes > 0ULL) ? MemoryPlanner::kPerSlotDacStreamBytes : 0ULL;
     return fp;
 }
 
@@ -250,7 +281,9 @@ uint64_t MemoryPlanner::estimate_per_slot_state_bytes(
         fp.deltanet_head_dim * fp.deltanet_head_dim * sizeof(float);
     const uint64_t conv_bytes =
         static_cast<uint64_t>(fp.num_deltanet_layers) * fp.deltanet_conv_dim * 3ULL * sizeof(float);
-    const uint64_t dac_stream_bytes = (fp.dac_decoder_bytes > 0ULL) ? kPerSlotDacStreamBytes : 0ULL;
+    const uint64_t dac_stream_bytes = (fp.per_slot_audio_codec_bytes > 0ULL)
+        ? fp.per_slot_audio_codec_bytes
+        : ((fp.dac_decoder_bytes > 0ULL) ? kPerSlotDacStreamBytes : 0ULL);
     return kv_bytes + ssm_bytes + conv_bytes + dac_stream_bytes;
 }
 
@@ -295,7 +328,9 @@ TierPlan MemoryPlanner::plan_from_footprint(
     const orbiq_tier_t forced = static_cast<orbiq_tier_t>(opts.tier);
     const uint32_t user_batch = opts.max_batch_size;
     const uint64_t total_experts =
-        static_cast<uint64_t>(fp.num_layers) * static_cast<uint64_t>(fp.num_experts_per_layer);
+        (fp.effective_moe_layers() > 0u && fp.num_experts_per_layer > 0u)
+            ? static_cast<uint64_t>(fp.num_layers) * static_cast<uint64_t>(fp.num_experts_per_layer)
+            : 0ULL;
     const uint64_t table_bytes = total_experts * 56ULL;
 
     const uint64_t per_slot_bytes = estimate_per_slot_state_bytes(fp, opts.max_seq_len);

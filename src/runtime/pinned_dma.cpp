@@ -155,6 +155,7 @@ orbiq_status_t PinnedExpertStore::init(
     }
     num_layers_        = num_layers;
     experts_per_layer_ = experts_per_layer;
+    layer_has_moe_.assign(num_layers, 1u);
     experts_.resize(static_cast<size_t>(num_layers) * experts_per_layer);
     for (uint32_t L = 0u; L < num_layers; ++L) {
         for (uint32_t E = 0u; E < experts_per_layer; ++E) {
@@ -172,22 +173,67 @@ orbiq_status_t PinnedExpertStore::init_from_omoe(
     uint32_t                  experts_per_layer,
     std::string*              err_out
 ) {
+    return init_from_omoe(
+        reader, num_layers, experts_per_layer, models::ExpertNamingSpec::drama3(), err_out);
+}
+
+orbiq_status_t PinnedExpertStore::init_from_omoe(
+    const format::OmoeReader&       reader,
+    uint32_t                        num_layers,
+    uint32_t                        experts_per_layer,
+    const models::ExpertNamingSpec& naming,
+    std::string*                    err_out
+) {
     if (!reader.is_open()) {
         if (err_out) *err_out = "PinnedExpertStore::init_from_omoe: OmoeReader not open";
         return ORBIQ_ERR_INVALID_ARG;
     }
+    if (num_layers == 0u) {
+        if (err_out) *err_out = "PinnedExpertStore::init_from_omoe requires num_layers > 0";
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+
+    bool any_moe_layer = false;
+    for (uint32_t L = 0u; L < num_layers; ++L) {
+        if (naming.is_moe_layer(L)) {
+            any_moe_layer = true;
+            break;
+        }
+    }
+
+    if (experts_per_layer == 0u) {
+        if (any_moe_layer) {
+            if (err_out) *err_out = "PinnedExpertStore::init_from_omoe requires experts_per_layer > 0 when MoE layers exist";
+            return ORBIQ_ERR_INVALID_ARG;
+        }
+        clear();
+        num_layers_        = num_layers;
+        experts_per_layer_ = 0u;
+        layer_has_moe_.assign(num_layers, 0u);
+        return ORBIQ_OK;
+    }
+
     const orbiq_status_t st = init(num_layers, experts_per_layer, err_out);
     if (st != ORBIQ_OK) return st;
 
     for (uint32_t L = 0u; L < num_layers; ++L) {
+        const bool is_moe = naming.is_moe_layer(L);
+        layer_has_moe_[L] = is_moe ? 1u : 0u;
+        if (!is_moe) continue; // Dense leading/intermediate layer has no routed experts.
+
         for (uint32_t E = 0u; E < experts_per_layer; ++E) {
-            const std::string pfx =
-                "layers." + std::to_string(L) + ".mlp.experts." + std::to_string(E) + ".";
-            const auto* tg = reader.find_tensor(pfx + "gate_proj");
-            const auto* tu = reader.find_tensor(pfx + "up_proj");
-            const auto* td = reader.find_tensor(pfx + "down_proj");
+            const std::string g_name = naming.format_tensor_name(L, E, naming.gate_proj_name);
+            const std::string u_name = naming.format_tensor_name(L, E, naming.up_proj_name);
+            const std::string d_name = naming.format_tensor_name(L, E, naming.down_proj_name);
+            const auto* tg = reader.find_tensor(g_name);
+            const auto* tu = reader.find_tensor(u_name);
+            const auto* td = reader.find_tensor(d_name);
             if (!tg || !tu || !td) {
-                if (err_out) *err_out = "PinnedExpertStore: missing routed expert tensors for " + pfx;
+                if (err_out) {
+                    *err_out = "PinnedExpertStore: missing routed expert tensors for " +
+                               naming.format_prefix(L, E) + " (" +
+                               g_name + ", " + u_name + ", " + d_name + ")";
+                }
                 clear();
                 return ORBIQ_ERR_NOT_FOUND;
             }
@@ -442,8 +488,21 @@ void PinnedExpertStore::clear() noexcept {
     pinned_backing_.free();
     orig_experts_.clear();
     experts_.clear();
+    layer_has_moe_.clear();
     num_layers_        = 0u;
     experts_per_layer_ = 0u;
+}
+
+bool PinnedExpertStore::is_moe_layer(uint32_t layer_idx) const noexcept {
+    return layer_idx < layer_has_moe_.size() && layer_has_moe_[layer_idx] != 0u;
+}
+
+uint32_t PinnedExpertStore::moe_layer_count() const noexcept {
+    uint32_t count = 0u;
+    for (uint8_t v : layer_has_moe_) {
+        if (v != 0u) ++count;
+    }
+    return count;
 }
 
 const ExpertHostDesc* PinnedExpertStore::find(
