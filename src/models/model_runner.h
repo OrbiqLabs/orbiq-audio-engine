@@ -3,6 +3,7 @@
 
 #include "orbiq/engine.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -13,7 +14,9 @@ struct ModelCapabilities {
     bool     supports_tts             = false;
     bool     supports_text_generation = false;
     bool     supports_voice_cloning   = false;
+    bool     supports_concurrent_tts  = false;
     uint32_t native_sample_rate       = 0u;
+    uint32_t max_concurrent_requests  = 1u;
 };
 
 struct TtsRequest {
@@ -56,6 +59,36 @@ public:
         orbiq_telemetry_t*   out_telemetry,
         std::string*         err_out = nullptr
     ) = 0;
+
+    // Optional cancellable entry point for concurrent / continuous-batching runners.
+    // Default implementation delegates to `synthesize_tts()` and checks `cancel_flag`.
+    virtual orbiq_status_t synthesize_tts_cancellable(
+        const TtsRequest&    req,
+        orbiq_pcm_callback_t pcm_cb,
+        void*                user_data,
+        std::atomic<bool>*   cancel_flag,
+        orbiq_telemetry_t*   out_telemetry,
+        std::string*         err_out = nullptr
+    ) {
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            if (err_out) *err_out = "Synthesis cancelled";
+            return ORBIQ_ERR_CANCELLED;
+        }
+        if (!cancel_flag || !pcm_cb) {
+            return synthesize_tts(req, pcm_cb, user_data, out_telemetry, err_out);
+        }
+        struct CancelWrap {
+            orbiq_pcm_callback_t orig_cb;
+            void*                orig_ud;
+            std::atomic<bool>*   flag;
+        } wrap{pcm_cb, user_data, cancel_flag};
+        auto wrapped_cb = [](const float* samples, size_t n, uint32_t sr, void* ud) -> int {
+            auto* w = static_cast<CancelWrap*>(ud);
+            if (w->flag->load(std::memory_order_acquire)) return 1;
+            return w->orig_cb(samples, n, sr, w->orig_ud);
+        };
+        return synthesize_tts(req, wrapped_cb, &wrap, out_telemetry, err_out);
+    }
 
     virtual orbiq_status_t generate_text(
         const TextGenRequest&  req,

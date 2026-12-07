@@ -1244,9 +1244,9 @@ void HttpServer::handle_audio_speech(SocketHandle client_sock, std::string_view 
     tel.struct_size = sizeof(orbiq_telemetry_t);
 
     if (stream_chunks) {
-        // Bounded per-request streaming queue decouples slow TCP socket writes from the GPU
-        // synthesis callback (which holds `EngineImpl::exec_mu_`), guaranteeing bounded backpressure
-        // and prompt cancellation on stalled clients.
+        // Bounded per-request streaming queue decouples slow TCP socket writes from the synthesis
+        // callback (supporting concurrent B > 1 sessions), guaranteeing bounded backpressure and
+        // prompt cancellation on stalled or disconnected clients without affecting sibling streams.
         struct StreamQueue {
             HttpServer*                      server          = nullptr;
             NativeSocket                     sock            = kNativeInvalid;

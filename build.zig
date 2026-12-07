@@ -53,6 +53,7 @@ const runtime_srcs = [_][]const u8{
     "src/runtime/expert_lru_cache.cpp",
     "src/runtime/pinned_dma.cpp",
     "src/runtime/kv_gdn_pool.cpp",
+    "src/runtime/ref_prefix_cache.cpp",
     "src/runtime/cuda_graph_cache.cpp",
     "src/runtime/scheduler.cpp",
 };

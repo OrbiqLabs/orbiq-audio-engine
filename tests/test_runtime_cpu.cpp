@@ -1,6 +1,7 @@
 #include "api/engine_impl.h"
 #include "models/model_runner.h"
 #include "runtime/memory_planner.h"
+#include "runtime/ref_prefix_cache.h"
 #include "runtime/scheduler.h"
 #include "tests/common/synthetic_fixtures.h"
 #include "tests/common/test_env.h"
@@ -8,8 +9,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -436,6 +439,545 @@ ORBIQ_TEST(RuntimeCpu, EngineImplNonBlockingMetadataAndValidation) {
             sess, "hello", 5u, nullptr, dummy_pcm_cb, nullptr, nullptr);
         EXPECT_EQ(st, ORBIQ_ERR_INVALID_ARG);
         orbiq_session_close(sess);
+    }
+}
+
+namespace {
+
+orbiq::runtime::RefPrefixCacheKey make_path_key(
+    const std::string& path,
+    uint64_t           file_size,
+    int64_t            mtime_ns,
+    const std::string& ref_text
+) {
+    orbiq::runtime::RefPrefixCacheKey k{};
+    k.using_bytes   = false;
+    k.wav_path      = path;
+    k.wav_file_size = file_size;
+    k.wav_mtime_ns  = mtime_ns;
+    k.ref_text      = ref_text;
+    return k;
+}
+
+orbiq::runtime::RefPrefixCacheKey make_bytes_key(
+    const std::string& sha256,
+    size_t             len,
+    const std::string& ref_text
+) {
+    orbiq::runtime::RefPrefixCacheKey k{};
+    k.using_bytes  = true;
+    k.bytes_sha256 = sha256;
+    k.bytes_len    = len;
+    k.ref_text     = ref_text;
+    return k;
+}
+
+orbiq::runtime::RefPrefixCacheEntry make_prefix_entry(
+    int32_t  tag,
+    uint32_t prefix_rows,
+    size_t   kv_bytes,
+    size_t   ssm_bytes
+) {
+    orbiq::runtime::RefPrefixCacheEntry e{};
+    e.encoded_ref.n_frames    = 2u;
+    e.encoded_ref.n_codebooks = 2u;
+    e.encoded_ref.codes_row_major.assign(4u, tag);
+    e.prefix_rows = prefix_rows;
+    e.snapshot.valid_tokens = prefix_rows;
+    e.snapshot.kv_pages_raw.assign(kv_bytes, static_cast<uint8_t>(tag & 0xFF));
+    e.snapshot.gdn_ssm_raw.assign(ssm_bytes, static_cast<uint8_t>((tag + 1) & 0xFF));
+    e.last_prefix_h_final.assign(4u, static_cast<float>(tag));
+    return e;
+}
+
+class MockConcurrentTtsRunner final : public orbiq::models::IModelRunner {
+public:
+    explicit MockConcurrentTtsRunner(uint32_t max_conc = 4u)
+        : max_concurrent_(max_conc) {}
+
+    ~MockConcurrentTtsRunner() override {
+        inflight_at_dtor.store(inflight.load(std::memory_order_acquire), std::memory_order_release);
+    }
+
+    std::atomic<bool>     loaded{true};
+    uint32_t              max_concurrent_ = 4u;
+    std::atomic<uint32_t> inflight{0u};
+    std::atomic<uint32_t> peak_inflight{0u};
+    std::atomic<uint32_t> inflight_at_close{0u};
+    std::atomic<uint32_t> inflight_at_dtor{0u};
+    std::atomic<uint32_t> target_barrier_count{0u};
+    std::atomic<bool>     hold_until_released{false};
+    std::atomic<bool>     released{false};
+
+    std::mutex              gate_mu;
+    std::condition_variable gate_cv;
+
+    void release_all() {
+        {
+            std::lock_guard<std::mutex> lk(gate_mu);
+            released.store(true, std::memory_order_release);
+        }
+        gate_cv.notify_all();
+    }
+
+    orbiq_status_t load(const std::string&, const orbiq_open_options_t&, std::string*) override {
+        loaded.store(true, std::memory_order_release);
+        return ORBIQ_OK;
+    }
+
+    void close() noexcept override {
+        inflight_at_close.store(inflight.load(std::memory_order_acquire), std::memory_order_release);
+        loaded.store(false, std::memory_order_release);
+    }
+
+    bool is_loaded() const noexcept override {
+        return loaded.load(std::memory_order_acquire);
+    }
+
+    orbiq::models::ModelCapabilities capabilities() const noexcept override {
+        orbiq::models::ModelCapabilities c{};
+        const bool is_on = loaded.load(std::memory_order_acquire);
+        c.supports_tts             = is_on;
+        c.supports_text_generation = false;
+        c.supports_voice_cloning   = is_on;
+        c.supports_concurrent_tts  = is_on;
+        c.native_sample_rate       = 44100u;
+        c.max_concurrent_requests  = max_concurrent_;
+        return c;
+    }
+
+    orbiq_model_info_t model_info() const noexcept override {
+        orbiq_model_info_t info{};
+        info.struct_size    = sizeof(info);
+        info.format_version = 1u;
+        info.active_tier    = ORBIQ_TIER_M;
+        info.max_batch_size = max_concurrent_;
+        std::strncpy(info.architecture, "mock-concurrent", sizeof(info.architecture) - 1u);
+        return info;
+    }
+
+    orbiq_telemetry_t last_telemetry() const noexcept override {
+        orbiq_telemetry_t t{};
+        t.struct_size = sizeof(t);
+        return t;
+    }
+
+    orbiq_status_t verify_weights(bool, std::string*) const override { return ORBIQ_OK; }
+
+    orbiq_status_t synthesize_tts(
+        const orbiq::models::TtsRequest& req,
+        orbiq_pcm_callback_t             pcm_cb,
+        void*                            user_data,
+        orbiq_telemetry_t*               out_telemetry,
+        std::string*                     err_out
+    ) override {
+        return synthesize_tts_cancellable(req, pcm_cb, user_data, nullptr, out_telemetry, err_out);
+    }
+
+    orbiq_status_t synthesize_tts_cancellable(
+        const orbiq::models::TtsRequest& req,
+        orbiq_pcm_callback_t             pcm_cb,
+        void*                            user_data,
+        std::atomic<bool>*               cancel_flag,
+        orbiq_telemetry_t*               out_telemetry,
+        std::string*                     err_out
+    ) override {
+        const uint32_t cur = inflight.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        uint32_t prev_peak = peak_inflight.load(std::memory_order_relaxed);
+        while (cur > prev_peak &&
+               !peak_inflight.compare_exchange_weak(prev_peak, cur, std::memory_order_acq_rel)) {}
+
+        struct InflightDec {
+            std::atomic<uint32_t>& cnt;
+            std::mutex&              mu;
+            std::condition_variable& cv;
+            ~InflightDec() {
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    cnt.fetch_sub(1u, std::memory_order_acq_rel);
+                }
+                cv.notify_all();
+            }
+        } dec{inflight, gate_mu, gate_cv};
+
+        const uint32_t barrier = target_barrier_count.load(std::memory_order_acquire);
+        if (barrier > 0u) {
+            std::unique_lock<std::mutex> lk(gate_mu);
+            gate_cv.notify_all();
+            const bool ok = gate_cv.wait_for(lk, std::chrono::milliseconds(2000), [&]() {
+                return peak_inflight.load(std::memory_order_acquire) >= barrier ||
+                       (cancel_flag && cancel_flag->load(std::memory_order_acquire));
+            });
+            if (!ok) {
+                if (err_out) *err_out = "Barrier timeout";
+                return ORBIQ_ERR_INTERNAL;
+            }
+        }
+
+        if (hold_until_released.load(std::memory_order_acquire)) {
+            while (!released.load(std::memory_order_acquire)) {
+                if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+                    if (err_out) *err_out = "Cancelled";
+                    return ORBIQ_ERR_CANCELLED;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+        }
+
+        if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+            if (err_out) *err_out = "Cancelled";
+            return ORBIQ_ERR_CANCELLED;
+        }
+
+        const float val = req.text_utf8.empty()
+            ? 0.25f
+            : static_cast<float>(static_cast<unsigned char>(req.text_utf8[0])) / 256.0f;
+        const float samples[4] = {val, val, val, val};
+        if (pcm_cb && pcm_cb(samples, 4u, 44100u, user_data) != 0) {
+            if (err_out) *err_out = "Callback cancelled";
+            return ORBIQ_ERR_CANCELLED;
+        }
+
+        if (out_telemetry) {
+            out_telemetry->struct_size   = sizeof(orbiq_telemetry_t);
+            out_telemetry->audio_samples = 4ULL;
+        }
+        return ORBIQ_OK;
+    }
+
+    orbiq_status_t generate_text(
+        const orbiq::models::TextGenRequest&,
+        orbiq_token_callback_t,
+        void*,
+        orbiq_telemetry_t*,
+        std::string* err_out
+    ) override {
+        if (err_out) *err_out = "Unsupported";
+        return ORBIQ_ERR_UNSUPPORTED;
+    }
+};
+
+} // namespace
+
+ORBIQ_TEST(RuntimeCpu, RefPrefixCacheMultiVoiceLruAndBounds) {
+    using namespace orbiq::runtime;
+
+    // 1. Default max_entries=4, LRU promotion & eviction order
+    {
+        RefPrefixCache cache;
+        EXPECT_EQ(cache.max_entries(), 4u);
+        EXPECT_EQ(cache.size(), 0u);
+        EXPECT_EQ(cache.ram_bytes(), 0u);
+
+        for (int i = 0; i < 4; ++i) {
+            cache.put(make_path_key("voice_" + std::to_string(i) + ".wav", 1000ULL + i, 100LL + i, "hello"),
+                      make_prefix_entry(i + 1, 10u + static_cast<uint32_t>(i), 64u, 64u));
+        }
+        EXPECT_EQ(cache.size(), 4u);
+        EXPECT_EQ(cache.evictions(), 0ULL);
+
+        // Promote voice_0 to MRU (order MRU->LRU becomes: v0, v3, v2, v1)
+        RefPrefixCacheEntry got{};
+        REQUIRE_TRUE(cache.lookup(make_path_key("voice_0.wav", 1000ULL, 100LL, "hello"), got));
+        EXPECT_EQ(got.prefix_rows, 10u);
+        EXPECT_EQ(cache.hits(), 1ULL);
+
+        // Insert voice_4 -> must evict LRU (voice_1), keeping voice_0, voice_2, voice_3, voice_4!
+        cache.put(make_path_key("voice_4.wav", 1004ULL, 104LL, "hello"),
+                  make_prefix_entry(5, 14u, 64u, 64u));
+        EXPECT_EQ(cache.size(), 4u);
+        EXPECT_EQ(cache.evictions(), 1ULL);
+        EXPECT_FALSE(cache.lookup(make_path_key("voice_1.wav", 1001ULL, 101LL, "hello"), got));
+        EXPECT_TRUE(cache.lookup(make_path_key("voice_0.wav", 1000ULL, 100LL, "hello"), got));
+        EXPECT_TRUE(cache.lookup(make_path_key("voice_2.wav", 1002ULL, 102LL, "hello"), got));
+        EXPECT_TRUE(cache.lookup(make_path_key("voice_3.wav", 1003ULL, 103LL, "hello"), got));
+        EXPECT_TRUE(cache.lookup(make_path_key("voice_4.wav", 1004ULL, 104LL, "hello"), got));
+    }
+
+    // 2. Path mtime/size/ref_text & bytes SHA-256 invalidation + no path/bytes collision
+    {
+        RefPrefixCache cache(4u, 1024ULL * 1024ULL);
+        cache.put(make_path_key("spk.wav", 4096ULL, 999LL, "ref one"),
+                  make_prefix_entry(11, 20u, 32u, 32u));
+        cache.put(make_bytes_key("deadbeef", 2048u, "ref one"),
+                  make_prefix_entry(22, 30u, 32u, 32u));
+
+        RefPrefixCacheEntry got{};
+        EXPECT_TRUE(cache.lookup(make_path_key("spk.wav", 4096ULL, 999LL, "ref one"), got));
+        EXPECT_EQ(got.prefix_rows, 20u);
+        EXPECT_FALSE(cache.lookup(make_path_key("spk.wav", 4097ULL, 999LL, "ref one"), got)); // size changed
+        EXPECT_FALSE(cache.lookup(make_path_key("spk.wav", 4096ULL, 1000LL, "ref one"), got)); // mtime changed
+        EXPECT_FALSE(cache.lookup(make_path_key("spk.wav", 4096ULL, 999LL, "ref two"), got)); // ref_text changed
+
+        EXPECT_TRUE(cache.lookup(make_bytes_key("deadbeef", 2048u, "ref one"), got));
+        EXPECT_EQ(got.prefix_rows, 30u);
+        EXPECT_FALSE(cache.lookup(make_bytes_key("cafebabe", 2048u, "ref one"), got)); // sha256 changed
+        EXPECT_FALSE(cache.lookup(make_bytes_key("deadbeef", 2049u, "ref one"), got)); // len changed
+        EXPECT_FALSE(cache.lookup(make_bytes_key("deadbeef", 2048u, "ref two"), got)); // ref_text changed
+    }
+
+    // 3. max_ram_bytes cap, oversized entry rejection, update-in-place, invalidate_all
+    {
+        // Entry with kv=100, ssm=100, codes=4*4=16, h=4*4=16 -> 232 bytes
+        const RefPrefixCacheEntry e232 = make_prefix_entry(1, 5u, 100u, 100u);
+        EXPECT_EQ(e232.ram_bytes(), 232u);
+
+        RefPrefixCache cache(8u, 500u);
+        const auto k0 = make_path_key("a.wav", 1ULL, 1LL, "");
+        const auto k1 = make_path_key("b.wav", 2ULL, 2LL, "");
+        const auto k2 = make_path_key("c.wav", 3ULL, 3LL, "");
+        cache.put(k0, e232);
+        cache.put(k1, e232);
+        EXPECT_EQ(cache.size(), 2u);
+        EXPECT_EQ(cache.ram_bytes(), 464u);
+
+        // Adding 3rd (464 + 232 = 696 > 500) evicts k0 (LRU)
+        cache.put(k2, e232);
+        EXPECT_EQ(cache.size(), 2u);
+        EXPECT_EQ(cache.ram_bytes(), 464u);
+        RefPrefixCacheEntry got{};
+        EXPECT_FALSE(cache.lookup(k0, got));
+        EXPECT_TRUE(cache.lookup(k1, got));
+        EXPECT_TRUE(cache.lookup(k2, got));
+
+        // Update k1 in place with larger entry (300 bytes -> total 300 + 232 = 532 > 500 -> evicts k2!)
+        const auto e300 = make_prefix_entry(9, 77u, 134u, 134u);
+        EXPECT_EQ(e300.ram_bytes(), 300u);
+        cache.put(k1, e300);
+        EXPECT_EQ(cache.size(), 1u);
+        EXPECT_EQ(cache.ram_bytes(), 300u);
+        REQUIRE_TRUE(cache.lookup(k1, got));
+        EXPECT_EQ(got.prefix_rows, 77u);
+        EXPECT_FALSE(cache.lookup(k2, got));
+
+        // Single oversized entry (> 500 bytes) must be rejected without evicting k1
+        const auto e600 = make_prefix_entry(3, 99u, 300u, 268u);
+        EXPECT_EQ(e600.ram_bytes(), 600u);
+        const auto k_big = make_path_key("big.wav", 9ULL, 9LL, "");
+        cache.put(k_big, e600);
+        EXPECT_EQ(cache.size(), 1u);
+        EXPECT_EQ(cache.ram_bytes(), 300u);
+        EXPECT_TRUE(cache.lookup(k1, got));
+        EXPECT_FALSE(cache.lookup(k_big, got));
+
+        cache.invalidate_all();
+        EXPECT_EQ(cache.size(), 0u);
+        EXPECT_EQ(cache.ram_bytes(), 0u);
+        EXPECT_FALSE(cache.lookup(k1, got));
+    }
+
+    // 4. max_entries == 0 disabled mode
+    {
+        RefPrefixCache disabled(0u, 1024ULL * 1024ULL);
+        const auto k = make_path_key("x.wav", 10ULL, 10LL, "t");
+        disabled.put(k, make_prefix_entry(1, 5u, 64u, 64u));
+        EXPECT_EQ(disabled.size(), 0u);
+        EXPECT_EQ(disabled.ram_bytes(), 0u);
+        RefPrefixCacheEntry got{};
+        EXPECT_FALSE(disabled.lookup(k, got));
+        EXPECT_EQ(disabled.hits(), 0ULL);
+        EXPECT_EQ(disabled.misses(), 1ULL);
+    }
+}
+
+ORBIQ_TEST(RuntimeCpu, RefPrefixCacheConcurrentStress) {
+    using namespace orbiq::runtime;
+    RefPrefixCache cache(4u, 2048u);
+
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&cache, t]() {
+            RefPrefixCacheEntry got{};
+            for (int i = 0; i < 400; ++i) {
+                const int voice_id = (t * 3 + i) % 10;
+                const auto k = make_path_key(
+                    "voice_" + std::to_string(voice_id) + ".wav",
+                    100ULL + static_cast<uint64_t>(voice_id),
+                    500LL + voice_id,
+                    "speaker");
+                if ((i + t) % 3 == 0) {
+                    cache.put(k, make_prefix_entry(voice_id + 1, static_cast<uint32_t>(voice_id + 1), 128u, 128u));
+                } else if ((i + t) % 29 == 0) {
+                    cache.invalidate_all();
+                } else {
+                    if (cache.lookup(k, got)) {
+                        EXPECT_GT(got.prefix_rows, 0u);
+                    }
+                }
+                EXPECT_LE(cache.size(), 4u);
+                EXPECT_LE(cache.ram_bytes(), 2048u);
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    EXPECT_LE(cache.size(), 4u);
+    EXPECT_LE(cache.ram_bytes(), 2048u);
+}
+
+ORBIQ_TEST(RuntimeCpu, EngineImplConcurrentTtsOverlapAndMaxCap) {
+    using namespace orbiq::api;
+
+    // 1. Prove 4 concurrent synthesize_tts calls genuinely overlap in-flight (barrier requires all 4 simultaneously!)
+    {
+        auto mock_up = std::make_unique<MockConcurrentTtsRunner>(4u);
+        auto* mock = mock_up.get();
+        mock->target_barrier_count.store(4u, std::memory_order_release);
+        EngineImpl engine(std::move(mock_up));
+
+        std::vector<std::thread> workers;
+        std::vector<orbiq_status_t> statuses(4, ORBIQ_ERR_INTERNAL);
+        std::vector<float> first_samples(4, 0.0f);
+
+        for (int i = 0; i < 4; ++i) {
+            workers.emplace_back([&, i]() {
+                struct Ctx {
+                    float* out;
+                } ctx{&first_samples[i]};
+                auto cb = [](const float* s, size_t n, uint32_t, void* ud) -> int {
+                    if (s && n > 0u) *static_cast<Ctx*>(ud)->out = s[0];
+                    return 0;
+                };
+                const std::string txt(1u, static_cast<char>('A' + i));
+                statuses[i] = engine.synthesize_tts(txt.c_str(), txt.size(), nullptr, cb, &ctx, nullptr);
+            });
+        }
+        for (auto& w : workers) w.join();
+
+        EXPECT_EQ(mock->peak_inflight.load(), 4u);
+        for (int i = 0; i < 4; ++i) {
+            EXPECT_EQ(statuses[i], ORBIQ_OK);
+            EXPECT_NEAR(first_samples[i], static_cast<float>('A' + i) / 256.0f, 1e-6);
+        }
+    }
+
+    // 2. Prove max_concurrent_requests=4 caps 6 simultaneous callers cleanly without overflow
+    {
+        auto mock_up = std::make_unique<MockConcurrentTtsRunner>(4u);
+        auto* mock = mock_up.get();
+        mock->hold_until_released.store(true, std::memory_order_release);
+        EngineImpl engine(std::move(mock_up));
+
+        std::vector<std::thread> workers;
+        std::vector<orbiq_status_t> statuses(6, ORBIQ_ERR_INTERNAL);
+        for (int i = 0; i < 6; ++i) {
+            workers.emplace_back([&, i]() {
+                auto cb = [](const float*, size_t, uint32_t, void*) -> int { return 0; };
+                const std::string txt = "msg_" + std::to_string(i);
+                statuses[i] = engine.synthesize_tts(txt.c_str(), txt.size(), nullptr, cb, nullptr, nullptr);
+            });
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        while (mock->inflight.load(std::memory_order_acquire) < 4u &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        EXPECT_EQ(mock->inflight.load(), 4u);
+        EXPECT_EQ(mock->peak_inflight.load(), 4u);
+
+        mock->release_all();
+        for (auto& w : workers) w.join();
+
+        EXPECT_EQ(mock->peak_inflight.load(), 4u);
+        for (int i = 0; i < 6; ++i) {
+            EXPECT_EQ(statuses[i], ORBIQ_OK);
+        }
+    }
+}
+
+ORBIQ_TEST(RuntimeCpu, EngineImplPerSessionCancelAndCloseDrain) {
+    using namespace orbiq::api;
+
+    // 1. Cancel 1 of 4 active sessions while sibling 3 finish ORBIQ_OK with exact PCM
+    {
+        auto mock_up = std::make_unique<MockConcurrentTtsRunner>(4u);
+        auto* mock = mock_up.get();
+        mock->hold_until_released.store(true, std::memory_order_release);
+        auto engine = std::make_shared<EngineImpl>(std::move(mock_up));
+
+        std::vector<std::unique_ptr<SessionImpl>> sessions;
+        for (int i = 0; i < 4; ++i) {
+            sessions.push_back(std::make_unique<SessionImpl>(engine));
+        }
+
+        std::vector<std::thread> workers;
+        std::vector<orbiq_status_t> statuses(4, ORBIQ_ERR_INTERNAL);
+        std::vector<std::vector<float>> pcms(4);
+
+        for (int i = 0; i < 4; ++i) {
+            workers.emplace_back([&, i]() {
+                auto cb = [](const float* s, size_t n, uint32_t, void* ud) -> int {
+                    auto* out = static_cast<std::vector<float>*>(ud);
+                    if (s && n > 0u) out->insert(out->end(), s, s + n);
+                    return 0;
+                };
+                const std::string txt(1u, static_cast<char>('K' + i));
+                statuses[i] = sessions[i]->synthesize_tts(
+                    txt.c_str(), txt.size(), nullptr, cb, &pcms[i], nullptr);
+            });
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        while (mock->inflight.load(std::memory_order_acquire) < 4u &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        REQUIRE_EQ(mock->inflight.load(), 4u);
+
+        // Cancel ONLY session 1 and verify it exits BEFORE releasing the other 3!
+        sessions[1]->cancel();
+        while (mock->inflight.load(std::memory_order_acquire) > 3u &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        EXPECT_EQ(mock->inflight.load(), 3u);
+
+        mock->release_all();
+        for (auto& w : workers) w.join();
+
+        EXPECT_EQ(statuses[1], ORBIQ_ERR_CANCELLED);
+        EXPECT_TRUE(pcms[1].empty());
+        for (int i : {0, 2, 3}) {
+            EXPECT_EQ(statuses[i], ORBIQ_OK);
+            REQUIRE_EQ(pcms[i].size(), 4u);
+            EXPECT_NEAR(pcms[i][0], static_cast<float>('K' + i) / 256.0f, 1e-6);
+        }
+    }
+
+    // 2. Closing engine while 4 concurrent calls are active cleanly cancels & drains all 4 before destroying runner!
+    {
+        auto mock_up = std::make_unique<MockConcurrentTtsRunner>(4u);
+        auto* mock = mock_up.get();
+        mock->hold_until_released.store(true, std::memory_order_release);
+        auto impl = std::make_shared<EngineImpl>(std::move(mock_up));
+        orbiq_engine_t* eng = wrap_engine_impl_for_test(impl);
+        REQUIRE_TRUE(eng != nullptr);
+
+        std::vector<std::thread> workers;
+        std::vector<orbiq_status_t> statuses(4, ORBIQ_OK);
+        for (int i = 0; i < 4; ++i) {
+            workers.emplace_back([&, i]() {
+                auto cb = [](const float*, size_t, uint32_t, void*) -> int { return 0; };
+                statuses[i] = orbiq_engine_synthesize_tts(
+                    eng, "drain", 5u, nullptr, cb, nullptr, nullptr);
+            });
+        }
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        while (mock->inflight.load(std::memory_order_acquire) < 4u &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        REQUIRE_EQ(mock->inflight.load(), 4u);
+
+        orbiq_engine_close(eng);
+        for (auto& w : workers) w.join();
+
+        EXPECT_FALSE(impl->is_open());
+        for (int i = 0; i < 4; ++i) {
+            EXPECT_EQ(statuses[i], ORBIQ_ERR_CANCELLED);
+        }
     }
 }
 

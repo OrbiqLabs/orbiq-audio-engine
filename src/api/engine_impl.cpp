@@ -5,6 +5,7 @@
 #include "models/model_bundle_resolver.h"
 #include "models/model_registry.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -192,6 +193,11 @@ orbiq_status_t verify_local_path(
 
 EngineImpl::EngineImpl(std::unique_ptr<models::IModelRunner> runner)
     : runner_(std::move(runner)) {
+    {
+        std::lock_guard<std::mutex> slk(state_mu_);
+        runner_active_ = (runner_ != nullptr && runner_->is_loaded());
+        active_caps_   = runner_active_ ? runner_->capabilities() : models::ModelCapabilities{};
+    }
     refresh_metadata_locked();
 }
 
@@ -212,6 +218,35 @@ void EngineImpl::refresh_metadata_locked() noexcept {
     open_cached_       = open_now;
     cached_model_info_ = info;
     cached_caps_       = caps;
+}
+
+void EngineImpl::drain_and_close_runner_locked() noexcept {
+    {
+        std::unique_lock<std::mutex> slk(state_mu_);
+        closing_       = true;
+        runner_active_ = false;
+        for (std::atomic<bool>* cf : active_cancel_flags_) {
+            if (cf) cf->store(true, std::memory_order_release);
+        }
+        state_cv_.notify_all();
+        state_cv_.wait(slk, [this]() { return active_inflight_ == 0u; });
+    }
+    if (runner_) {
+        runner_->close();
+        runner_.reset();
+    }
+    refresh_metadata_locked();
+    {
+        std::lock_guard<std::mutex> slk(state_mu_);
+        active_caps_ = models::ModelCapabilities{};
+        closing_     = false;
+    }
+    state_cv_.notify_all();
+}
+
+void EngineImpl::notify_cancel() noexcept {
+    std::lock_guard<std::mutex> slk(state_mu_);
+    state_cv_.notify_all();
 }
 
 void EngineImpl::record_error(const std::string& msg) {
@@ -272,11 +307,9 @@ orbiq_status_t EngineImpl::open(
     }
 
     std::lock_guard<std::mutex> lk(exec_mu_);
-    // Release any previously loaded runner BEFORE loading the new one so VRAM is freed first.
+    // Drain and release any previously loaded runner BEFORE loading the new one so VRAM is freed first.
     if (runner_) {
-        runner_->close();
-        runner_.reset();
-        refresh_metadata_locked();
+        drain_and_close_runner_locked();
     }
 
     st = runner->load(bundle_or_omoe_path, opts, &err);
@@ -288,7 +321,14 @@ orbiq_status_t EngineImpl::open(
     }
 
     runner_ = std::move(runner);
+    {
+        std::lock_guard<std::mutex> slk(state_mu_);
+        runner_active_ = runner_->is_loaded();
+        active_caps_   = runner_active_ ? runner_->capabilities() : models::ModelCapabilities{};
+        closing_       = false;
+    }
     refresh_metadata_locked();
+    state_cv_.notify_all();
     {
         std::lock_guard<std::mutex> mlk(meta_mu_);
         last_error_.clear();
@@ -299,12 +339,17 @@ orbiq_status_t EngineImpl::open(
 }
 
 void EngineImpl::close() noexcept {
-    std::lock_guard<std::mutex> lk(exec_mu_);
-    if (runner_) {
-        runner_->close();
-        runner_.reset();
+    {
+        std::lock_guard<std::mutex> slk(state_mu_);
+        closing_       = true;
+        runner_active_ = false;
+        for (std::atomic<bool>* cf : active_cancel_flags_) {
+            if (cf) cf->store(true, std::memory_order_release);
+        }
+        state_cv_.notify_all();
     }
-    refresh_metadata_locked();
+    std::lock_guard<std::mutex> lk(exec_mu_);
+    drain_and_close_runner_locked();
 }
 
 bool EngineImpl::is_open() const noexcept {
@@ -355,7 +400,8 @@ orbiq_status_t EngineImpl::synthesize_tts(
     const orbiq_tts_params_t* params,
     orbiq_pcm_callback_t      pcm_cb,
     void*                     user_data,
-    orbiq_telemetry_t*        out_telemetry
+    orbiq_telemetry_t*        out_telemetry,
+    std::atomic<bool>*        cancel_flag
 ) {
     if (!text_utf8) {
         record_error("TTS prompt text_utf8 must not be null");
@@ -404,18 +450,90 @@ orbiq_status_t EngineImpl::synthesize_tts(
     req.text_utf8.assign(prompt_sv.data(), prompt_sv.size());
     req.params = eff_params;
 
+    std::atomic<bool>  local_cancel{false};
+    std::atomic<bool>* eff_cancel = cancel_flag ? cancel_flag : &local_cancel;
+
+    struct InflightGuard {
+        EngineImpl*        self;
+        std::atomic<bool>* cf;
+        bool               armed = false;
+        ~InflightGuard() {
+            if (!armed) return;
+            {
+                std::lock_guard<std::mutex> slk(self->state_mu_);
+                auto& vec = self->active_cancel_flags_;
+                vec.erase(std::remove(vec.begin(), vec.end(), cf), vec.end());
+                if (self->active_inflight_ > 0u) --self->active_inflight_;
+            }
+            self->state_cv_.notify_all();
+        }
+    };
+
     orbiq_telemetry_t tel{};
     tel.struct_size = sizeof(orbiq_telemetry_t);
     std::string err;
-
     orbiq_status_t st = ORBIQ_OK;
+
+    bool use_concurrent = false;
     {
-        std::lock_guard<std::mutex> lk(exec_mu_);
-        if (!runner_ || !runner_->is_loaded()) {
+        std::lock_guard<std::mutex> slk(state_mu_);
+        if (!runner_active_ || closing_) {
             record_error("Engine is not loaded");
             return ORBIQ_ERR_INVALID_ARG;
         }
-        st = runner_->synthesize_tts(req, pcm_cb, user_data, &tel, &err);
+        use_concurrent = active_caps_.supports_concurrent_tts;
+    }
+
+    if (!use_concurrent) {
+        std::lock_guard<std::mutex> lk(exec_mu_);
+        InflightGuard guard{this, eff_cancel, false};
+        {
+            std::lock_guard<std::mutex> slk(state_mu_);
+            if (!runner_active_ || closing_ || !runner_ || !runner_->is_loaded()) {
+                record_error("Engine is not loaded");
+                return ORBIQ_ERR_INVALID_ARG;
+            }
+            if (eff_cancel->load(std::memory_order_acquire)) {
+                record_error("Synthesis cancelled");
+                return ORBIQ_ERR_CANCELLED;
+            }
+            if (active_caps_.supports_concurrent_tts) {
+                use_concurrent = true;
+            } else {
+                active_cancel_flags_.push_back(eff_cancel);
+                ++active_inflight_;
+                guard.armed = true;
+            }
+        }
+        if (!use_concurrent) {
+            st = runner_->synthesize_tts_cancellable(req, pcm_cb, user_data, eff_cancel, &tel, &err);
+            refresh_metadata_locked();
+        }
+    }
+
+    if (use_concurrent) {
+        InflightGuard guard{this, eff_cancel, false};
+        {
+            std::unique_lock<std::mutex> slk(state_mu_);
+            state_cv_.wait(slk, [this, eff_cancel]() {
+                if (closing_ || !runner_active_) return true;
+                if (eff_cancel->load(std::memory_order_acquire)) return true;
+                const uint32_t max_conc = std::max<uint32_t>(1u, active_caps_.max_concurrent_requests);
+                return active_inflight_ < max_conc;
+            });
+            if (closing_ || !runner_active_ || !runner_ || !runner_->is_loaded()) {
+                record_error("Engine is not loaded");
+                return ORBIQ_ERR_INVALID_ARG;
+            }
+            if (eff_cancel->load(std::memory_order_acquire)) {
+                record_error("Synthesis cancelled");
+                return ORBIQ_ERR_CANCELLED;
+            }
+            active_cancel_flags_.push_back(eff_cancel);
+            ++active_inflight_;
+            guard.armed = true;
+        }
+        st = runner_->synthesize_tts_cancellable(req, pcm_cb, user_data, eff_cancel, &tel, &err);
         refresh_metadata_locked();
     }
 
@@ -537,6 +655,13 @@ models::ModelCapabilities EngineImpl::capabilities() const noexcept {
     return cached_caps_;
 }
 
+void SessionImpl::cancel() noexcept {
+    cancel_flag_.store(true, std::memory_order_release);
+    if (engine_) {
+        engine_->notify_cancel();
+    }
+}
+
 orbiq_status_t SessionImpl::synthesize_tts(
     const char*               text_utf8,
     size_t                    text_len,
@@ -549,7 +674,8 @@ orbiq_status_t SessionImpl::synthesize_tts(
         set_thread_last_error("Invalid session handle");
         return ORBIQ_ERR_INVALID_ARG;
     }
-    return engine_->synthesize_tts(text_utf8, text_len, params, pcm_cb, user_data, out_telemetry);
+    return engine_->synthesize_tts(
+        text_utf8, text_len, params, pcm_cb, user_data, out_telemetry, &cancel_flag_);
 }
 
 } // namespace orbiq::api

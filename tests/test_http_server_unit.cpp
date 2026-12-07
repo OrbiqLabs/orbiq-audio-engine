@@ -128,6 +128,11 @@ public:
     std::atomic<uint32_t> synth_calls{0u};
     std::atomic<int32_t>  fail_after_chunks{-1}; // >= 0: emit N chunks then return ORBIQ_ERR_INTERNAL
     std::atomic<uint32_t> chunk_delay_ms{0u};
+    std::atomic<bool>     concurrent_tts{false};
+    std::atomic<uint32_t> max_concurrent{1u};
+    std::atomic<uint32_t> inflight{0u};
+    std::atomic<uint32_t> peak_inflight{0u};
+    std::atomic<uint32_t> completed_count{0u};
 
     orbiq_status_t load(const std::string&, const orbiq_open_options_t&, std::string*) override { return ORBIQ_OK; }
     void close() noexcept override {}
@@ -138,7 +143,9 @@ public:
         c.supports_tts             = true;
         c.supports_text_generation = false;
         c.supports_voice_cloning   = true;
+        c.supports_concurrent_tts  = concurrent_tts.load(std::memory_order_acquire);
         c.native_sample_rate       = 44100u;
+        c.max_concurrent_requests  = max_concurrent.load(std::memory_order_acquire);
         return c;
     }
 
@@ -166,8 +173,28 @@ public:
         orbiq_pcm_callback_t             pcm_cb,
         void*                            user_data,
         orbiq_telemetry_t*               out_telemetry,
+        std::string*                     err_out
+    ) override {
+        return synthesize_tts_cancellable(req, pcm_cb, user_data, nullptr, out_telemetry, err_out);
+    }
+
+    orbiq_status_t synthesize_tts_cancellable(
+        const orbiq::models::TtsRequest& req,
+        orbiq_pcm_callback_t             pcm_cb,
+        void*                            user_data,
+        std::atomic<bool>*               cancel_flag,
+        orbiq_telemetry_t*               out_telemetry,
         std::string*
     ) override {
+        const uint32_t cur = inflight.fetch_add(1u, std::memory_order_acq_rel) + 1u;
+        uint32_t prev_peak = peak_inflight.load(std::memory_order_relaxed);
+        while (cur > prev_peak &&
+               !peak_inflight.compare_exchange_weak(prev_peak, cur, std::memory_order_acq_rel)) {}
+        struct InflightDec {
+            std::atomic<uint32_t>& cnt;
+            ~InflightDec() { cnt.fetch_sub(1u, std::memory_order_acq_rel); }
+        } dec{inflight};
+
         synth_calls.fetch_add(1u, std::memory_order_relaxed);
         last_max_frames.store(req.params.max_audio_frames, std::memory_order_relaxed);
         const uint32_t d = delay_ms.load(std::memory_order_relaxed);
@@ -181,6 +208,10 @@ public:
         std::vector<float> buf(n_samp, 0.125f);
         size_t total = 0u;
         for (uint32_t i = 0u; i < n_chunks; ++i) {
+            if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
+                cancel_count.fetch_add(1u, std::memory_order_relaxed);
+                return ORBIQ_ERR_CANCELLED;
+            }
             if (fail_at >= 0 && static_cast<int32_t>(i) == fail_at) {
                 return ORBIQ_ERR_INTERNAL;
             }
@@ -196,6 +227,7 @@ public:
         if (fail_at >= 0 && static_cast<uint32_t>(fail_at) >= n_chunks) {
             return ORBIQ_ERR_INTERNAL;
         }
+        completed_count.fetch_add(1u, std::memory_order_relaxed);
         if (out_telemetry) {
             out_telemetry->struct_size   = sizeof(orbiq_telemetry_t);
             out_telemetry->audio_samples = total;
@@ -518,6 +550,111 @@ ORBIQ_TEST(HttpServerUnit, StalledStreamingClientCancelsWithoutBlockingHealthOrN
 
     close_sock(stalled);
     srv.stop();
+}
+
+namespace {
+
+bool decode_http_chunked_response(const std::string& raw, int& out_status, std::string& out_body) {
+    out_status = parse_http_status(raw);
+    const size_t hdr_end = raw.find("\r\n\r\n");
+    if (hdr_end == std::string::npos) return false;
+    out_body.clear();
+    size_t pos = hdr_end + 4u;
+    for (;;) {
+        const size_t line_end = raw.find("\r\n", pos);
+        if (line_end == std::string::npos) return false;
+        const size_t len = static_cast<size_t>(std::strtoull(raw.substr(pos, line_end - pos).c_str(), nullptr, 16));
+        pos = line_end + 2u;
+        if (len == 0u) {
+            return (raw.compare(pos, 2u, "\r\n") == 0);
+        }
+        if (pos + len + 2u > raw.size()) return false;
+        out_body.append(raw, pos, len);
+        pos += len + 2u;
+    }
+}
+
+} // namespace
+
+ORBIQ_TEST(HttpServerUnit, ConcurrentMultiClientStreamingAndIsolatedCancel) {
+    auto r = std::make_unique<MockHttpRunner>();
+    auto* runner = r.get();
+    runner->concurrent_tts.store(true, std::memory_order_release);
+    runner->max_concurrent.store(4u, std::memory_order_release);
+    runner->stream_chunks.store(128u, std::memory_order_release);
+    runner->chunk_samples.store(16384u, std::memory_order_release);
+    runner->chunk_delay_ms.store(3u, std::memory_order_release);
+    auto impl = std::make_shared<orbiq::api::EngineImpl>(std::move(r));
+    orbiq_engine_t* conc_engine = orbiq::api::wrap_engine_impl_for_test(std::move(impl));
+    REQUIRE_TRUE(conc_engine != nullptr);
+    struct EngGuard {
+        orbiq_engine_t* e;
+        ~EngGuard() { if (e) orbiq_engine_close(e); }
+    } cg{conc_engine};
+
+    orbiq::apps::HttpServerConfig cfg{};
+    cfg.host                   = "127.0.0.1";
+    cfg.port                   = 0u;
+    cfg.max_workers            = 8u;
+    cfg.stream_queue_chunks    = 2u;
+    cfg.stream_send_timeout_ms = 200u;
+    orbiq::apps::HttpServer srv(conc_engine, cfg);
+    std::string err;
+    REQUIRE_EQ(srv.start(&err), ORBIQ_OK);
+    const uint16_t port = srv.bound_port();
+
+    // Connect 1 stalled client (tiny SO_RCVBUF, never reads) + 3 concurrent healthy streaming clients.
+    Sock stalled = connect_local(port, 5000u);
+    REQUIRE_NE(stalled, kBadSock);
+    const int tiny_rcv = 4096;
+    ::setsockopt(stalled, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&tiny_rcv), sizeof(tiny_rcv));
+    const std::string body_stalled = "{\"input\":\"stalled stream\",\"response_format\":\"pcm\",\"stream\":true}";
+    std::ostringstream req_stalled;
+    req_stalled << "POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: "
+                << body_stalled.size() << "\r\nConnection: close\r\n\r\n" << body_stalled;
+    REQUIRE_TRUE(send_all_raw(stalled, req_stalled.str()));
+
+    std::vector<std::thread> clients;
+    std::vector<int>         statuses(3, 0);
+    std::vector<bool>        chunked_ok(3, false);
+    std::vector<size_t>      pcm_bytes(3, 0u);
+
+    for (int i = 0; i < 3; ++i) {
+        clients.emplace_back([&, i]() {
+            const std::string body =
+                "{\"input\":\"concurrent_" + std::to_string(i) + "\",\"response_format\":\"pcm\",\"stream\":true}";
+            std::ostringstream req;
+            req << "POST /v1/audio/speech HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: "
+                << body.size() << "\r\nConnection: close\r\n\r\n" << body;
+            const std::string resp = raw_exchange(port, req.str(), 10000u);
+            std::string decoded;
+            chunked_ok[i] = decode_http_chunked_response(resp, statuses[i], decoded);
+            pcm_bytes[i]  = decoded.size();
+        });
+    }
+
+    for (auto& c : clients) c.join();
+
+    // Wait for the stalled client to time out and cancel on its own BEFORE srv.stop().
+    const auto cancel_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+    while (runner->cancel_count.load(std::memory_order_acquire) < 1u &&
+           std::chrono::steady_clock::now() < cancel_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    close_sock(stalled);
+    srv.stop();
+
+    EXPECT_GE(runner->peak_inflight.load(), 2u);
+    EXPECT_EQ(runner->cancel_count.load(), 1u);
+    EXPECT_EQ(runner->completed_count.load(), 3u);
+
+    const size_t expected_pcm_bytes = 128u * 16384u * sizeof(int16_t);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_EQ(statuses[i], 200);
+        EXPECT_TRUE(chunked_ok[i]);
+        EXPECT_EQ(pcm_bytes[i], expected_pcm_bytes);
+    }
 }
 
 ORBIQ_TEST_MAIN("test_http_server_unit")
