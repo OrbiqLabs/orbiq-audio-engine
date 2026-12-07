@@ -217,6 +217,35 @@ public:
         StreamHandle          stream
     );
 
+    orbiq_status_t dense_gemv_prerot_alu(
+        omoe_codec_id_t       codec,
+        DevicePtr             w_tiles,
+        DevicePtr             scales,
+        const CodecLutDevice& lut,
+        DevicePtr             x_i8,
+        DevicePtr             x_sc_f32,
+        DevicePtr             x_sum_i32,
+        DevicePtr             y_f32,
+        uint32_t              M,
+        uint32_t              K,
+        StreamHandle          stream
+    );
+
+    orbiq_status_t dense_gemm_prerot_alu(
+        omoe_codec_id_t       codec,
+        DevicePtr             w_tiles,
+        DevicePtr             scales,
+        const CodecLutDevice& lut,
+        DevicePtr             X_i8,
+        DevicePtr             X_sc_f32,
+        DevicePtr             X_sum_i32,
+        DevicePtr             Y_batch_f32,
+        uint32_t              N_tokens,
+        uint32_t              M,
+        uint32_t              K,
+        StreamHandle          stream
+    );
+
     // Load-time lossless GPU unpack (`Q4_KWT_L16` row-major -> `W8A8-b256` int8 + FP16 amax)
     // and zero-LUT `dp4a.s32.s32` dense GEMV/GEMM dispatch.
     orbiq_status_t unpack_q4_to_i8_b256(
@@ -346,15 +375,21 @@ private:
     const PtxKernelRegistry* registry_ = nullptr;
     mutable std::string      last_error_;
 
-    // Reusable CUDA-Graph-safe scratch arena for external RHT / INT8 activation prep.
+    // Reusable CUDA-Graph-safe scratch arena for external RHT / INT8 activation prep + grouped MoE.
     DeviceBuffer          scratch_rot_f32_;
     DeviceBuffer          scratch_xi8_;
     DeviceBuffer          scratch_xsc_;
     DeviceBuffer          scratch_xsum_;
+    DeviceBuffer          scratch_moe_sorted_slots_;
+    DeviceBuffer          scratch_moe_unique_eids_;
+    DeviceBuffer          scratch_moe_group_offsets_;
+    DeviceBuffer          scratch_moe_num_groups_;
+    DeviceBuffer          scratch_moe_slot_y_;
     std::function<void()> on_scratch_realloc_;
 
     orbiq_status_t ensure_scratch_f32(size_t num_floats);
     orbiq_status_t ensure_scratch_q2(size_t rows, uint32_t K);
+    orbiq_status_t ensure_scratch_moe(uint32_t max_slots, uint32_t out_dim = 0u);
     FunctionHandle require_kernel(const char* name);
     orbiq_status_t fail(orbiq_status_t st, const std::string& msg);
 };

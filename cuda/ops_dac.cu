@@ -4,188 +4,10 @@
 //   - Encoder (10 kernels): GPU OIK->OKI repack, 1ch Conv1d, Dual-FP16 Tensor Core GEMM &
 //     Conv1d_k7, L2-Normalized 10-stage RVQ (in_proj, argmin, out_proj_sub)
 // Pure inline PTX mma.sync.aligned.m16n8k8 + ldmatrix (sm_75..sm_90+, zero cuBLAS).
-// 100% header-free CUDA (only `common.cuh` + inline PTX), fast_math = false, loc = 0 B.
+// 100% header-free CUDA (only `common.cuh` + `mma.cuh`), fast_math = false, loc = 0 B.
 
 #include "common.cuh"
-
-typedef u16 dac_half_t;
-typedef u32 dac_half2_t;
-
-static __device__ __forceinline__ float dac_h2f(dac_half_t h) {
-    float f;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
-    return f;
-}
-
-static __device__ __forceinline__ dac_half_t dac_f2h(float f) {
-    dac_half_t h;
-    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
-    return h;
-}
-
-static __device__ __forceinline__ void dac_h2_to_f2(dac_half2_t h2, float& f0, float& f1) {
-    const dac_half_t lo = (dac_half_t)(h2 & 0xFFFFu);
-    const dac_half_t hi = (dac_half_t)(h2 >> 16u);
-    asm("cvt.f32.f16 %0, %1;" : "=f"(f0) : "h"(lo));
-    asm("cvt.f32.f16 %0, %1;" : "=f"(f1) : "h"(hi));
-}
-
-static __device__ __forceinline__ dac_half2_t dac_f2_to_h2(float f0, float f1) {
-    dac_half_t lo, hi;
-    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(lo) : "f"(f0));
-    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hi) : "f"(f1));
-    return (dac_half2_t)lo | ((dac_half2_t)hi << 16u);
-}
-
-static __device__ __forceinline__ float dac_warp_reduce_sum(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
-    }
-    return v;
-}
-
-static __device__ __forceinline__ void dac_warp_reduce_argmax(float& val, i32& idx) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const float ov = __shfl_xor_sync(0xFFFFFFFFu, val, off);
-        const i32   oi = __shfl_xor_sync(0xFFFFFFFFu, idx, off);
-        if (ov > val || (ov == val && oi < idx)) {
-            val = ov;
-            idx = oi;
-        }
-    }
-}
-
-static __device__ __forceinline__ float dac_block_reduce_sum(float val, float* smem) {
-    const int lane = (int)(threadIdx.x & 31u);
-    const int wid  = (int)(threadIdx.x >> 5u);
-    const int nw   = ((int)blockDim.x + 31) >> 5;
-    val = dac_warp_reduce_sum(val);
-    if (lane == 0) smem[wid] = val;
-    __syncthreads();
-    float tot = ((int)threadIdx.x < nw) ? smem[lane] : 0.0f;
-    if (wid == 0) {
-        tot = dac_warp_reduce_sum(tot);
-        if (lane == 0) smem[0] = tot;
-    }
-    __syncthreads();
-    const float out = smem[0];
-    __syncthreads();
-    return out;
-}
-
-static __device__ __forceinline__ void dac_rope_rotate_pair(float& x0, float& x1, float c, float s) {
-    const float y0 = fmaf(x0, c, -x1 * s);
-    const float y1 = fmaf(x1, c,  x0 * s);
-    x0 = y0;
-    x1 = y1;
-}
-
-static __device__ __forceinline__ u32 dac_cvta_to_shared_u32(const void* ptr) {
-    u32 addr;
-    asm("{ .reg .u64 u64a; cvta.to.shared.u64 u64a, %1; cvt.u32.u64 %0, u64a; }"
-        : "=r"(addr) : "l"(ptr));
-    return addr;
-}
-
-static __device__ __forceinline__ void dac_ldmatrix_x2(u32& r0, u32& r1, u32 smem_addr) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
-                 : "=r"(r0), "=r"(r1) : "r"(smem_addr));
-}
-
-static __device__ __forceinline__ void dac_ldmatrix_x4(
-    u32& r0, u32& r1, u32& r2, u32& r3, u32 smem_addr
-) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
-                 : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(smem_addr));
-}
-
-static __device__ __forceinline__ void dac_mma_m16n8k8_f32_f16(
-    float& d0, float& d1, float& d2, float& d3,
-    u32 a0, u32 a1, u32 b0,
-    float c0, float c1, float c2, float c3
-) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5}, {%6}, {%7, %8, %9, %10};\n"
-        : "=f"(d0), "=f"(d1), "=f"(d2), "=f"(d3)
-        : "r"(a0), "r"(a1), "r"(b0), "f"(c0), "f"(c1), "f"(c2), "f"(c3));
-}
-
-static __device__ __forceinline__ void dac_split_f32_dual_f16(float x, dac_half_t& hi, dac_half_t& lo) {
-    if (!(x >= -65504.0f && x <= 65504.0f)) {
-        const float xc = (x > 65504.0f) ? 65504.0f : ((x < -65504.0f) ? -65504.0f : 0.0f);
-        hi = dac_f2h(xc);
-        lo = (dac_half_t)0;
-        return;
-    }
-    hi = dac_f2h(x);
-    lo = dac_f2h(x - dac_h2f(hi));
-}
-
-static __device__ __forceinline__ void dac_split_f4_dual_h2(float4 fv, uint2& o_hi, uint2& o_lo) {
-    dac_half_t h0, l0, h1, l1, h2, l2, h3, l3;
-    dac_split_f32_dual_f16(fv.x, h0, l0);
-    dac_split_f32_dual_f16(fv.y, h1, l1);
-    dac_split_f32_dual_f16(fv.z, h2, l2);
-    dac_split_f32_dual_f16(fv.w, h3, l3);
-    o_hi.x = (u32)h0 | ((u32)h1 << 16u);
-    o_hi.y = (u32)h2 | ((u32)h3 << 16u);
-    o_lo.x = (u32)l0 | ((u32)l1 << 16u);
-    o_lo.y = (u32)l2 | ((u32)l3 << 16u);
-}
-
-static __device__ __forceinline__ void dac_sincos_f64_to_f32(double x, float& sn_out, float& cs_out) {
-    double dn;
-    asm("cvt.rni.f64.f64 %0, %1;" : "=d"(dn) : "d"(x * 0.6366197723675813430755350534900574));
-    const u32 q = (u32)((unsigned long long)(long long)dn) & 3u;
-    double r = fma(-dn, 1.57079632679489655799898173427209258, x);
-    r        = fma(-dn, 6.12323399573676588613032966137500146e-17, r);
-    const float rf = (float)r;
-    const float r2 = rf * rf;
-    float s = fmaf(r2, -2.5052108385441718e-8f, 2.7557319223985893e-6f);
-    s = fmaf(r2, s, -1.9841269841269841e-4f);
-    s = fmaf(r2, s,  8.3333333333333332e-3f);
-    s = fmaf(r2, s, -1.6666666666666666e-1f);
-    s = fmaf(rf * r2, s, rf);
-    float c = fmaf(r2, -2.7557319223985893e-7f, 2.4801587301587302e-5f);
-    c = fmaf(r2, c, -1.3888888888888889e-3f);
-    c = fmaf(r2, c,  4.1666666666666664e-2f);
-    c = fmaf(r2, c, -5.0000000000000000e-1f);
-    c = fmaf(r2, c,  1.0f);
-    float sn = (q & 1u) ? c : s;
-    float cs = (q & 1u) ? -s : c;
-    if (q & 2u) { sn = -sn; cs = -cs; }
-    sn_out = sn;
-    cs_out = cs;
-}
-
-static __device__ __forceinline__ float dac_sin_sq_f32(float x) {
-    const double xd = (double)x;
-    double dn;
-    asm("cvt.rni.f64.f64 %0, %1;" : "=d"(dn) : "d"(xd * 0.6366197723675813430755350534900574));
-    const u32 q = (u32)((unsigned long long)(long long)dn) & 1u;
-    double r = fma(-dn, 1.57079632679489655799898173427209258, xd);
-    r        = fma(-dn, 6.12323399573676588613032966137500146e-17, r);
-    const float rf = (float)r;
-    const float r2 = rf * rf;
-    float v;
-    if (q == 0u) {
-        float s = fmaf(r2, -2.5052108385441718e-8f, 2.7557319223985893e-6f);
-        s = fmaf(r2, s, -1.9841269841269841e-4f);
-        s = fmaf(r2, s,  8.3333333333333332e-3f);
-        s = fmaf(r2, s, -1.6666666666666666e-1f);
-        v = fmaf(rf * r2, s, rf);
-    } else {
-        float c = fmaf(r2, -2.7557319223985893e-7f, 2.4801587301587302e-5f);
-        c = fmaf(r2, c, -1.3888888888888889e-3f);
-        c = fmaf(r2, c,  4.1666666666666664e-2f);
-        c = fmaf(r2, c, -5.0000000000000000e-1f);
-        v = fmaf(r2, c,  1.0f);
-    }
-    return v * v;
-}
+#include "mma.cuh"
 
 // =============================================================================
 // PART 1: Decoder Elementwise / Attention / ConvNeXt Kernels
@@ -194,8 +16,8 @@ static __device__ __forceinline__ float dac_sin_sq_f32(float x) {
 extern "C" __global__ __launch_bounds__(256, 2)
 void orbiq_dac_rvq_lookup_f32(
     const i32* __restrict__ codes_Tx10,
-    const dac_half_t* __restrict__ codebooks,
-    const dac_half_t* __restrict__ out_projs,
+    const u16* __restrict__ codebooks,
+    const u16* __restrict__ out_projs,
     const float* __restrict__ bias_sum,
     float* __restrict__ out_z,
     u32 T_frames,
@@ -214,7 +36,7 @@ void orbiq_dac_rvq_lookup_f32(
         if (code < 0) code = 0;
         if (code > vmax) code = vmax;
         const u32 cb_off = (q == 0u) ? 0u : (sem_vocab + (q - 1u) * res_vocab);
-        s_emb[q][d] = dac_h2f(codebooks[((unsigned long long)cb_off + (u32)code) * 8u + d]);
+        s_emb[q][d] = fp16_to_f32(codebooks[((unsigned long long)cb_off + (u32)code) * 8u + d]);
     }
     __syncthreads();
 
@@ -226,10 +48,10 @@ void orbiq_dac_rvq_lookup_f32(
         const unsigned long long w_base = ((unsigned long long)q * 1024u + c) * 8u;
         const uint4 wv = __ldg(reinterpret_cast<const uint4*>(out_projs + w_base));
         float wf[8];
-        dac_h2_to_f2(wv.x, wf[0], wf[1]);
-        dac_h2_to_f2(wv.y, wf[2], wf[3]);
-        dac_h2_to_f2(wv.z, wf[4], wf[5]);
-        dac_h2_to_f2(wv.w, wf[6], wf[7]);
+        h2_to_f2(wv.x, wf[0], wf[1]);
+        h2_to_f2(wv.y, wf[2], wf[3]);
+        h2_to_f2(wv.z, wf[4], wf[5]);
+        h2_to_f2(wv.w, wf[6], wf[7]);
         #pragma unroll
         for (u32 d = 0u; d < 8u; ++d) {
             acc = fmaf(s_emb[q][d], wf[d], acc);
@@ -242,7 +64,7 @@ void orbiq_dac_rvq_lookup_f32(
 extern "C" __global__ __launch_bounds__(256, 2)
 void orbiq_dac_rmsnorm_f32(
     const float* x,
-    const dac_half_t* __restrict__ weight,
+    const u16* __restrict__ weight,
     float* out,
     u32 num_rows,
     u32 dim,
@@ -261,13 +83,13 @@ void orbiq_dac_rmsnorm_f32(
         sum_sq = fmaf(xv.z, xv.z, sum_sq);
         sum_sq = fmaf(xv.w, xv.w, sum_sq);
     }
-    const float inv_rms = rsqrtf(dac_block_reduce_sum(sum_sq, smem) / (float)dim + eps);
+    const float inv_rms = rsqrtf(block_reduce_sum_f32(sum_sq, smem) / (float)dim + eps);
     for (u32 d = threadIdx.x * 4u; d < dim; d += blockDim.x * 4u) {
         const float4 xv = *reinterpret_cast<const float4*>(xr + d);
         const uint2  wv = __ldg(reinterpret_cast<const uint2*>(weight + d));
         float w0, w1, w2, w3;
-        dac_h2_to_f2(wv.x, w0, w1);
-        dac_h2_to_f2(wv.y, w2, w3);
+        h2_to_f2(wv.x, w0, w1);
+        h2_to_f2(wv.y, w2, w3);
         *reinterpret_cast<float4*>(orow + d) = make_float4(
             xv.x * inv_rms * w0, xv.y * inv_rms * w1,
             xv.z * inv_rms * w2, xv.w * inv_rms * w3);
@@ -295,7 +117,7 @@ void orbiq_dac_rope_kv_cache_f32(
     const u32 slot    = abs_pos % ring_cap;
     const double angle = (double)abs_pos * __ldg(inv_freq_d + lane);
     float s = 0.0f, c = 1.0f;
-    dac_sincos_f64_to_f32(angle, s, c);
+    sincos_f64_to_f32(angle, s, c);
 
     const float* row = qkv + (unsigned long long)t * 3072u;
     const u32 d_pair = lane * 2u;
@@ -304,8 +126,8 @@ void orbiq_dac_rope_kv_cache_f32(
     const float2 k2 = *reinterpret_cast<const float2*>(row + 1024u + h_off);
     const float2 v2 = *reinterpret_cast<const float2*>(row + 2048u + h_off);
     float q0 = q2.x, q1 = q2.y, k0 = k2.x, k1 = k2.y;
-    dac_rope_rotate_pair(q0, q1, c, s);
-    dac_rope_rotate_pair(k0, k1, c, s);
+    rope_rotate_pair(q0, q1, c, s);
+    rope_rotate_pair(k0, k1, c, s);
 
     *reinterpret_cast<float2*>(q_out + ((unsigned long long)t * 16u + h) * 64u + d_pair) = make_float2(q0, q1);
     const unsigned long long coff = ((unsigned long long)slot * 16u + h) * 64u + d_pair;
@@ -339,7 +161,7 @@ void orbiq_dac_window_attn_f32(
     for (u32 kp = k_start; kp <= q_pos; ++kp) {
         const unsigned long long coff = ((unsigned long long)(kp % ring_cap) * 16u + h) * 64u + d_pair;
         const float2 k2 = *reinterpret_cast<const float2*>(k_cache_layer + coff);
-        const float score = dac_warp_reduce_sum(fmaf(q2.x, k2.x, q2.y * k2.y)) * scale;
+        const float score = warp_reduce_sum_f32(fmaf(q2.x, k2.x, q2.y * k2.y)) * scale;
         const float m_new = fmaxf(m_i, score);
         const float exp_old = (l_i > 0.0f) ? expf(m_i - m_new) : 0.0f;
         const float p = expf(score - m_new);
@@ -415,10 +237,10 @@ void orbiq_dac_snake_pad_f32(
         const float4 xv = *reinterpret_cast<const float4*>(x + (unsigned long long)(t - P) * C + c);
         const float4 av = __ldg(reinterpret_cast<const float4*>(alpha + c));
         v = make_float4(
-            xv.x + dac_sin_sq_f32(av.x * xv.x) / (av.x + 1e-9f),
-            xv.y + dac_sin_sq_f32(av.y * xv.y) / (av.y + 1e-9f),
-            xv.z + dac_sin_sq_f32(av.z * xv.z) / (av.z + 1e-9f),
-            xv.w + dac_sin_sq_f32(av.w * xv.w) / (av.w + 1e-9f));
+            xv.x + sin_sq_f32(av.x * xv.x) / (av.x + 1e-9f),
+            xv.y + sin_sq_f32(av.y * xv.y) / (av.y + 1e-9f),
+            xv.z + sin_sq_f32(av.z * xv.z) / (av.z + 1e-9f),
+            xv.w + sin_sq_f32(av.w * xv.w) / (av.w + 1e-9f));
     }
     *reinterpret_cast<float4*>(dst + (unsigned long long)t * C + c) = v;
 }
@@ -439,16 +261,16 @@ void orbiq_dac_snake_f32(
     const float4 xv = *reinterpret_cast<const float4*>(x + off);
     const float4 av = __ldg(reinterpret_cast<const float4*>(alpha + c));
     *reinterpret_cast<float4*>(out + off) = make_float4(
-        xv.x + dac_sin_sq_f32(av.x * xv.x) / (av.x + 1e-9f),
-        xv.y + dac_sin_sq_f32(av.y * xv.y) / (av.y + 1e-9f),
-        xv.z + dac_sin_sq_f32(av.z * xv.z) / (av.z + 1e-9f),
-        xv.w + dac_sin_sq_f32(av.w * xv.w) / (av.w + 1e-9f));
+        xv.x + sin_sq_f32(av.x * xv.x) / (av.x + 1e-9f),
+        xv.y + sin_sq_f32(av.y * xv.y) / (av.y + 1e-9f),
+        xv.z + sin_sq_f32(av.z * xv.z) / (av.z + 1e-9f),
+        xv.w + sin_sq_f32(av.w * xv.w) / (av.w + 1e-9f));
 }
 
 extern "C" __global__ __launch_bounds__(256, 2)
 void orbiq_dac_dwconv_k7_f32(
     const float* __restrict__ x_padded,
-    const dac_half_t* __restrict__ w_kxc,
+    const u16* __restrict__ w_kxc,
     const float* __restrict__ bias,
     float* __restrict__ out,
     u32 T,
@@ -464,8 +286,8 @@ void orbiq_dac_dwconv_k7_f32(
         const float4 xv = *reinterpret_cast<const float4*>(x_padded + (unsigned long long)(t + j) * C + c);
         const uint2  wv = __ldg(reinterpret_cast<const uint2*>(w_kxc + (unsigned long long)j * C + c));
         float w0, w1, w2, w3;
-        dac_h2_to_f2(wv.x, w0, w1);
-        dac_h2_to_f2(wv.y, w2, w3);
+        h2_to_f2(wv.x, w0, w1);
+        h2_to_f2(wv.y, w2, w3);
         a0 = fmaf(xv.x, w0, a0);
         a1 = fmaf(xv.y, w1, a1);
         a2 = fmaf(xv.z, w2, a2);
@@ -478,7 +300,7 @@ void orbiq_dac_dwconv_k7_f32(
 extern "C" __global__ __launch_bounds__(256, 2)
 void orbiq_dac_layernorm_f32(
     const float* x,
-    const dac_half_t* __restrict__ weight,
+    const u16* __restrict__ weight,
     const float* __restrict__ bias,
     float* out,
     u32 T,
@@ -495,7 +317,7 @@ void orbiq_dac_layernorm_f32(
         const float4 xv = *reinterpret_cast<const float4*>(xr + d);
         sum += (xv.x + xv.y) + (xv.z + xv.w);
     }
-    const float mean = dac_block_reduce_sum(sum, smem) / (float)C;
+    const float mean = block_reduce_sum_f32(sum, smem) / (float)C;
     float vs = 0.0f;
     for (u32 d = threadIdx.x * 4u; d < C; d += blockDim.x * 4u) {
         const float4 xv = *reinterpret_cast<const float4*>(xr + d);
@@ -506,14 +328,14 @@ void orbiq_dac_layernorm_f32(
         vs = fmaf(d2, d2, vs);
         vs = fmaf(d3, d3, vs);
     }
-    const float inv_std = rsqrtf(dac_block_reduce_sum(vs, smem) / (float)C + eps);
+    const float inv_std = rsqrtf(block_reduce_sum_f32(vs, smem) / (float)C + eps);
     for (u32 d = threadIdx.x * 4u; d < C; d += blockDim.x * 4u) {
         const float4 xv = *reinterpret_cast<const float4*>(xr + d);
         const uint2  wv = __ldg(reinterpret_cast<const uint2*>(weight + d));
         const float4 bv = __ldg(reinterpret_cast<const float4*>(bias + d));
         float w0, w1, w2, w3;
-        dac_h2_to_f2(wv.x, w0, w1);
-        dac_h2_to_f2(wv.y, w2, w3);
+        h2_to_f2(wv.x, w0, w1);
+        h2_to_f2(wv.y, w2, w3);
         *reinterpret_cast<float4*>(orow + d) = make_float4(
             (xv.x - mean) * inv_std * w0 + bv.x,
             (xv.y - mean) * inv_std * w1 + bv.y,
@@ -548,9 +370,9 @@ void orbiq_dac_gelu_f32(
 template <int BM, int BN>
 static __device__ __forceinline__ void dac_gemm_impl(
     const float* __restrict__ A,
-    const dac_half_t* __restrict__ B,
+    const u16* __restrict__ B,
     const float* __restrict__ bias,
-    const dac_half_t* __restrict__ gamma,
+    const u16* __restrict__ gamma,
     const float* residual,
     float* C,
     u32 M, u32 N, u32 K, u32 lda, u32 bias_mod
@@ -559,8 +381,8 @@ static __device__ __forceinline__ void dac_gemm_impl(
     constexpr u32 NT = (BM == 64 && BN == 64) ? 256u : 128u;
     constexpr u32 WN = (BM == 16) ? 2u : 4u;
 
-    __shared__ alignas(16) dac_half_t sA[2][BM][LD];
-    __shared__ alignas(16) dac_half_t sB[2][BN][LD];
+    __shared__ alignas(16) u16 sA[2][BM][LD];
+    __shared__ alignas(16) u16 sB[2][BN][LD];
 
     const u32 bm = blockIdx.y * (u32)BM;
     const u32 bn = blockIdx.x * (u32)BN;
@@ -590,13 +412,13 @@ static __device__ __forceinline__ void dac_gemm_impl(
             if (a_al && gm < M && gk + 4u <= K) {
                 const float4 fv = *reinterpret_cast<const float4*>(A + (unsigned long long)gm * lda + gk);
                 uint2 hv;
-                hv.x = dac_f2_to_h2(fv.x, fv.y);
-                hv.y = dac_f2_to_h2(fv.z, fv.w);
+                hv.x = f2_to_h2(fv.x, fv.y);
+                hv.y = f2_to_h2(fv.z, fv.w);
                 *reinterpret_cast<uint2*>(&sA[st][r][c4]) = hv;
             } else {
                 #pragma unroll
                 for (u32 c = 0u; c < 4u; ++c) {
-                    sA[st][r][c4 + c] = dac_f2h((gm < M && gk + c < K) ? A[(unsigned long long)gm * lda + gk + c] : 0.0f);
+                    sA[st][r][c4 + c] = f32_to_fp16((gm < M && gk + c < K) ? A[(unsigned long long)gm * lda + gk + c] : 0.0f);
                 }
             }
         }
@@ -610,7 +432,7 @@ static __device__ __forceinline__ void dac_gemm_impl(
             } else {
                 #pragma unroll
                 for (u32 c = 0u; c < 8u; ++c) {
-                    sB[st][r][c8 + c] = (gn < N && gk + c < K) ? B[(unsigned long long)gn * K + gk + c] : (dac_half_t)0;
+                    sB[st][r][c8 + c] = (gn < N && gk + c < K) ? B[(unsigned long long)gn * K + gk + c] : (u16)0;
                 }
             }
         }
@@ -627,19 +449,19 @@ static __device__ __forceinline__ void dac_gemm_impl(
         #pragma unroll
         for (u32 kk = 0u; kk < BK; kk += 8u) {
             u32 a0, a1;
-            dac_ldmatrix_x2(a0, a1, dac_cvta_to_shared_u32(&sA[cur][warp_m + (lane & 15u)][kk]));
+            ldmatrix_x2(a0, a1, cvta_to_shared_u32(&sA[cur][warp_m + (lane & 15u)][kk]));
             if (WN == 2u) {
                 u32 b0, b1;
-                dac_ldmatrix_x2(b0, b1, dac_cvta_to_shared_u32(&sB[cur][warp_n + (lane & 15u)][kk]));
-                dac_mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
-                dac_mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
+                ldmatrix_x2(b0, b1, cvta_to_shared_u32(&sB[cur][warp_n + (lane & 15u)][kk]));
+                mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
+                mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
             } else {
                 u32 b0, b1, b2, b3;
-                dac_ldmatrix_x4(b0, b1, b2, b3, dac_cvta_to_shared_u32(&sB[cur][warp_n + lane][kk]));
-                dac_mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
-                dac_mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
-                dac_mma_m16n8k8_f32_f16(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0, a1, b2, acc[2][0], acc[2][1], acc[2][2], acc[2][3]);
-                dac_mma_m16n8k8_f32_f16(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0, a1, b3, acc[3][0], acc[3][1], acc[3][2], acc[3][3]);
+                ldmatrix_x4(b0, b1, b2, b3, cvta_to_shared_u32(&sB[cur][warp_n + lane][kk]));
+                mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
+                mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
+                mma_m16n8k8_f32_f16(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0, a1, b2, acc[2][0], acc[2][1], acc[2][2], acc[2][3]);
+                mma_m16n8k8_f32_f16(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0, a1, b3, acc[3][0], acc[3][1], acc[3][2], acc[3][3]);
             }
         }
         __syncthreads();
@@ -656,8 +478,8 @@ static __device__ __forceinline__ void dac_gemm_impl(
             b0 = __ldg(bias + bc0);
             if (c1 < N) b1 = __ldg(bias + ((bc0 + 1u < bias_mod) ? (bc0 + 1u) : (c1 % bias_mod)));
         }
-        const float g0 = (gamma != nullptr) ? dac_h2f(__ldg(gamma + c0)) : 1.0f;
-        const float g1 = (gamma != nullptr && c1 < N) ? dac_h2f(__ldg(gamma + c1)) : 1.0f;
+        const float g0 = (gamma != nullptr) ? fp16_to_f32(__ldg(gamma + c0)) : 1.0f;
+        const float g1 = (gamma != nullptr && c1 < N) ? fp16_to_f32(__ldg(gamma + c1)) : 1.0f;
         if (r0 < M) {
             float v0 = (acc[i][0] + b0) * g0, v1 = (acc[i][1] + b1) * g1;
             if (residual != nullptr) {
@@ -681,7 +503,7 @@ static __device__ __forceinline__ void dac_gemm_impl(
 
 extern "C" __global__ __launch_bounds__(128, 2)
 void orbiq_dac_gemm_bm16_bn64(
-    const float* A, const dac_half_t* B, const float* bias, const dac_half_t* gamma,
+    const float* A, const u16* B, const float* bias, const u16* gamma,
     const float* res, float* C, u32 M, u32 N, u32 K, u32 lda, u32 bias_mod
 ) {
     dac_gemm_impl<16, 64>(A, B, bias, gamma, res, C, M, N, K, lda, bias_mod);
@@ -689,7 +511,7 @@ void orbiq_dac_gemm_bm16_bn64(
 
 extern "C" __global__ __launch_bounds__(256, 2)
 void orbiq_dac_gemm_bm64_bn64(
-    const float* A, const dac_half_t* B, const float* bias, const dac_half_t* gamma,
+    const float* A, const u16* B, const float* bias, const u16* gamma,
     const float* res, float* C, u32 M, u32 N, u32 K, u32 lda, u32 bias_mod
 ) {
     dac_gemm_impl<64, 64>(A, B, bias, gamma, res, C, M, N, K, lda, bias_mod);
@@ -697,7 +519,7 @@ void orbiq_dac_gemm_bm64_bn64(
 
 extern "C" __global__ __launch_bounds__(128, 2)
 void orbiq_dac_gemm_bm64_bn32(
-    const float* A, const dac_half_t* B, const float* bias, const dac_half_t* gamma,
+    const float* A, const u16* B, const float* bias, const u16* gamma,
     const float* res, float* C, u32 M, u32 N, u32 K, u32 lda, u32 bias_mod
 ) {
     dac_gemm_impl<64, 32>(A, B, bias, gamma, res, C, M, N, K, lda, bias_mod);
@@ -706,7 +528,7 @@ void orbiq_dac_gemm_bm64_bn32(
 template <int BM, int BN>
 static __device__ __forceinline__ void dac_conv1d_k7_impl(
     const float* __restrict__ A_padded,
-    const dac_half_t* __restrict__ W_ckc,
+    const u16* __restrict__ W_ckc,
     const float* __restrict__ bias,
     float* __restrict__ C_out_buf,
     u32 T, u32 C_in, u32 C_out, u32 dilation
@@ -715,8 +537,8 @@ static __device__ __forceinline__ void dac_conv1d_k7_impl(
     constexpr u32 NT = (BM == 64 && BN == 64) ? 256u : 128u;
     constexpr u32 WN = (BM == 16) ? 2u : 4u;
 
-    __shared__ alignas(16) dac_half_t sA[2][BM][LD];
-    __shared__ alignas(16) dac_half_t sB[2][BN][LD];
+    __shared__ alignas(16) u16 sA[2][BM][LD];
+    __shared__ alignas(16) u16 sB[2][BN][LD];
 
     const u32 bm = blockIdx.y * (u32)BM, bn = blockIdx.x * (u32)BN;
     if (bm >= T || bn >= C_out) return;
@@ -746,13 +568,13 @@ static __device__ __forceinline__ void dac_conv1d_k7_impl(
             if (a_al && gm < T) {
                 const float4 fv = *reinterpret_cast<const float4*>(A_padded + (unsigned long long)(gm + tap) * C_in + gk);
                 uint2 hv;
-                hv.x = dac_f2_to_h2(fv.x, fv.y);
-                hv.y = dac_f2_to_h2(fv.z, fv.w);
+                hv.x = f2_to_h2(fv.x, fv.y);
+                hv.y = f2_to_h2(fv.z, fv.w);
                 *reinterpret_cast<uint2*>(&sA[st][r][c4]) = hv;
             } else {
                 #pragma unroll
                 for (u32 c = 0u; c < 4u; ++c) {
-                    sA[st][r][c4 + c] = dac_f2h((gm < T) ? A_padded[(unsigned long long)(gm + tap) * C_in + gk + c] : 0.0f);
+                    sA[st][r][c4 + c] = f32_to_fp16((gm < T) ? A_padded[(unsigned long long)(gm + tap) * C_in + gk + c] : 0.0f);
                 }
             }
         }
@@ -768,7 +590,7 @@ static __device__ __forceinline__ void dac_conv1d_k7_impl(
                 for (u32 c = 0u; c < 8u; ++c) {
                     sB[st][r][c8 + c] = (gn < C_out)
                         ? W_ckc[(unsigned long long)gn * W_stride + (unsigned long long)j * C_in + gk + c]
-                        : (dac_half_t)0;
+                        : (u16)0;
                 }
             }
         }
@@ -783,19 +605,19 @@ static __device__ __forceinline__ void dac_conv1d_k7_impl(
         #pragma unroll
         for (u32 kk = 0u; kk < BK; kk += 8u) {
             u32 a0, a1;
-            dac_ldmatrix_x2(a0, a1, dac_cvta_to_shared_u32(&sA[cur][warp_m + (lane & 15u)][kk]));
+            ldmatrix_x2(a0, a1, cvta_to_shared_u32(&sA[cur][warp_m + (lane & 15u)][kk]));
             if (WN == 2u) {
                 u32 b0, b1;
-                dac_ldmatrix_x2(b0, b1, dac_cvta_to_shared_u32(&sB[cur][warp_n + (lane & 15u)][kk]));
-                dac_mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
-                dac_mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
+                ldmatrix_x2(b0, b1, cvta_to_shared_u32(&sB[cur][warp_n + (lane & 15u)][kk]));
+                mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
+                mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
             } else {
                 u32 b0, b1, b2, b3;
-                dac_ldmatrix_x4(b0, b1, b2, b3, dac_cvta_to_shared_u32(&sB[cur][warp_n + lane][kk]));
-                dac_mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
-                dac_mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
-                dac_mma_m16n8k8_f32_f16(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0, a1, b2, acc[2][0], acc[2][1], acc[2][2], acc[2][3]);
-                dac_mma_m16n8k8_f32_f16(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0, a1, b3, acc[3][0], acc[3][1], acc[3][2], acc[3][3]);
+                ldmatrix_x4(b0, b1, b2, b3, cvta_to_shared_u32(&sB[cur][warp_n + lane][kk]));
+                mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0, a1, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
+                mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0, a1, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
+                mma_m16n8k8_f32_f16(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0, a1, b2, acc[2][0], acc[2][1], acc[2][2], acc[2][3]);
+                mma_m16n8k8_f32_f16(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0, a1, b3, acc[3][0], acc[3][1], acc[3][2], acc[3][3]);
             }
         }
         __syncthreads();
@@ -821,21 +643,21 @@ static __device__ __forceinline__ void dac_conv1d_k7_impl(
 
 extern "C" __global__ __launch_bounds__(128, 2)
 void orbiq_dac_conv1d_k7_bm16_bn64(
-    const float* A, const dac_half_t* W, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
+    const float* A, const u16* W, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
 ) {
     dac_conv1d_k7_impl<16, 64>(A, W, b, C, T, Ci, Co, d);
 }
 
 extern "C" __global__ __launch_bounds__(256, 2)
 void orbiq_dac_conv1d_k7_bm64_bn64(
-    const float* A, const dac_half_t* W, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
+    const float* A, const u16* W, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
 ) {
     dac_conv1d_k7_impl<64, 64>(A, W, b, C, T, Ci, Co, d);
 }
 
 extern "C" __global__ __launch_bounds__(128, 2)
 void orbiq_dac_conv1d_k7_bm64_bn32(
-    const float* A, const dac_half_t* W, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
+    const float* A, const u16* W, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
 ) {
     dac_conv1d_k7_impl<64, 32>(A, W, b, C, T, Ci, Co, d);
 }
@@ -843,7 +665,7 @@ void orbiq_dac_conv1d_k7_bm64_bn32(
 extern "C" __global__ __launch_bounds__(128, 2)
 void orbiq_dac_final_conv96_tanh_f32(
     const float* __restrict__ x_padded,
-    const dac_half_t* __restrict__ w_kxc,
+    const u16* __restrict__ w_kxc,
     const float* __restrict__ bias,
     float* __restrict__ out_pcm,
     u32 T_samples
@@ -854,7 +676,7 @@ void orbiq_dac_final_conv96_tanh_f32(
     const u32 t0  = blockIdx.x * 32u;
     const u32 vt  = (t0 < T_samples) ? ((T_samples - t0 < 32u) ? (T_samples - t0) : 32u) : 0u;
     for (u32 i = tid; i < 672u; i += 128u) {
-        sw[i / 96u][i % 96u] = dac_h2f(__ldg(w_kxc + i));
+        sw[i / 96u][i % 96u] = fp16_to_f32(__ldg(w_kxc + i));
     }
     const u32 tf4 = (vt + 6u) * 24u;
     for (u32 i = tid; i < tf4; i += 128u) {
@@ -890,8 +712,8 @@ void orbiq_dac_final_conv96_tanh_f32(
 
 extern "C" __global__ __launch_bounds__(256, 2)
 void orbiq_enc_repack_oik_to_oki_f16(
-    const dac_half_t* __restrict__ src,
-    dac_half_t* __restrict__ dst,
+    const u16* __restrict__ src,
+    u16* __restrict__ dst,
     u32 C_out, u32 C_in, u32 K
 ) {
     const unsigned long long total = (unsigned long long)C_out * C_in * K;
@@ -919,7 +741,7 @@ void orbiq_enc_pad_copy_1ch_f32(
 extern "C" __global__ __launch_bounds__(256, 2)
 void orbiq_enc_conv1_to_64_k7_f32(
     const float* __restrict__ x_padded,
-    const dac_half_t* __restrict__ w_64x7,
+    const u16* __restrict__ w_64x7,
     const float* __restrict__ bias_64,
     float* __restrict__ out_Tx64,
     u32 T
@@ -931,7 +753,7 @@ void orbiq_enc_conv1_to_64_k7_f32(
     const u32 t0  = blockIdx.x * 64u;
     const u32 vt  = (t0 < T) ? ((T - t0 < 64u) ? (T - t0) : 64u) : 0u;
     for (u32 i = tid; i < 448u; i += 256u) {
-        sw[i / 7u][i % 7u] = dac_h2f(__ldg(w_64x7 + i));
+        sw[i / 7u][i % 7u] = fp16_to_f32(__ldg(w_64x7 + i));
     }
     if (tid < 64u) sb[tid] = __ldg(bias_64 + tid);
     if (tid < vt + 6u) sx[tid] = x_padded[t0 + tid];
@@ -957,9 +779,9 @@ void orbiq_enc_conv1_to_64_k7_f32(
 template <int BM, int BN>
 static __device__ __forceinline__ void enc_gemm_dual_impl(
     const float* __restrict__ A,
-    const dac_half_t* __restrict__ B,
+    const u16* __restrict__ B,
     const float* __restrict__ bias,
-    const dac_half_t* __restrict__ gamma,
+    const u16* __restrict__ gamma,
     const float* residual,
     float* C,
     u32 M, u32 N, u32 K, u32 lda
@@ -968,9 +790,9 @@ static __device__ __forceinline__ void enc_gemm_dual_impl(
     constexpr u32 NT = (BM == 64 && BN == 64) ? 256u : 128u;
     constexpr u32 WN = (BM == 16) ? 2u : 4u;
 
-    __shared__ alignas(16) dac_half_t sA_hi[2][BM][LD];
-    __shared__ alignas(16) dac_half_t sA_lo[2][BM][LD];
-    __shared__ alignas(16) dac_half_t sB[2][BN][LD];
+    __shared__ alignas(16) u16 sA_hi[2][BM][LD];
+    __shared__ alignas(16) u16 sA_lo[2][BM][LD];
+    __shared__ alignas(16) u16 sB[2][BN][LD];
 
     const u32 bm = blockIdx.y * (u32)BM, bn = blockIdx.x * (u32)BN;
     if (bm >= M || bn >= N) return;
@@ -996,14 +818,14 @@ static __device__ __forceinline__ void enc_gemm_dual_impl(
             if (a_al && gm < M && gk + 4u <= K) {
                 const float4 fv = *reinterpret_cast<const float4*>(A + (unsigned long long)gm * lda + gk);
                 uint2 hi_u, lo_u;
-                dac_split_f4_dual_h2(fv, hi_u, lo_u);
+                split_f4_dual_h2(fv, hi_u, lo_u);
                 *reinterpret_cast<uint2*>(&sA_hi[st][r][c4]) = hi_u;
                 *reinterpret_cast<uint2*>(&sA_lo[st][r][c4]) = lo_u;
             } else {
                 #pragma unroll
                 for (u32 c = 0u; c < 4u; ++c) {
-                    dac_half_t hi, lo;
-                    dac_split_f32_dual_f16((gm < M && gk + c < K) ? A[(unsigned long long)gm * lda + gk + c] : 0.0f, hi, lo);
+                    u16 hi, lo;
+                    split_f32_dual_f16((gm < M && gk + c < K) ? A[(unsigned long long)gm * lda + gk + c] : 0.0f, hi, lo);
                     sA_hi[st][r][c4 + c] = hi;
                     sA_lo[st][r][c4 + c] = lo;
                 }
@@ -1019,7 +841,7 @@ static __device__ __forceinline__ void enc_gemm_dual_impl(
             } else {
                 #pragma unroll
                 for (u32 c = 0u; c < 8u; ++c) {
-                    sB[st][r][c8 + c] = (gn < N && gk + c < K) ? B[(unsigned long long)gn * K + gk + c] : (dac_half_t)0;
+                    sB[st][r][c8 + c] = (gn < N && gk + c < K) ? B[(unsigned long long)gn * K + gk + c] : (u16)0;
                 }
             }
         }
@@ -1035,26 +857,26 @@ static __device__ __forceinline__ void enc_gemm_dual_impl(
         #pragma unroll
         for (u32 kk = 0u; kk < BK; kk += 8u) {
             u32 a0h, a1h, a0l, a1l;
-            dac_ldmatrix_x2(a0h, a1h, dac_cvta_to_shared_u32(&sA_hi[cur][warp_m + (lane & 15u)][kk]));
-            dac_ldmatrix_x2(a0l, a1l, dac_cvta_to_shared_u32(&sA_lo[cur][warp_m + (lane & 15u)][kk]));
+            ldmatrix_x2(a0h, a1h, cvta_to_shared_u32(&sA_hi[cur][warp_m + (lane & 15u)][kk]));
+            ldmatrix_x2(a0l, a1l, cvta_to_shared_u32(&sA_lo[cur][warp_m + (lane & 15u)][kk]));
             if (WN == 2u) {
                 u32 b0, b1;
-                dac_ldmatrix_x2(b0, b1, dac_cvta_to_shared_u32(&sB[cur][warp_n + (lane & 15u)][kk]));
-                dac_mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0h, a1h, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
-                dac_mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0h, a1h, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
-                dac_mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0l, a1l, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
-                dac_mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0l, a1l, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
+                ldmatrix_x2(b0, b1, cvta_to_shared_u32(&sB[cur][warp_n + (lane & 15u)][kk]));
+                mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0h, a1h, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
+                mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0h, a1h, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
+                mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0l, a1l, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
+                mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0l, a1l, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
             } else {
                 u32 b0, b1, b2, b3;
-                dac_ldmatrix_x4(b0, b1, b2, b3, dac_cvta_to_shared_u32(&sB[cur][warp_n + lane][kk]));
-                dac_mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0h, a1h, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
-                dac_mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0h, a1h, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
-                dac_mma_m16n8k8_f32_f16(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0h, a1h, b2, acc[2][0], acc[2][1], acc[2][2], acc[2][3]);
-                dac_mma_m16n8k8_f32_f16(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0h, a1h, b3, acc[3][0], acc[3][1], acc[3][2], acc[3][3]);
-                dac_mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0l, a1l, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
-                dac_mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0l, a1l, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
-                dac_mma_m16n8k8_f32_f16(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0l, a1l, b2, acc[2][0], acc[2][1], acc[2][2], acc[2][3]);
-                dac_mma_m16n8k8_f32_f16(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0l, a1l, b3, acc[3][0], acc[3][1], acc[3][2], acc[3][3]);
+                ldmatrix_x4(b0, b1, b2, b3, cvta_to_shared_u32(&sB[cur][warp_n + lane][kk]));
+                mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0h, a1h, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
+                mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0h, a1h, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
+                mma_m16n8k8_f32_f16(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0h, a1h, b2, acc[2][0], acc[2][1], acc[2][2], acc[2][3]);
+                mma_m16n8k8_f32_f16(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0h, a1h, b3, acc[3][0], acc[3][1], acc[3][2], acc[3][3]);
+                mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0l, a1l, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
+                mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0l, a1l, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
+                mma_m16n8k8_f32_f16(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0l, a1l, b2, acc[2][0], acc[2][1], acc[2][2], acc[2][3]);
+                mma_m16n8k8_f32_f16(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0l, a1l, b3, acc[3][0], acc[3][1], acc[3][2], acc[3][3]);
             }
         }
         __syncthreads();
@@ -1067,8 +889,8 @@ static __device__ __forceinline__ void enc_gemm_dual_impl(
         if (c0 >= N) continue;
         const float b0 = (bias != nullptr) ? __ldg(bias + c0) : 0.0f;
         const float b1 = (bias != nullptr && c1 < N) ? __ldg(bias + c1) : 0.0f;
-        const float g0 = (gamma != nullptr) ? dac_h2f(__ldg(gamma + c0)) : 1.0f;
-        const float g1 = (gamma != nullptr && c1 < N) ? dac_h2f(__ldg(gamma + c1)) : 1.0f;
+        const float g0 = (gamma != nullptr) ? fp16_to_f32(__ldg(gamma + c0)) : 1.0f;
+        const float g1 = (gamma != nullptr && c1 < N) ? fp16_to_f32(__ldg(gamma + c1)) : 1.0f;
         if (r0 < M) {
             float v0 = (acc[i][0] + b0) * g0, v1 = (acc[i][1] + b1) * g1;
             if (residual != nullptr) {
@@ -1092,7 +914,7 @@ static __device__ __forceinline__ void enc_gemm_dual_impl(
 
 extern "C" __global__ __launch_bounds__(128, 2)
 void orbiq_enc_gemm_bm16_bn64(
-    const float* A, const dac_half_t* B, const float* b, const dac_half_t* g,
+    const float* A, const u16* B, const float* b, const u16* g,
     const float* r, float* C, u32 M, u32 N, u32 K, u32 lda
 ) {
     enc_gemm_dual_impl<16, 64>(A, B, b, g, r, C, M, N, K, lda);
@@ -1100,7 +922,7 @@ void orbiq_enc_gemm_bm16_bn64(
 
 extern "C" __global__ __launch_bounds__(256, 1)
 void orbiq_enc_gemm_bm64_bn64(
-    const float* A, const dac_half_t* B, const float* b, const dac_half_t* g,
+    const float* A, const u16* B, const float* b, const u16* g,
     const float* r, float* C, u32 M, u32 N, u32 K, u32 lda
 ) {
     enc_gemm_dual_impl<64, 64>(A, B, b, g, r, C, M, N, K, lda);
@@ -1109,7 +931,7 @@ void orbiq_enc_gemm_bm64_bn64(
 template <int BM, int BN>
 static __device__ __forceinline__ void enc_conv1d_k7_dual_impl(
     const float* __restrict__ A_padded,
-    const dac_half_t* __restrict__ W_ckc,
+    const u16* __restrict__ W_ckc,
     const float* __restrict__ bias,
     float* __restrict__ C_out_buf,
     u32 T, u32 C_in, u32 C_out, u32 dilation
@@ -1118,9 +940,9 @@ static __device__ __forceinline__ void enc_conv1d_k7_dual_impl(
     constexpr u32 NT = (BM == 64 && BN == 64) ? 256u : 128u;
     constexpr u32 WN = (BM == 16) ? 2u : 4u;
 
-    __shared__ alignas(16) dac_half_t sA_hi[2][BM][LD];
-    __shared__ alignas(16) dac_half_t sA_lo[2][BM][LD];
-    __shared__ alignas(16) dac_half_t sB[2][BN][LD];
+    __shared__ alignas(16) u16 sA_hi[2][BM][LD];
+    __shared__ alignas(16) u16 sA_lo[2][BM][LD];
+    __shared__ alignas(16) u16 sB[2][BN][LD];
 
     const u32 bm = blockIdx.y * (u32)BM, bn = blockIdx.x * (u32)BN;
     if (bm >= T || bn >= C_out) return;
@@ -1148,14 +970,14 @@ static __device__ __forceinline__ void enc_conv1d_k7_dual_impl(
             if (a_al && gm < T) {
                 const float4 fv = *reinterpret_cast<const float4*>(A_padded + (unsigned long long)(gm + tap) * C_in + gk);
                 uint2 hi_u, lo_u;
-                dac_split_f4_dual_h2(fv, hi_u, lo_u);
+                split_f4_dual_h2(fv, hi_u, lo_u);
                 *reinterpret_cast<uint2*>(&sA_hi[st][r][c4]) = hi_u;
                 *reinterpret_cast<uint2*>(&sA_lo[st][r][c4]) = lo_u;
             } else {
                 #pragma unroll
                 for (u32 c = 0u; c < 4u; ++c) {
-                    dac_half_t hi, lo;
-                    dac_split_f32_dual_f16((gm < T) ? A_padded[(unsigned long long)(gm + tap) * C_in + gk + c] : 0.0f, hi, lo);
+                    u16 hi, lo;
+                    split_f32_dual_f16((gm < T) ? A_padded[(unsigned long long)(gm + tap) * C_in + gk + c] : 0.0f, hi, lo);
                     sA_hi[st][r][c4 + c] = hi;
                     sA_lo[st][r][c4 + c] = lo;
                 }
@@ -1173,7 +995,7 @@ static __device__ __forceinline__ void enc_conv1d_k7_dual_impl(
                 for (u32 c = 0u; c < 8u; ++c) {
                     sB[st][r][c8 + c] = (gn < C_out)
                         ? W_ckc[(unsigned long long)gn * W_stride + (unsigned long long)j * C_in + gk + c]
-                        : (dac_half_t)0;
+                        : (u16)0;
                 }
             }
         }
@@ -1188,26 +1010,26 @@ static __device__ __forceinline__ void enc_conv1d_k7_dual_impl(
         #pragma unroll
         for (u32 kk = 0u; kk < BK; kk += 8u) {
             u32 a0h, a1h, a0l, a1l;
-            dac_ldmatrix_x2(a0h, a1h, dac_cvta_to_shared_u32(&sA_hi[cur][warp_m + (lane & 15u)][kk]));
-            dac_ldmatrix_x2(a0l, a1l, dac_cvta_to_shared_u32(&sA_lo[cur][warp_m + (lane & 15u)][kk]));
+            ldmatrix_x2(a0h, a1h, cvta_to_shared_u32(&sA_hi[cur][warp_m + (lane & 15u)][kk]));
+            ldmatrix_x2(a0l, a1l, cvta_to_shared_u32(&sA_lo[cur][warp_m + (lane & 15u)][kk]));
             if (WN == 2u) {
                 u32 b0, b1;
-                dac_ldmatrix_x2(b0, b1, dac_cvta_to_shared_u32(&sB[cur][warp_n + (lane & 15u)][kk]));
-                dac_mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0h, a1h, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
-                dac_mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0h, a1h, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
-                dac_mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0l, a1l, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
-                dac_mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0l, a1l, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
+                ldmatrix_x2(b0, b1, cvta_to_shared_u32(&sB[cur][warp_n + (lane & 15u)][kk]));
+                mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0h, a1h, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
+                mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0h, a1h, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
+                mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0l, a1l, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
+                mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0l, a1l, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
             } else {
                 u32 b0, b1, b2, b3;
-                dac_ldmatrix_x4(b0, b1, b2, b3, dac_cvta_to_shared_u32(&sB[cur][warp_n + lane][kk]));
-                dac_mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0h, a1h, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
-                dac_mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0h, a1h, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
-                dac_mma_m16n8k8_f32_f16(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0h, a1h, b2, acc[2][0], acc[2][1], acc[2][2], acc[2][3]);
-                dac_mma_m16n8k8_f32_f16(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0h, a1h, b3, acc[3][0], acc[3][1], acc[3][2], acc[3][3]);
-                dac_mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0l, a1l, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
-                dac_mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0l, a1l, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
-                dac_mma_m16n8k8_f32_f16(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0l, a1l, b2, acc[2][0], acc[2][1], acc[2][2], acc[2][3]);
-                dac_mma_m16n8k8_f32_f16(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0l, a1l, b3, acc[3][0], acc[3][1], acc[3][2], acc[3][3]);
+                ldmatrix_x4(b0, b1, b2, b3, cvta_to_shared_u32(&sB[cur][warp_n + lane][kk]));
+                mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0h, a1h, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
+                mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0h, a1h, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
+                mma_m16n8k8_f32_f16(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0h, a1h, b2, acc[2][0], acc[2][1], acc[2][2], acc[2][3]);
+                mma_m16n8k8_f32_f16(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0h, a1h, b3, acc[3][0], acc[3][1], acc[3][2], acc[3][3]);
+                mma_m16n8k8_f32_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a0l, a1l, b0, acc[0][0], acc[0][1], acc[0][2], acc[0][3]);
+                mma_m16n8k8_f32_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a0l, a1l, b1, acc[1][0], acc[1][1], acc[1][2], acc[1][3]);
+                mma_m16n8k8_f32_f16(acc[2][0], acc[2][1], acc[2][2], acc[2][3], a0l, a1l, b2, acc[2][0], acc[2][1], acc[2][2], acc[2][3]);
+                mma_m16n8k8_f32_f16(acc[3][0], acc[3][1], acc[3][2], acc[3][3], a0l, a1l, b3, acc[3][0], acc[3][1], acc[3][2], acc[3][3]);
             }
         }
         __syncthreads();
@@ -1233,14 +1055,14 @@ static __device__ __forceinline__ void enc_conv1d_k7_dual_impl(
 
 extern "C" __global__ __launch_bounds__(128, 2)
 void orbiq_enc_conv1d_k7_bm16_bn64(
-    const float* A, const dac_half_t* W, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
+    const float* A, const u16* W, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
 ) {
     enc_conv1d_k7_dual_impl<16, 64>(A, W, b, C, T, Ci, Co, d);
 }
 
 extern "C" __global__ __launch_bounds__(256, 1)
 void orbiq_enc_conv1d_k7_bm64_bn64(
-    const float* A, const dac_half_t* W, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
+    const float* A, const u16* W, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
 ) {
     enc_conv1d_k7_dual_impl<64, 64>(A, W, b, C, T, Ci, Co, d);
 }
@@ -1248,7 +1070,7 @@ void orbiq_enc_conv1d_k7_bm64_bn64(
 extern "C" __global__ __launch_bounds__(256, 2)
 void orbiq_enc_rvq_in_proj_f32(
     const float* __restrict__ res_Tx1024,
-    const dac_half_t* __restrict__ in_w_8x1024,
+    const u16* __restrict__ in_w_8x1024,
     const float* __restrict__ in_b_8,
     float* __restrict__ ze_Tx8,
     u32 T_frames
@@ -1258,30 +1080,30 @@ void orbiq_enc_rvq_in_proj_f32(
     const u32 d = threadIdx.x >> 5u, lane = threadIdx.x & 31u;
     if (d >= 8u) return;
     const float*      rr = res_Tx1024 + (unsigned long long)t * 1024u;
-    const dac_half_t* wr = in_w_8x1024 + (unsigned long long)d * 1024u;
+    const u16* wr = in_w_8x1024 + (unsigned long long)d * 1024u;
     float acc = 0.0f;
     for (u32 k = lane * 8u; k < 1024u; k += 256u) {
         const float4 r0 = *reinterpret_cast<const float4*>(rr + k);
         const float4 r1 = *reinterpret_cast<const float4*>(rr + k + 4u);
         const uint4  wv = __ldg(reinterpret_cast<const uint4*>(wr + k));
         float wf[8];
-        dac_h2_to_f2(wv.x, wf[0], wf[1]);
-        dac_h2_to_f2(wv.y, wf[2], wf[3]);
-        dac_h2_to_f2(wv.z, wf[4], wf[5]);
-        dac_h2_to_f2(wv.w, wf[6], wf[7]);
+        h2_to_f2(wv.x, wf[0], wf[1]);
+        h2_to_f2(wv.y, wf[2], wf[3]);
+        h2_to_f2(wv.z, wf[4], wf[5]);
+        h2_to_f2(wv.w, wf[6], wf[7]);
         acc = fmaf(r0.x, wf[0], acc); acc = fmaf(r0.y, wf[1], acc);
         acc = fmaf(r0.z, wf[2], acc); acc = fmaf(r0.w, wf[3], acc);
         acc = fmaf(r1.x, wf[4], acc); acc = fmaf(r1.y, wf[5], acc);
         acc = fmaf(r1.z, wf[6], acc); acc = fmaf(r1.w, wf[7], acc);
     }
-    acc = dac_warp_reduce_sum(acc);
+    acc = warp_reduce_sum_f32(acc);
     if (lane == 0u) ze_Tx8[(unsigned long long)t * 8u + d] = acc + __ldg(in_b_8 + d);
 }
 
 extern "C" __global__ __launch_bounds__(256, 2)
 void orbiq_enc_rvq_argmin_f32(
     const float* __restrict__ ze_Tx8,
-    const dac_half_t* __restrict__ cb_Vx8,
+    const u16* __restrict__ cb_Vx8,
     i32* __restrict__ out_codes_Tx10,
     u32 T_frames, u32 q_idx, u32 V
 ) {
@@ -1313,10 +1135,10 @@ void orbiq_enc_rvq_argmin_f32(
     for (u32 k = tid; k < V; k += 256u) {
         const uint4 wv = __ldg(reinterpret_cast<const uint4*>(cb_Vx8 + (unsigned long long)k * 8u));
         float c0, c1, c2, c3, c4, c5, c6, c7;
-        dac_h2_to_f2(wv.x, c0, c1);
-        dac_h2_to_f2(wv.y, c2, c3);
-        dac_h2_to_f2(wv.z, c4, c5);
-        dac_h2_to_f2(wv.w, c6, c7);
+        h2_to_f2(wv.x, c0, c1);
+        h2_to_f2(wv.y, c2, c3);
+        h2_to_f2(wv.z, c4, c5);
+        h2_to_f2(wv.w, c6, c7);
         const float csq = c0*c0 + c1*c1 + c2*c2 + c3*c3 + c4*c4 + c5*c5 + c6*c6 + c7*c7;
         const float inv_cn = 1.0f / fmaxf(sqrtf(csq), 1e-12f);
         const float n0 = c0*inv_cn, n1 = c1*inv_cn, n2 = c2*inv_cn, n3 = c3*inv_cn;
@@ -1331,7 +1153,7 @@ void orbiq_enc_rvq_argmin_f32(
         }
     }
     float neg_d = -best_dist;
-    dac_warp_reduce_argmax(neg_d, best_k);
+    warp_reduce_argmax_f32(neg_d, best_k);
     if (lane == 0u) {
         s_wd[wid] = -neg_d;
         s_wi[wid] = best_k;
@@ -1340,7 +1162,7 @@ void orbiq_enc_rvq_argmin_f32(
     if (wid == 0u) {
         float wd = (lane < 8u) ? -s_wd[lane] : -1e38f;
         i32   wi = (lane < 8u) ? s_wi[lane] : 0;
-        dac_warp_reduce_argmax(wd, wi);
+        warp_reduce_argmax_f32(wd, wi);
         if (lane == 0u) out_codes_Tx10[(unsigned long long)t * 10u + q_idx] = wi;
     }
 }
@@ -1348,8 +1170,8 @@ void orbiq_enc_rvq_argmin_f32(
 extern "C" __global__ __launch_bounds__(256, 2)
 void orbiq_enc_rvq_out_proj_sub_f32(
     const i32* __restrict__ out_codes_Tx10,
-    const dac_half_t* __restrict__ cb_Vx8,
-    const dac_half_t* __restrict__ out_w_1024x8,
+    const u16* __restrict__ cb_Vx8,
+    const u16* __restrict__ out_w_1024x8,
     const float* __restrict__ out_b_1024,
     float* __restrict__ residual_Tx1024,
     u32 T_frames, u32 q_idx
@@ -1360,17 +1182,17 @@ void orbiq_enc_rvq_out_proj_sub_f32(
     const u32 tid = threadIdx.x;
     if (tid < 8u) {
         const i32 code = out_codes_Tx10[(unsigned long long)t * 10u + q_idx];
-        s_zq[tid] = dac_h2f(__ldg(cb_Vx8 + (unsigned long long)code * 8u + tid));
+        s_zq[tid] = fp16_to_f32(__ldg(cb_Vx8 + (unsigned long long)code * 8u + tid));
     }
     __syncthreads();
     const u32 c = blockIdx.x * blockDim.x + tid;
     if (c >= 1024u) return;
     const uint4 wv = __ldg(reinterpret_cast<const uint4*>(out_w_1024x8 + (unsigned long long)c * 8u));
     float wf[8];
-    dac_h2_to_f2(wv.x, wf[0], wf[1]);
-    dac_h2_to_f2(wv.y, wf[2], wf[3]);
-    dac_h2_to_f2(wv.z, wf[4], wf[5]);
-    dac_h2_to_f2(wv.w, wf[6], wf[7]);
+    h2_to_f2(wv.x, wf[0], wf[1]);
+    h2_to_f2(wv.y, wf[2], wf[3]);
+    h2_to_f2(wv.z, wf[4], wf[5]);
+    h2_to_f2(wv.w, wf[6], wf[7]);
     float zq = __ldg(out_b_1024 + c);
     #pragma unroll
     for (u32 d = 0u; d < 8u; ++d) {

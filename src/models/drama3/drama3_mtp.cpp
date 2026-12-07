@@ -73,60 +73,128 @@ orbiq_status_t run_mtp_prefill_chunk(
     cuda::DevicePtr nxt_h = ws.d_mtp_h_a;
 
     const auto& mtp_layers = w.mtp_layers();
-    for (uint32_t idx = 0u; idx < mtp_layers.size(); ++idx) {
-        const Drama3MtpLayer& ml    = mtp_layers[idx];
-        const bool            is_res = !ml.is_shared;
-        const uint32_t        r_idx  = is_res ? (idx - n_sh) : 0u;
+    const uint32_t n_res_cfg = std::max<uint32_t>(cfg.mtp.residual_layers, 1u);
+    const bool can_batch_codes =
+        (n_mtp <= ws.mtp_code_stride &&
+         static_cast<size_t>(1u + n_res_cfg) * n_mtp <= ws.h_mtp_codes_stage.size());
 
-        // Stage host MTP embedding rows when this layer's embedding stays on host mmap
-        if (ml.emb_on_host) {
-            bool any_sem = false;
+    // Pre-stage ALL host-emb slices & per-token semantic code slices ONCE asynchronously (0 host syncs!).
+    uint32_t host_slots_used = 0u;
+    std::vector<uint32_t> layer_host_slot(mtp_layers.size(), UINT32_MAX);
+    if (can_batch_codes) {
+        int32_t* h_codes = ws.h_mtp_codes_stage.data();
+        for (uint32_t t = 0u; t < n_mtp; ++t) {
+            const int64_t* nxt_row = pm_data + static_cast<size_t>(start_pos + t + 1u) * pm_cols;
+            const bool is_sem = (nxt_row[0] >= cfg.semantic_start_id && nxt_row[0] <= cfg.semantic_end_id);
+            h_codes[t] = is_sem ? static_cast<int32_t>(t) : -1;
+            for (uint32_t r = 0u; r < n_res_cfg; ++r) {
+                int32_t rc = -1;
+                const uint32_t col = (r == 0u) ? 1u : (1u + r);
+                if (is_sem && col < pm_cols) {
+                    rc = static_cast<int32_t>(nxt_row[col]);
+                }
+                h_codes[static_cast<size_t>(1u + r) * n_mtp + t] = rc;
+            }
+        }
+        st = ctx.driver.memcpy_htod_async(
+            ws.d_mtp_codes, h_codes,
+            static_cast<size_t>(1u + n_res_cfg) * n_mtp * sizeof(int32_t), stream);
+        if (st != ORBIQ_OK) return st;
+
+        for (uint32_t idx = 0u; idx < mtp_layers.size(); ++idx) {
+            const Drama3MtpLayer& ml = mtp_layers[idx];
+            if (!ml.emb_on_host || host_slots_used >= ws.mtp_host_emb_slots || n_mtp > ws.mtp_emb_cap) {
+                continue;
+            }
+            const uint32_t hslot  = host_slots_used++;
+            layer_host_slot[idx]  = hslot;
+            const bool     is_res = !ml.is_shared;
+            const uint32_t r_idx  = is_res ? (idx - n_sh) : 0u;
+            uint16_t* dst_base    = ws.h_mtp_emb_rows.data() + static_cast<size_t>(hslot) * n_mtp * H;
             for (uint32_t t = 0u; t < n_mtp; ++t) {
                 const int64_t* nxt_row = pm_data + static_cast<size_t>(start_pos + t + 1u) * pm_cols;
                 const bool is_sem = (nxt_row[0] >= cfg.semantic_start_id && nxt_row[0] <= cfg.semantic_end_id);
-                uint16_t* dst = ws.h_mtp_emb_rows.data() + static_cast<size_t>(t) * H;
-                if (is_sem) {
-                    any_sem = true;
-                    const int32_t raw_code = (r_idx == 0u)
-                        ? static_cast<int32_t>(nxt_row[1])
-                        : static_cast<int32_t>(nxt_row[2u + (r_idx - 1u)]);
-                    (void)w.read_mtp_host_emb_row(ml, raw_code, H, dst);
+                uint16_t* dst = dst_base + static_cast<size_t>(t) * H;
+                const uint32_t col = (r_idx == 0u) ? 1u : (1u + r_idx);
+                if (is_sem && col < pm_cols) {
+                    (void)w.read_mtp_host_emb_row(ml, static_cast<int32_t>(nxt_row[col]), H, dst);
                 } else {
                     std::memset(dst, 0, static_cast<size_t>(H) * sizeof(uint16_t));
                 }
             }
-            if (any_sem) {
-                st = ctx.driver.memcpy_htod_async(
-                    ws.d_mtp_emb_rows, ws.h_mtp_emb_rows.data(),
-                    static_cast<size_t>(n_mtp) * H * sizeof(uint16_t), stream);
-                if (st != ORBIQ_OK) return st;
-                // Sync before next layer reuses ws.h_mtp_emb_rows on CPU
-                st = ctx.driver.stream_synchronize(stream);
+        }
+        if (host_slots_used > 0u) {
+            st = ctx.driver.memcpy_htod_async(
+                ws.d_mtp_emb_rows, ws.h_mtp_emb_rows.data(),
+                static_cast<size_t>(host_slots_used) * n_mtp * H * sizeof(uint16_t), stream);
+            if (st != ORBIQ_OK) return st;
+        }
+    }
+
+    for (uint32_t idx = 0u; idx < mtp_layers.size(); ++idx) {
+        const Drama3MtpLayer& ml     = mtp_layers[idx];
+        const bool            is_res = !ml.is_shared;
+        const uint32_t        r_idx  = is_res ? (idx - n_sh) : 0u;
+
+        // Batched [RMSNorm(E), RMSNorm(H)] concat over all n_mtp tokens in ONE launch
+        if (can_batch_codes && (!ml.emb_on_host || layer_host_slot[idx] != UINT32_MAX)) {
+            const cuda::DevicePtr emb_ptr = ml.emb_on_host
+                ? (ws.d_mtp_emb_rows + static_cast<size_t>(layer_host_slot[idx]) * n_mtp * H * sizeof(uint16_t))
+                : ml.d_emb_f16;
+            const cuda::DevicePtr code_dev_ptr = ml.emb_on_host
+                ? ws.d_mtp_codes
+                : (ws.d_mtp_codes + static_cast<size_t>(1u + r_idx) * n_mtp * sizeof(int32_t));
+            const int32_t emb_vocab = ml.emb_on_host
+                ? static_cast<int32_t>(n_mtp)
+                : static_cast<int32_t>(ml.emb_vocab_rows);
+            st = ctx.ops.mtp_unfolded_eh_cat(
+                cur_h, code_dev_ptr, 0, 1, emb_ptr, emb_vocab,
+                (idx == 0u) ? ws.d_mtp_unseen : 0ULL,
+                ml.enorm.ptr, ml.hnorm.ptr, ws.d_mtp_eh_cat,
+                n_mtp, H, eps, stream, zc, ml.enorm.is_f32);
+            if (st != ORBIQ_OK) return st;
+        } else {
+            // Defensive fallback only if a synthetic config exceeds pre-staged host-emb slots
+            if (ml.emb_on_host) {
+                bool any_sem = false;
+                for (uint32_t t = 0u; t < n_mtp; ++t) {
+                    const int64_t* nxt_row = pm_data + static_cast<size_t>(start_pos + t + 1u) * pm_cols;
+                    const bool is_sem = (nxt_row[0] >= cfg.semantic_start_id && nxt_row[0] <= cfg.semantic_end_id);
+                    uint16_t* dst = ws.h_mtp_emb_rows.data() + static_cast<size_t>(t) * H;
+                    if (is_sem) {
+                        any_sem = true;
+                        const uint32_t col = (r_idx == 0u) ? 1u : (1u + r_idx);
+                        (void)w.read_mtp_host_emb_row(ml, static_cast<int32_t>(nxt_row[col]), H, dst);
+                    } else {
+                        std::memset(dst, 0, static_cast<size_t>(H) * sizeof(uint16_t));
+                    }
+                }
+                if (any_sem) {
+                    st = ctx.driver.memcpy_htod_async(
+                        ws.d_mtp_emb_rows, ws.h_mtp_emb_rows.data(),
+                        static_cast<size_t>(n_mtp) * H * sizeof(uint16_t), stream);
+                    if (st != ORBIQ_OK) return st;
+                }
+            }
+            for (uint32_t t = 0u; t < n_mtp; ++t) {
+                const int64_t* nxt_row = pm_data + static_cast<size_t>(start_pos + t + 1u) * pm_cols;
+                const bool is_sem = (nxt_row[0] >= cfg.semantic_start_id && nxt_row[0] <= cfg.semantic_end_id);
+                const uint32_t col = (r_idx == 0u) ? 1u : (1u + r_idx);
+                const int32_t direct_code = is_sem ? static_cast<int32_t>(nxt_row[col]) : 0;
+                const cuda::DevicePtr emb_ptr = is_sem
+                    ? (ml.emb_on_host ? (ws.d_mtp_emb_rows + static_cast<size_t>(t) * H * sizeof(uint16_t)) : ml.d_emb_f16)
+                    : 0ULL;
+                const int32_t emb_vocab = is_sem ? (ml.emb_on_host ? 1 : static_cast<int32_t>(ml.emb_vocab_rows)) : 0;
+                const int32_t eff_code  = (is_sem && ml.emb_on_host) ? 0 : direct_code;
+                st = ctx.ops.mtp_unfolded_eh_cat(
+                    cur_h + static_cast<size_t>(t) * H * sizeof(float),
+                    0ULL, eff_code, is_sem, emb_ptr, emb_vocab,
+                    (idx == 0u) ? (ws.d_mtp_unseen + static_cast<size_t>(t) * H * sizeof(float)) : 0ULL,
+                    ml.enorm.ptr, ml.hnorm.ptr,
+                    ws.d_mtp_eh_cat + static_cast<size_t>(t) * 2u * H * sizeof(float),
+                    1u, H, eps, stream, zc, ml.enorm.is_f32);
                 if (st != ORBIQ_OK) return st;
             }
-        }
-
-        // Unfolded [RMSNorm(E), RMSNorm(H)] concat per row
-        for (uint32_t t = 0u; t < n_mtp; ++t) {
-            const int64_t* nxt_row = pm_data + static_cast<size_t>(start_pos + t + 1u) * pm_cols;
-            const bool is_sem = (nxt_row[0] >= cfg.semantic_start_id && nxt_row[0] <= cfg.semantic_end_id);
-            const int32_t direct_code = is_sem
-                ? ((r_idx == 0u) ? static_cast<int32_t>(nxt_row[1])
-                                 : static_cast<int32_t>(nxt_row[2u + (r_idx - 1u)]))
-                : 0;
-            const cuda::DevicePtr emb_ptr = is_sem
-                ? (ml.emb_on_host ? (ws.d_mtp_emb_rows + static_cast<size_t>(t) * H * sizeof(uint16_t)) : ml.d_emb_f16)
-                : 0ULL;
-            const int32_t emb_vocab = is_sem ? (ml.emb_on_host ? 1 : static_cast<int32_t>(ml.emb_vocab_rows)) : 0;
-            const int32_t eff_code  = (is_sem && ml.emb_on_host) ? 0 : direct_code;
-            st = ctx.ops.mtp_unfolded_eh_cat(
-                cur_h + static_cast<size_t>(t) * H * sizeof(float),
-                0ULL, eff_code, is_sem, emb_ptr, emb_vocab,
-                (idx == 0u) ? (ws.d_mtp_unseen + static_cast<size_t>(t) * H * sizeof(float)) : 0ULL,
-                ml.enorm.ptr, ml.hnorm.ptr,
-                ws.d_mtp_eh_cat + static_cast<size_t>(t) * 2u * H * sizeof(float),
-                1u, H, eps, stream, zc, ml.enorm.is_f32);
-            if (st != ORBIQ_OK) return st;
         }
 
         // eh_proj: [n_mtp, 2*H] -> [n_mtp, H]
@@ -156,9 +224,12 @@ orbiq_status_t run_mtp_prefill_chunk(
             return st;
         }
 
-        // SwiGLU FFN + final_layernorm
-        if ((st = dispatch_linear(ctx.codec, ml.w1, ws.d_h_norm, ws.d_mtp_g, n_mtp, stream, err_out)) != ORBIQ_OK ||
-            (st = dispatch_linear(ctx.codec, ml.w3, ws.d_h_norm, ws.d_mtp_u, n_mtp, stream, err_out)) != ORBIQ_OK ||
+        // SwiGLU FFN + final_layernorm (shared d_h_norm rotation between w1 and w3)
+        const LinearProjTarget mtp_mlp[2] = {
+            {&ml.w1, ws.d_mtp_g},
+            {&ml.w3, ws.d_mtp_u}
+        };
+        if ((st = dispatch_shared_linears(ctx.codec, ws, ws.d_h_norm, n_mtp, H, mtp_mlp, 2u, stream, err_out)) != ORBIQ_OK ||
             (st = ctx.ops.silu_mul(ws.d_mtp_g, ws.d_mtp_u, ws.d_mtp_act, n_mtp * ml.w1.M, stream)) != ORBIQ_OK ||
             (st = dispatch_linear(ctx.codec, ml.w2, ws.d_mtp_act, ws.d_tmp_h, n_mtp, stream, err_out)) != ORBIQ_OK ||
             (st = ctx.ops.axpy_rmsnorm(nxt_h, ws.d_tmp_h, 1.0f, ml.final_norm.ptr, nxt_h,
@@ -313,6 +384,10 @@ orbiq_status_t run_mtp_decode_step(
             const cuda::DevicePtr kv_pages = ctx.kv_pool.kv_pages_layer(ml.kv_layer_idx);
             const cuda::DevicePtr k_ptr    = ws.d_qkv + static_cast<size_t>(qg_elems) * sizeof(float);
             const cuda::DevicePtr v_ptr    = k_ptr    + static_cast<size_t>(kv_elems) * sizeof(float);
+            const LinearProjTarget mtp_dec_mlp[2] = {
+                {&ml.w1, ws.d_mtp_g},
+                {&ml.w3, ws.d_mtp_u}
+            };
             if ((kst = ctx.ops.paged_gqa_decode(
                     ws.d_qkv, k_ptr, v_ptr,
                     ml.q_norm.valid() ? ml.q_norm.ptr : 0ULL,
@@ -321,8 +396,7 @@ orbiq_status_t run_mtp_decode_step(
                 (kst = dispatch_linear(ctx.codec, ml.wo, ws.d_attn_out, ws.d_tmp_h, 1u, kstream, err_out)) != ORBIQ_OK ||
                 (kst = ctx.ops.axpy_rmsnorm(nxt_h, ws.d_tmp_h, 1.0f, ml.ffn_norm.ptr, ws.d_h_norm,
                                            1u, H, eps, kstream, zc, ml.ffn_norm.is_f32)) != ORBIQ_OK ||
-                (kst = dispatch_linear(ctx.codec, ml.w1, ws.d_h_norm, ws.d_mtp_g, 1u, kstream, err_out)) != ORBIQ_OK ||
-                (kst = dispatch_linear(ctx.codec, ml.w3, ws.d_h_norm, ws.d_mtp_u, 1u, kstream, err_out)) != ORBIQ_OK ||
+                (kst = dispatch_shared_linears(ctx.codec, ws, ws.d_h_norm, 1u, H, mtp_dec_mlp, 2u, kstream, err_out)) != ORBIQ_OK ||
                 (kst = ctx.ops.silu_mul(ws.d_mtp_g, ws.d_mtp_u, ws.d_mtp_act, ml.w1.M, kstream)) != ORBIQ_OK ||
                 (kst = dispatch_linear(ctx.codec, ml.w2, ws.d_mtp_act, ws.d_tmp_h, 1u, kstream, err_out)) != ORBIQ_OK ||
                 (kst = ctx.ops.axpy_rmsnorm(nxt_h, ws.d_tmp_h, 1.0f, ml.final_norm.ptr, nxt_h,

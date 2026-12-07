@@ -63,6 +63,10 @@ __device__ __forceinline__ u32 shfr32(u32 lo, u32 hi, u32 shift) {
     return __funnelshift_r(lo, hi, shift);
 }
 
+__device__ __forceinline__ u32 bfe_u16_12(u32 v) { u32 r; asm("bfe.u32 %0, %1, 12, 16;" : "=r"(r) : "r"(v)); return r; }
+__device__ __forceinline__ u32 bfe_u16_8 (u32 v) { u32 r; asm("bfe.u32 %0, %1,  8, 16;" : "=r"(r) : "r"(v)); return r; }
+__device__ __forceinline__ u32 bfe_u16_4 (u32 v) { u32 r; asm("bfe.u32 %0, %1,  4, 16;" : "=r"(r) : "r"(v)); return r; }
+
 __device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
     uint4 d;
     asm("ld.global.cs.v4.u32 {%0, %1, %2, %3}, [%4];"
@@ -87,6 +91,79 @@ __device__ __forceinline__ u32 ld_cs_u32(const u32* p) {
     u32 d;
     asm("ld.global.cs.u32 %0, [%1];" : "=r"(d) : "l"(p));
     return d;
+}
+
+__device__ __forceinline__ uint4 ld_ca_u4(const uint4* p) {
+    uint4 d;
+    asm("ld.global.ca.v4.u32 {%0, %1, %2, %3}, [%4];"
+        : "=r"(d.x), "=r"(d.y), "=r"(d.z), "=r"(d.w) : "l"(p));
+    return d;
+}
+
+__device__ __forceinline__ uint2 ld_ca_u2(const uint2* p) {
+    uint2 d;
+    asm("ld.global.ca.v2.u32 {%0, %1}, [%2];"
+        : "=r"(d.x), "=r"(d.y) : "l"(p));
+    return d;
+}
+
+__device__ __forceinline__ u16 ld_ca_u16(const u16* p) {
+    u16 d;
+    asm("ld.global.ca.u16 %0, [%1];" : "=h"(d) : "l"(p));
+    return d;
+}
+
+__device__ __forceinline__ u32 ld_ca_u32(const u32* p) {
+    u32 d;
+    asm("ld.global.ca.u32 %0, [%1];" : "=r"(d) : "l"(p));
+    return d;
+}
+
+__device__ __forceinline__ void h2_to_f2(u32 h2, float& f0, float& f1) {
+    const u16 lo = (u16)(h2 & 0xFFFFu);
+    const u16 hi = (u16)(h2 >> 16u);
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f0) : "h"(lo));
+    asm("cvt.f32.f16 %0, %1;" : "=f"(f1) : "h"(hi));
+}
+
+__device__ __forceinline__ u32 f2_to_h2(float f0, float f1) {
+    u16 lo, hi;
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(lo) : "f"(f0));
+    asm("cvt.rn.f16.f32 %0, %1;" : "=h"(hi) : "f"(f1));
+    return (u32)lo | ((u32)hi << 16u);
+}
+
+__device__ __forceinline__ void split_f32_dual_f16(float x, u16& hi, u16& lo) {
+    if (!(x >= -65504.0f && x <= 65504.0f)) {
+        const float xc = (x > 65504.0f) ? 65504.0f : ((x < -65504.0f) ? -65504.0f : 0.0f);
+        hi = f32_to_fp16(xc);
+        lo = (u16)0u;
+        return;
+    }
+    hi = f32_to_fp16(x);
+    lo = f32_to_fp16(x - fp16_to_f32(hi));
+}
+
+__device__ __forceinline__ void split_f4_dual_h2(float4 fv, uint2& o_hi, uint2& o_lo) {
+    u16 h0, l0, h1, l1, h2, l2, h3, l3;
+    split_f32_dual_f16(fv.x, h0, l0);
+    split_f32_dual_f16(fv.y, h1, l1);
+    split_f32_dual_f16(fv.z, h2, l2);
+    split_f32_dual_f16(fv.w, h3, l3);
+    o_hi.x = (u32)h0 | ((u32)h1 << 16u);
+    o_hi.y = (u32)h2 | ((u32)h3 << 16u);
+    o_lo.x = (u32)l0 | ((u32)l1 << 16u);
+    o_lo.y = (u32)l2 | ((u32)l3 << 16u);
+}
+
+__device__ __forceinline__ float read_weight_f32(const void* ptr, u32 idx, i32 is_f32) {
+    return (is_f32 != 0)
+        ? reinterpret_cast<const float*>(ptr)[idx]
+        : fp16_to_f32(reinterpret_cast<const u16*>(ptr)[idx]);
+}
+
+__device__ __forceinline__ float read_weight_f32_or_one(const void* ptr, u32 idx, i32 is_f32) {
+    return (ptr != nullptr) ? read_weight_f32(ptr, idx, is_f32) : 1.0f;
 }
 
 __device__ __forceinline__ float warp_reduce_sum_f32(float v) {
@@ -127,6 +204,99 @@ __device__ __forceinline__ i32 warp_reduce_sum_i32_xor(i32 v) {
         v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
     }
     return v;
+}
+
+__device__ __forceinline__ i32 compute_block_sum_warp(i32 v0, i32 v1) {
+    i32 lsum = dp4a_u8s8(0x01010101u, v0, dp4a_u8s8(0x01010101u, v1, 0));
+    return warp_reduce_sum_i32_xor(lsum);
+}
+
+__device__ __forceinline__ void warp_reduce_argmax_f32(float& val, i32& idx) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, val, off);
+        const i32   oi = __shfl_xor_sync(0xFFFFFFFFu, idx, off);
+        if (ov > val || (ov == val && oi < idx)) {
+            val = ov;
+            idx = oi;
+        }
+    }
+}
+
+__device__ __forceinline__ float block_reduce_sum_f32(float val, float* smem) {
+    const int lane = (int)(threadIdx.x & 31u);
+    const int wid  = (int)(threadIdx.x >> 5u);
+    const int nw   = ((int)blockDim.x + 31) >> 5;
+    val = warp_reduce_sum_f32(val);
+    if (lane == 0) smem[wid] = val;
+    __syncthreads();
+    float tot = ((int)threadIdx.x < nw) ? smem[lane] : 0.0f;
+    if (wid == 0) {
+        tot = warp_reduce_sum_f32(tot);
+        if (lane == 0) smem[0] = tot;
+    }
+    __syncthreads();
+    const float out = smem[0];
+    __syncthreads();
+    return out;
+}
+
+__device__ __forceinline__ void rope_rotate_pair(float& x0, float& x1, float c, float s) {
+    const float y0 = fmaf(x0, c, -x1 * s);
+    const float y1 = fmaf(x1, c,  x0 * s);
+    x0 = y0;
+    x1 = y1;
+}
+
+__device__ __forceinline__ void sincos_f64_to_f32(double x, float& sn_out, float& cs_out) {
+    double dn;
+    asm("cvt.rni.f64.f64 %0, %1;" : "=d"(dn) : "d"(x * 0.6366197723675813430755350534900574));
+    const u32 q = (u32)((unsigned long long)(long long)dn) & 3u;
+    double r = fma(-dn, 1.57079632679489655799898173427209258, x);
+    r        = fma(-dn, 6.12323399573676588613032966137500146e-17, r);
+    const float rf = (float)r;
+    const float r2 = rf * rf;
+    float s = fmaf(r2, -2.5052108385441718e-8f, 2.7557319223985893e-6f);
+    s = fmaf(r2, s, -1.9841269841269841e-4f);
+    s = fmaf(r2, s,  8.3333333333333332e-3f);
+    s = fmaf(r2, s, -1.6666666666666666e-1f);
+    s = fmaf(rf * r2, s, rf);
+    float c = fmaf(r2, -2.7557319223985893e-7f, 2.4801587301587302e-5f);
+    c = fmaf(r2, c, -1.3888888888888889e-3f);
+    c = fmaf(r2, c,  4.1666666666666664e-2f);
+    c = fmaf(r2, c, -5.0000000000000000e-1f);
+    c = fmaf(r2, c,  1.0f);
+    float sn = (q & 1u) ? c : s;
+    float cs = (q & 1u) ? -s : c;
+    if (q & 2u) { sn = -sn; cs = -cs; }
+    sn_out = sn;
+    cs_out = cs;
+}
+
+__device__ __forceinline__ float sin_sq_f32(float x) {
+    const double xd = (double)x;
+    double dn;
+    asm("cvt.rni.f64.f64 %0, %1;" : "=d"(dn) : "d"(xd * 0.6366197723675813430755350534900574));
+    const u32 q = (u32)((unsigned long long)(long long)dn) & 1u;
+    double r = fma(-dn, 1.57079632679489655799898173427209258, xd);
+    r        = fma(-dn, 6.12323399573676588613032966137500146e-17, r);
+    const float rf = (float)r;
+    const float r2 = rf * rf;
+    float v;
+    if (q == 0u) {
+        float s = fmaf(r2, -2.5052108385441718e-8f, 2.7557319223985893e-6f);
+        s = fmaf(r2, s, -1.9841269841269841e-4f);
+        s = fmaf(r2, s,  8.3333333333333332e-3f);
+        s = fmaf(r2, s, -1.6666666666666666e-1f);
+        v = fmaf(rf * r2, s, rf);
+    } else {
+        float c = fmaf(r2, -2.7557319223985893e-7f, 2.4801587301587302e-5f);
+        c = fmaf(r2, c, -1.3888888888888889e-3f);
+        c = fmaf(r2, c,  4.1666666666666664e-2f);
+        c = fmaf(r2, c, -5.0000000000000000e-1f);
+        v = fmaf(r2, c,  1.0f);
+    }
+    return v * v;
 }
 
 // 2-op zero-carry two's-complement negation for strictly-nonzero packed int8x4

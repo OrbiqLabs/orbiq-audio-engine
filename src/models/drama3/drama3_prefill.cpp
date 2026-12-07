@@ -138,99 +138,12 @@ orbiq_status_t run_moe_block(
     if (prof_on) ctx.prof->router_sync_dma_ms += std::chrono::duration<double, std::milli>(tp1 - tp0).count();
 
     // 3. Shared Expert (overlapped with Tier H miss DMA on `copy_stream`!)
-    const bool share_u6_rot =
-        (ly.moe_shared_w1.is_u6_b256() && ly.moe_shared_w3.is_u6_b256() &&
-         ly.moe_shared_w1.rht_seed == ly.moe_shared_w3.rht_seed &&
-         ly.moe_shared_w1.rht_mode == ly.moe_shared_w3.rht_mode);
-
-    const bool share_i8_rot =
-        (ly.moe_shared_w1.is_i8_b256() && ly.moe_shared_w3.is_i8_b256() &&
-         ly.moe_shared_w1.rht_seed == ly.moe_shared_w3.rht_seed &&
-         ly.moe_shared_w1.rht_mode == ly.moe_shared_w3.rht_mode);
-
-    const bool share_q4_rot =
-        (ly.moe_shared_w1.unpack_mode == DenseUnpackMode::None &&
-         ly.moe_shared_w3.unpack_mode == DenseUnpackMode::None &&
-         ly.moe_shared_w1.codec_id == OMOE_CODEC_Q4_KWT_L16 &&
-         ly.moe_shared_w3.codec_id == OMOE_CODEC_Q4_KWT_L16 &&
-         ly.moe_shared_w1.rht_seed == ly.moe_shared_w3.rht_seed &&
-         ly.moe_shared_w1.rht_mode == ly.moe_shared_w3.rht_mode &&
-         ly.moe_shared_w1.rht_mode != OMOE_RHT_NONE && ly.moe_shared_w1.rht_seed != 0ULL);
-
-    if (share_u6_rot) {
-        st = ctx.codec.rht256_quant_i8(ws.d_h_norm, ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum,
-                                       B, H, ly.moe_shared_w1.rht_seed, ly.moe_shared_w1.rht_mode, stream);
-        if (st != ORBIQ_OK) return st;
-        if (B == 1u) {
-            if ((st = ctx.codec.dense_gemv_prerot_u6(ly.moe_shared_w1.w_tiles, ly.moe_shared_w1.scales,
-                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum, ws.d_shared_g,
-                                                     ly.moe_shared_w1.M, H, stream)) != ORBIQ_OK ||
-                (st = ctx.codec.dense_gemv_prerot_u6(ly.moe_shared_w3.w_tiles, ly.moe_shared_w3.scales,
-                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum, ws.d_shared_u,
-                                                     ly.moe_shared_w3.M, H, stream)) != ORBIQ_OK) {
-                return st;
-            }
-        } else {
-            if ((st = ctx.codec.dense_gemm_prerot_u6(ly.moe_shared_w1.w_tiles, ly.moe_shared_w1.scales,
-                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum, ws.d_shared_g,
-                                                     B, ly.moe_shared_w1.M, H, stream)) != ORBIQ_OK ||
-                (st = ctx.codec.dense_gemm_prerot_u6(ly.moe_shared_w3.w_tiles, ly.moe_shared_w3.scales,
-                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum, ws.d_shared_u,
-                                                     B, ly.moe_shared_w3.M, H, stream)) != ORBIQ_OK) {
-                return st;
-            }
-        }
-    } else if (share_i8_rot) {
-        st = ctx.codec.rht256_quant_i8(ws.d_h_norm, ws.d_moe_x_i8, ws.d_moe_x_sc, 0ULL,
-                                       B, H, ly.moe_shared_w1.rht_seed, ly.moe_shared_w1.rht_mode, stream);
-        if (st != ORBIQ_OK) return st;
-        if (B == 1u) {
-            if ((st = ctx.codec.dense_gemv_prerot_i8(ly.moe_shared_w1.w_tiles, ly.moe_shared_w1.scales,
-                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_shared_g,
-                                                     ly.moe_shared_w1.M, H, stream)) != ORBIQ_OK ||
-                (st = ctx.codec.dense_gemv_prerot_i8(ly.moe_shared_w3.w_tiles, ly.moe_shared_w3.scales,
-                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_shared_u,
-                                                     ly.moe_shared_w3.M, H, stream)) != ORBIQ_OK) {
-                return st;
-            }
-        } else {
-            if ((st = ctx.codec.dense_gemm_prerot_i8(ly.moe_shared_w1.w_tiles, ly.moe_shared_w1.scales,
-                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_shared_g,
-                                                     B, ly.moe_shared_w1.M, H, stream)) != ORBIQ_OK ||
-                (st = ctx.codec.dense_gemm_prerot_i8(ly.moe_shared_w3.w_tiles, ly.moe_shared_w3.scales,
-                                                     ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_shared_u,
-                                                     B, ly.moe_shared_w3.M, H, stream)) != ORBIQ_OK) {
-                return st;
-            }
-        }
-    } else if (share_q4_rot) {
-        st = ctx.codec.rht_forward(ws.d_h_norm, ws.d_moe_x_f32, B, H,
-                                   ly.moe_shared_w1.rht_seed, ly.moe_shared_w1.rht_mode, stream);
-        if (st != ORBIQ_OK) return st;
-        if (B == 1u) {
-            if ((st = ctx.codec.dense_gemv_prerot_q4(ly.moe_shared_w1.w_tiles, ly.moe_shared_w1.scales,
-                                                     ly.moe_shared_w1.lut, ws.d_moe_x_f32, ws.d_shared_g,
-                                                     ly.moe_shared_w1.M, H, stream)) != ORBIQ_OK ||
-                (st = ctx.codec.dense_gemv_prerot_q4(ly.moe_shared_w3.w_tiles, ly.moe_shared_w3.scales,
-                                                     ly.moe_shared_w3.lut, ws.d_moe_x_f32, ws.d_shared_u,
-                                                     ly.moe_shared_w3.M, H, stream)) != ORBIQ_OK) {
-                return st;
-            }
-        } else {
-            if ((st = ctx.codec.dense_gemm_prerot_q4(ly.moe_shared_w1.w_tiles, ly.moe_shared_w1.scales,
-                                                     ly.moe_shared_w1.lut, ws.d_moe_x_f32, ws.d_shared_g,
-                                                     B, ly.moe_shared_w1.M, H, stream)) != ORBIQ_OK ||
-                (st = ctx.codec.dense_gemm_prerot_q4(ly.moe_shared_w3.w_tiles, ly.moe_shared_w3.scales,
-                                                     ly.moe_shared_w3.lut, ws.d_moe_x_f32, ws.d_shared_u,
-                                                     B, ly.moe_shared_w3.M, H, stream)) != ORBIQ_OK) {
-                return st;
-            }
-        }
-    } else {
-        if ((st = dispatch_linear(ctx.codec, ly.moe_shared_w1, ws.d_h_norm, ws.d_shared_g, B, stream, err_out)) != ORBIQ_OK ||
-            (st = dispatch_linear(ctx.codec, ly.moe_shared_w3, ws.d_h_norm, ws.d_shared_u, B, stream, err_out)) != ORBIQ_OK) {
-            return st;
-        }
+    const LinearProjTarget shared_targets[2] = {
+        {&ly.moe_shared_w1, ws.d_shared_g},
+        {&ly.moe_shared_w3, ws.d_shared_u}
+    };
+    if ((st = dispatch_shared_linears(ctx.codec, ws, ws.d_h_norm, B, H, shared_targets, 2u, stream, err_out)) != ORBIQ_OK) {
+        return st;
     }
 
     if ((st = ctx.ops.silu_mul(ws.d_shared_g, ws.d_shared_u, ws.d_shared_act, B * ly.moe_shared_w1.M, stream)) != ORBIQ_OK ||
@@ -314,10 +227,14 @@ void Drama3Workspace::reset() noexcept {
     h_in_rows.clear();
     h_unseen_rows.clear();
     h_mtp_emb_rows.clear();
+    h_mtp_codes_stage.clear();
     scratch_req_experts.clear();
-    max_chunk = 0u;
-    H         = 0u;
-    K_topk    = 0u;
+    max_chunk          = 0u;
+    H                  = 0u;
+    K_topk             = 0u;
+    mtp_emb_cap        = 0u;
+    mtp_host_emb_slots = 0u;
+    mtp_code_stride    = 0u;
 }
 
 orbiq_status_t Drama3Workspace::init(
@@ -357,7 +274,16 @@ orbiq_status_t Drama3Workspace::init(
     const uint32_t n_b256_m    = std::max<uint32_t>(1u, moe_inter / 256u);
     const size_t   B           = static_cast<size_t>(chunk_cap);
     const size_t   BK          = B * K_topk;
-    const uint32_t mtp_emb_cap = std::max<uint32_t>(chunk_cap, 16u);
+    const uint32_t n_sh_cfg    = std::max<uint32_t>(cfg.mtp.shared_enrichment_layers, 4u);
+    const uint32_t n_res_cfg   = std::max<uint32_t>(cfg.mtp.residual_layers, 12u);
+    const uint32_t emb_cap     = std::max<uint32_t>(chunk_cap, 16u);
+    const uint32_t host_slots  = std::max<uint32_t>(n_sh_cfg + 1u, 5u);
+    const uint32_t code_stride = emb_cap;
+    const size_t   codes_elems = std::max<size_t>(16u, static_cast<size_t>(1u + n_res_cfg) * code_stride);
+
+    mtp_emb_cap        = emb_cap;
+    mtp_host_emb_slots = host_slots;
+    mtp_code_stride    = code_stride;
 
     size_t total = 0u;
     auto add_sz = [&](size_t bytes) -> size_t {
@@ -401,14 +327,14 @@ orbiq_status_t Drama3Workspace::init(
     const size_t off_mtp_ha     = add_sz(B * H * 4u);
     const size_t off_mtp_hb     = add_sz(B * H * 4u);
     const size_t off_mtp_un     = add_sz(B * H * 4u);
-    const size_t off_mtp_emb    = add_sz(static_cast<size_t>(mtp_emb_cap) * H * 2u);
+    const size_t off_mtp_emb    = add_sz(static_cast<size_t>(host_slots) * emb_cap * H * 2u);
     const size_t off_mtp_g      = add_sz(B * mtp_inter * 4u);
     const size_t off_mtp_u      = add_sz(B * mtp_inter * 4u);
     const size_t off_mtp_a      = add_sz(B * mtp_inter * 4u);
 
     const size_t off_sem_log    = add_sz(static_cast<size_t>(sem_rows) * 4u);
     const size_t off_mtp_log    = add_sz(static_cast<size_t>(res_vocab) * 4u);
-    const size_t off_mtp_codes  = add_sz(16u * 4u);
+    const size_t off_mtp_codes  = add_sz(codes_elems * 4u);
     const size_t off_sem_tok    = add_sz(4u);
     const size_t off_ras_ring   = add_sz(64u * 4u);
     const size_t off_ras_len    = add_sz(4u);
@@ -493,7 +419,8 @@ orbiq_status_t Drama3Workspace::init(
 
     h_in_rows.assign(B * H, 0.0f);
     h_unseen_rows.assign(B * H, 0.0f);
-    h_mtp_emb_rows.assign(static_cast<size_t>(mtp_emb_cap) * H, 0u);
+    h_mtp_emb_rows.assign(static_cast<size_t>(host_slots) * emb_cap * H, 0u);
+    h_mtp_codes_stage.assign(codes_elems, 0);
     scratch_req_experts.reserve(BK);
     return ORBIQ_OK;
 }
@@ -530,6 +457,124 @@ orbiq_status_t dispatch_linear(
     return st;
 }
 
+orbiq_status_t dispatch_shared_linears(
+    cuda::CudaCodecBackend& codec,
+    Drama3Workspace&        ws,
+    cuda::DevicePtr         x_f32,
+    uint32_t                B,
+    uint32_t                K,
+    const LinearProjTarget* targets,
+    uint32_t                count,
+    cuda::StreamHandle      stream,
+    std::string*            err_out
+) {
+    if (count == 0u || B == 0u) return ORBIQ_OK;
+    if (!targets) return ORBIQ_ERR_INVALID_ARG;
+
+    if (count == 1u || count > 8u || B > ws.max_chunk || K > ws.H || K < 256u || (K % 256u) != 0u ||
+        x_f32 == ws.d_moe_x_f32) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            if (!targets[i].w) return ORBIQ_ERR_INVALID_ARG;
+            const orbiq_status_t st = dispatch_linear(codec, *targets[i].w, x_f32, targets[i].y_f32, B, stream, err_out);
+            if (st != ORBIQ_OK) return st;
+        }
+        return ORBIQ_OK;
+    }
+
+    enum class RotFamily : uint8_t { None = 0, QuantI8 = 1, RotF32 = 2 };
+    auto classify = [&](const Drama3LinearWeight& w) noexcept -> RotFamily {
+        if (w.K != K) return RotFamily::None;
+        if (w.is_u6_b256() || w.is_i8_b256() ||
+            (w.unpack_mode == DenseUnpackMode::None && w.codec_id == OMOE_CODEC_Q2_IHT_F12)) {
+            return RotFamily::QuantI8;
+        }
+        if (w.unpack_mode == DenseUnpackMode::None && w.codec_id == OMOE_CODEC_Q4_KWT_L16 &&
+            w.rht_mode != OMOE_RHT_NONE && w.rht_seed != 0ULL) {
+            return RotFamily::RotF32;
+        }
+        return RotFamily::None;
+    };
+
+    bool done[8] = {};
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (done[i]) continue;
+        if (!targets[i].w || !targets[i].w->valid()) return ORBIQ_ERR_INVALID_ARG;
+        const Drama3LinearWeight& wi = *targets[i].w;
+        const RotFamily fam = classify(wi);
+        if (fam == RotFamily::None) {
+            done[i] = true;
+            const orbiq_status_t st = dispatch_linear(codec, wi, x_f32, targets[i].y_f32, B, stream, err_out);
+            if (st != ORBIQ_OK) return st;
+            continue;
+        }
+
+        uint32_t matches = 0u;
+        bool need_sum = false;
+        for (uint32_t j = i; j < count; ++j) {
+            if (done[j] || !targets[j].w) continue;
+            const Drama3LinearWeight& wj = *targets[j].w;
+            if (classify(wj) == fam && wj.rht_seed == wi.rht_seed && wj.rht_mode == wi.rht_mode) {
+                ++matches;
+                if (wj.is_u6_b256() || (!wj.is_i8_b256() && wj.codec_id == OMOE_CODEC_Q2_IHT_F12)) {
+                    need_sum = true;
+                }
+            }
+        }
+
+        if (matches < 2u) {
+            done[i] = true;
+            const orbiq_status_t st = dispatch_linear(codec, wi, x_f32, targets[i].y_f32, B, stream, err_out);
+            if (st != ORBIQ_OK) return st;
+            continue;
+        }
+
+        orbiq_status_t st = ORBIQ_OK;
+        if (fam == RotFamily::QuantI8) {
+            st = codec.rht256_quant_i8(
+                x_f32, ws.d_moe_x_i8, ws.d_moe_x_sc, need_sum ? ws.d_moe_x_sum : 0ULL,
+                B, K, wi.rht_seed, wi.rht_mode, stream);
+        } else {
+            st = codec.rht_forward(
+                x_f32, ws.d_moe_x_f32, B, K, wi.rht_seed, wi.rht_mode, stream);
+        }
+        if (st != ORBIQ_OK) {
+            if (err_out && err_out->empty()) *err_out = codec.last_error();
+            return st;
+        }
+
+        for (uint32_t j = i; j < count; ++j) {
+            if (done[j] || !targets[j].w) continue;
+            const Drama3LinearWeight& wj = *targets[j].w;
+            if (classify(wj) != fam || wj.rht_seed != wi.rht_seed || wj.rht_mode != wi.rht_mode) continue;
+            done[j] = true;
+            if (!wj.valid()) return ORBIQ_ERR_INVALID_ARG;
+            const cuda::DevicePtr y = targets[j].y_f32;
+            if (wj.is_u6_b256()) {
+                st = (B == 1u)
+                    ? codec.dense_gemv_prerot_u6(wj.w_tiles, wj.scales, ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum, y, wj.M, K, stream)
+                    : codec.dense_gemm_prerot_u6(wj.w_tiles, wj.scales, ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum, y, B, wj.M, K, stream);
+            } else if (wj.is_i8_b256()) {
+                st = (B == 1u)
+                    ? codec.dense_gemv_prerot_i8(wj.w_tiles, wj.scales, ws.d_moe_x_i8, ws.d_moe_x_sc, y, wj.M, K, stream)
+                    : codec.dense_gemm_prerot_i8(wj.w_tiles, wj.scales, ws.d_moe_x_i8, ws.d_moe_x_sc, y, B, wj.M, K, stream);
+            } else if (wj.codec_id == OMOE_CODEC_Q2_IHT_F12) {
+                st = (B == 1u)
+                    ? codec.dense_gemv_prerot_alu(wj.codec_id, wj.w_tiles, wj.scales, wj.lut, ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum, y, wj.M, K, stream)
+                    : codec.dense_gemm_prerot_alu(wj.codec_id, wj.w_tiles, wj.scales, wj.lut, ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum, y, B, wj.M, K, stream);
+            } else {
+                st = (B == 1u)
+                    ? codec.dense_gemv_prerot_q4(wj.w_tiles, wj.scales, wj.lut, ws.d_moe_x_f32, y, wj.M, K, stream)
+                    : codec.dense_gemm_prerot_q4(wj.w_tiles, wj.scales, wj.lut, ws.d_moe_x_f32, y, B, wj.M, K, stream);
+            }
+            if (st != ORBIQ_OK) {
+                if (err_out && err_out->empty()) *err_out = codec.last_error();
+                return st;
+            }
+        }
+    }
+    return ORBIQ_OK;
+}
+
 orbiq_status_t run_backbone_decode_step(
     Drama3ExecContext& ctx,
     uint32_t           slot_idx,
@@ -560,10 +605,13 @@ orbiq_status_t run_backbone_decode_step(
 
         if (!ly.is_full_attn) {
             const cuda::DeltaNetConfig dc = make_gdn_cfg(cfg, ly);
-            if ((st = dispatch_linear(ctx.codec, ly.gdn_in_qkv, ws.d_h_norm, ws.d_qkv, 1u, stream, err_out)) != ORBIQ_OK ||
-                (st = dispatch_linear(ctx.codec, ly.gdn_in_z,   ws.d_h_norm, ws.d_z,   1u, stream, err_out)) != ORBIQ_OK ||
-                (st = dispatch_linear(ctx.codec, ly.gdn_in_a,   ws.d_h_norm, ws.d_a,   1u, stream, err_out)) != ORBIQ_OK ||
-                (st = dispatch_linear(ctx.codec, ly.gdn_in_b,   ws.d_h_norm, ws.d_b,   1u, stream, err_out)) != ORBIQ_OK ||
+            const LinearProjTarget gdn_in[4] = {
+                {&ly.gdn_in_qkv, ws.d_qkv},
+                {&ly.gdn_in_z,   ws.d_z},
+                {&ly.gdn_in_a,   ws.d_a},
+                {&ly.gdn_in_b,   ws.d_b}
+            };
+            if ((st = dispatch_shared_linears(ctx.codec, ws, ws.d_h_norm, 1u, H, gdn_in, 4u, stream, err_out)) != ORBIQ_OK ||
                 (st = ctx.ops.deltanet_step(
                     ws.d_qkv, ws.d_z, ws.d_a, ws.d_b,
                     ly.gdn_conv_w.ptr, ctx.kv_pool.gdn_conv_slot(ly.gdn_layer_idx, slot_idx),
@@ -577,9 +625,12 @@ orbiq_status_t run_backbone_decode_step(
         } else {
             const cuda::AttentionConfig ac = make_backbone_attn_cfg(cfg, ly);
             const cuda::DevicePtr kv_pages = ctx.kv_pool.kv_pages_layer(ly.kv_layer_idx);
-            if ((st = dispatch_linear(ctx.codec, ly.attn_q, ws.d_h_norm, ws.d_qkv, 1u, stream, err_out)) != ORBIQ_OK ||
-                (st = dispatch_linear(ctx.codec, ly.attn_k, ws.d_h_norm, ws.d_k,   1u, stream, err_out)) != ORBIQ_OK ||
-                (st = dispatch_linear(ctx.codec, ly.attn_v, ws.d_h_norm, ws.d_v,   1u, stream, err_out)) != ORBIQ_OK ||
+            const LinearProjTarget attn_qkv[3] = {
+                {&ly.attn_q, ws.d_qkv},
+                {&ly.attn_k, ws.d_k},
+                {&ly.attn_v, ws.d_v}
+            };
+            if ((st = dispatch_shared_linears(ctx.codec, ws, ws.d_h_norm, 1u, H, attn_qkv, 3u, stream, err_out)) != ORBIQ_OK ||
                 (st = ctx.ops.paged_gqa_decode(
                     ws.d_qkv, ws.d_k, ws.d_v,
                     ly.attn_q_norm.valid() ? ly.attn_q_norm.ptr : 0ULL,
@@ -667,10 +718,13 @@ orbiq_status_t run_backbone_prefill_range(
 
                 if (!ly.is_full_attn) {
                     const cuda::DeltaNetConfig dc = make_gdn_cfg(cfg, ly);
-                    if ((st = dispatch_linear(ctx.codec, ly.gdn_in_qkv, ws.d_h_norm, ws.d_qkv, B, stream, err_out)) != ORBIQ_OK ||
-                        (st = dispatch_linear(ctx.codec, ly.gdn_in_z,   ws.d_h_norm, ws.d_z,   B, stream, err_out)) != ORBIQ_OK ||
-                        (st = dispatch_linear(ctx.codec, ly.gdn_in_a,   ws.d_h_norm, ws.d_a,   B, stream, err_out)) != ORBIQ_OK ||
-                        (st = dispatch_linear(ctx.codec, ly.gdn_in_b,   ws.d_h_norm, ws.d_b,   B, stream, err_out)) != ORBIQ_OK ||
+                    const LinearProjTarget gdn_in[4] = {
+                        {&ly.gdn_in_qkv, ws.d_qkv},
+                        {&ly.gdn_in_z,   ws.d_z},
+                        {&ly.gdn_in_a,   ws.d_a},
+                        {&ly.gdn_in_b,   ws.d_b}
+                    };
+                    if ((st = dispatch_shared_linears(ctx.codec, ws, ws.d_h_norm, B, H, gdn_in, 4u, stream, err_out)) != ORBIQ_OK ||
                         (st = ctx.ops.deltanet_prefill_chunked(
                             ws.d_qkv, ws.d_z, ws.d_a, ws.d_b,
                             ly.gdn_conv_w.ptr, ctx.kv_pool.gdn_conv_slot(ly.gdn_layer_idx, slot_idx),
@@ -684,9 +738,12 @@ orbiq_status_t run_backbone_prefill_range(
                 } else {
                     const cuda::AttentionConfig ac = make_backbone_attn_cfg(cfg, ly);
                     const cuda::DevicePtr kv_pages = ctx.kv_pool.kv_pages_layer(ly.kv_layer_idx);
-                    if ((st = dispatch_linear(ctx.codec, ly.attn_q, ws.d_h_norm, ws.d_qkv, B, stream, err_out)) != ORBIQ_OK ||
-                        (st = dispatch_linear(ctx.codec, ly.attn_k, ws.d_h_norm, ws.d_k,   B, stream, err_out)) != ORBIQ_OK ||
-                        (st = dispatch_linear(ctx.codec, ly.attn_v, ws.d_h_norm, ws.d_v,   B, stream, err_out)) != ORBIQ_OK ||
+                    const LinearProjTarget attn_qkv[3] = {
+                        {&ly.attn_q, ws.d_qkv},
+                        {&ly.attn_k, ws.d_k},
+                        {&ly.attn_v, ws.d_v}
+                    };
+                    if ((st = dispatch_shared_linears(ctx.codec, ws, ws.d_h_norm, B, H, attn_qkv, 3u, stream, err_out)) != ORBIQ_OK ||
                         (st = ctx.ops.causal_flash_attn_prefill(
                             ws.d_qkv, ws.d_k, ws.d_v,
                             ly.attn_q_norm.valid() ? ly.attn_q_norm.ptr : 0ULL,
@@ -755,9 +812,6 @@ orbiq_status_t run_backbone_prefill_range(
                     }
                 }
             }
-        } else if (chunk_start + B < end_row) {
-            // Synchronize stream before next chunk overwrites `ws.h_in_rows` on CPU
-            if ((st = ctx.driver.stream_synchronize(stream)) != ORBIQ_OK) return st;
         }
         chunk_start += B;
     }

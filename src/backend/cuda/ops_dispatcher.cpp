@@ -54,9 +54,13 @@ CudaOpsDispatcher::CudaOpsDispatcher(CudaOpsDispatcher&& other) noexcept
       fn_gdn_step_fused_(other.fn_gdn_step_fused_),
       fn_gdn_prep_prefill_(other.fn_gdn_prep_prefill_),
       fn_gdn_chunk64_wy_(other.fn_gdn_chunk64_wy_),
+      fn_gdn_chunk64_wy_prep_(other.fn_gdn_chunk64_wy_prep_),
+      fn_gdn_chunk64_wy_apply_(other.fn_gdn_chunk64_wy_apply_),
       fn_gdn_gnorm_batch_(other.fn_gdn_gnorm_batch_),
       fn_attn_prep_append_(other.fn_attn_prep_append_),
       fn_attn_paged_dec_(other.fn_attn_paged_dec_),
+      fn_attn_paged_dec_splitk_(other.fn_attn_paged_dec_splitk_),
+      fn_attn_paged_dec_reduce_(other.fn_attn_paged_dec_reduce_),
       fn_attn_flash_pf_(other.fn_attn_flash_pf_),
       workspace_(std::move(other.workspace_)),
       ws_tokens_(other.ws_tokens_),
@@ -72,6 +76,12 @@ CudaOpsDispatcher::CudaOpsDispatcher(CudaOpsDispatcher&& other) noexcept
       d_g_log_(other.d_g_log_),
       d_beta_(other.d_beta_),
       d_q_rot_(other.d_q_rot_),
+      d_wy_G_(other.d_wy_G_),
+      d_wy_T_(other.d_wy_T_),
+      d_wy_M_(other.d_wy_M_),
+      d_wy_W_(other.d_wy_W_),
+      d_splitk_o_(other.d_splitk_o_),
+      d_splitk_ml_(other.d_splitk_ml_),
       on_scratch_realloc_(std::move(other.on_scratch_realloc_)) {
     other.reset();
 }
@@ -90,15 +100,19 @@ CudaOpsDispatcher& CudaOpsDispatcher::operator=(CudaOpsDispatcher&& other) noexc
         fn_partial_rope_     = other.fn_partial_rope_;
         fn_router_topk_      = other.fn_router_topk_;
         fn_sample_ras_       = other.fn_sample_ras_;
-        fn_gdn_conv_step_    = other.fn_gdn_conv_step_;
-        fn_gdn_conv_prefill_ = other.fn_gdn_conv_prefill_;
-        fn_gdn_step_fused_   = other.fn_gdn_step_fused_;
-        fn_gdn_prep_prefill_ = other.fn_gdn_prep_prefill_;
-        fn_gdn_chunk64_wy_   = other.fn_gdn_chunk64_wy_;
-        fn_gdn_gnorm_batch_  = other.fn_gdn_gnorm_batch_;
-        fn_attn_prep_append_ = other.fn_attn_prep_append_;
-        fn_attn_paged_dec_   = other.fn_attn_paged_dec_;
-        fn_attn_flash_pf_    = other.fn_attn_flash_pf_;
+        fn_gdn_conv_step_       = other.fn_gdn_conv_step_;
+        fn_gdn_conv_prefill_    = other.fn_gdn_conv_prefill_;
+        fn_gdn_step_fused_      = other.fn_gdn_step_fused_;
+        fn_gdn_prep_prefill_    = other.fn_gdn_prep_prefill_;
+        fn_gdn_chunk64_wy_      = other.fn_gdn_chunk64_wy_;
+        fn_gdn_chunk64_wy_prep_ = other.fn_gdn_chunk64_wy_prep_;
+        fn_gdn_chunk64_wy_apply_= other.fn_gdn_chunk64_wy_apply_;
+        fn_gdn_gnorm_batch_     = other.fn_gdn_gnorm_batch_;
+        fn_attn_prep_append_      = other.fn_attn_prep_append_;
+        fn_attn_paged_dec_        = other.fn_attn_paged_dec_;
+        fn_attn_paged_dec_splitk_ = other.fn_attn_paged_dec_splitk_;
+        fn_attn_paged_dec_reduce_ = other.fn_attn_paged_dec_reduce_;
+        fn_attn_flash_pf_         = other.fn_attn_flash_pf_;
         workspace_           = std::move(other.workspace_);
         ws_tokens_           = other.ws_tokens_;
         ws_conv_dim_         = other.ws_conv_dim_;
@@ -113,6 +127,12 @@ CudaOpsDispatcher& CudaOpsDispatcher::operator=(CudaOpsDispatcher&& other) noexc
         d_g_log_             = other.d_g_log_;
         d_beta_              = other.d_beta_;
         d_q_rot_             = other.d_q_rot_;
+        d_wy_G_              = other.d_wy_G_;
+        d_wy_T_              = other.d_wy_T_;
+        d_wy_M_              = other.d_wy_M_;
+        d_wy_W_              = other.d_wy_W_;
+        d_splitk_o_          = other.d_splitk_o_;
+        d_splitk_ml_         = other.d_splitk_ml_;
         on_scratch_realloc_  = std::move(other.on_scratch_realloc_);
         other.reset();
     }
@@ -134,15 +154,19 @@ void CudaOpsDispatcher::reset() noexcept {
     fn_partial_rope_     = nullptr;
     fn_router_topk_      = nullptr;
     fn_sample_ras_       = nullptr;
-    fn_gdn_conv_step_    = nullptr;
-    fn_gdn_conv_prefill_ = nullptr;
-    fn_gdn_step_fused_   = nullptr;
-    fn_gdn_prep_prefill_ = nullptr;
-    fn_gdn_chunk64_wy_   = nullptr;
-    fn_gdn_gnorm_batch_  = nullptr;
-    fn_attn_prep_append_ = nullptr;
-    fn_attn_paged_dec_   = nullptr;
-    fn_attn_flash_pf_    = nullptr;
+    fn_gdn_conv_step_       = nullptr;
+    fn_gdn_conv_prefill_    = nullptr;
+    fn_gdn_step_fused_      = nullptr;
+    fn_gdn_prep_prefill_    = nullptr;
+    fn_gdn_chunk64_wy_      = nullptr;
+    fn_gdn_chunk64_wy_prep_ = nullptr;
+    fn_gdn_chunk64_wy_apply_= nullptr;
+    fn_gdn_gnorm_batch_     = nullptr;
+    fn_attn_prep_append_      = nullptr;
+    fn_attn_paged_dec_        = nullptr;
+    fn_attn_paged_dec_splitk_ = nullptr;
+    fn_attn_paged_dec_reduce_ = nullptr;
+    fn_attn_flash_pf_         = nullptr;
 
     ws_tokens_   = 0u;
     ws_conv_dim_ = 0u;
@@ -157,6 +181,12 @@ void CudaOpsDispatcher::reset() noexcept {
     d_g_log_     = 0ULL;
     d_beta_      = 0ULL;
     d_q_rot_     = 0ULL;
+    d_wy_G_      = 0ULL;
+    d_wy_T_      = 0ULL;
+    d_wy_M_      = 0ULL;
+    d_wy_W_      = 0ULL;
+    d_splitk_o_  = 0ULL;
+    d_splitk_ml_ = 0ULL;
 }
 
 orbiq_status_t CudaOpsDispatcher::init(
@@ -193,9 +223,13 @@ orbiq_status_t CudaOpsDispatcher::init(
         !bind("orbiq_gdn_step_fused_f32",                fn_gdn_step_fused_) ||
         !bind("orbiq_gdn_prep_ab_qkv_prefill_f32",       fn_gdn_prep_prefill_) ||
         !bind("orbiq_gdn_chunk64_wy_f32",                fn_gdn_chunk64_wy_) ||
+        !bind("orbiq_gdn_chunk64_wy_prep_f32",           fn_gdn_chunk64_wy_prep_) ||
+        !bind("orbiq_gdn_chunk64_wy_apply_f32",          fn_gdn_chunk64_wy_apply_) ||
         !bind("orbiq_gdn_gated_rmsnorm_batch_f32",       fn_gdn_gnorm_batch_) ||
         !bind("orbiq_attn_qknorm_rope_paged_append_f32", fn_attn_prep_append_) ||
         !bind("orbiq_paged_gqa_decode_f32",              fn_attn_paged_dec_) ||
+        !bind("orbiq_paged_gqa_decode_splitk_f32",       fn_attn_paged_dec_splitk_) ||
+        !bind("orbiq_paged_gqa_splitk_reduce_f32",       fn_attn_paged_dec_reduce_) ||
         !bind("orbiq_causal_flash_attn_prefill_f32",     fn_attn_flash_pf_)) {
         reset();
         return ORBIQ_ERR_NOT_FOUND;
@@ -246,11 +280,18 @@ orbiq_status_t CudaOpsDispatcher::ensure_scratch(
     const uint32_t nh = std::max(n_v, ws_n_v_);
     const uint32_t nq = std::max(q_dim, ws_q_dim_);
 
-    const size_t conv_bytes = align_up_256(static_cast<size_t>(nt) * nc * sizeof(float));
-    const size_t v_bytes    = align_up_256(static_cast<size_t>(nt) * nv * sizeof(float));
-    const size_t ab_bytes   = align_up_256(static_cast<size_t>(nt) * nh * sizeof(float));
-    const size_t q_bytes    = align_up_256(static_cast<size_t>(nt) * nq * sizeof(float));
-    const size_t total      = conv_bytes + 4u * v_bytes + 2u * ab_bytes + q_bytes;
+    const size_t conv_bytes      = align_up_256(static_cast<size_t>(nt) * nc * sizeof(float));
+    const size_t v_bytes         = align_up_256(static_cast<size_t>(nt) * nv * sizeof(float));
+    const size_t ab_bytes        = align_up_256(static_cast<size_t>(nt) * nh * sizeof(float));
+    const size_t q_bytes         = align_up_256(static_cast<size_t>(nt) * nq * sizeof(float));
+    const size_t wy_g_bytes      = align_up_256(static_cast<size_t>(nh) * 64u * sizeof(float));
+    const size_t wy_tm_bytes     = align_up_256(static_cast<size_t>(nh) * 64u * 64u * sizeof(float));
+    const size_t wy_w_bytes      = align_up_256(static_cast<size_t>(nv) * 64u * sizeof(float));
+    const size_t splitk_o_bytes  = align_up_256(static_cast<size_t>(kAttnDecodeSplits) * nq * sizeof(float));
+    const size_t splitk_ml_bytes = align_up_256(static_cast<size_t>(kAttnDecodeSplits) * nq * 2u * sizeof(float));
+    const size_t total = conv_bytes + 4u * v_bytes + 2u * ab_bytes + q_bytes
+                       + wy_g_bytes + 2u * wy_tm_bytes + wy_w_bytes
+                       + splitk_o_bytes + splitk_ml_bytes;
 
     DeviceBuffer fresh;
     const orbiq_status_t st = fresh.allocate(*driver_, total);
@@ -264,14 +305,20 @@ orbiq_status_t CudaOpsDispatcher::ensure_scratch(
     ws_q_dim_    = nq;
 
     DevicePtr cur = workspace_.ptr();
-    d_qkv_conv_ = cur; cur += conv_bytes;
-    d_q_hat_    = cur; cur += v_bytes;
-    d_k_hat_    = cur; cur += v_bytes;
-    d_v_hat_    = cur; cur += v_bytes;
-    d_y_tmp_    = cur; cur += v_bytes;
-    d_g_log_    = cur; cur += ab_bytes;
-    d_beta_     = cur; cur += ab_bytes;
-    d_q_rot_    = cur;
+    d_qkv_conv_  = cur; cur += conv_bytes;
+    d_q_hat_     = cur; cur += v_bytes;
+    d_k_hat_     = cur; cur += v_bytes;
+    d_v_hat_     = cur; cur += v_bytes;
+    d_y_tmp_     = cur; cur += v_bytes;
+    d_g_log_     = cur; cur += ab_bytes;
+    d_beta_      = cur; cur += ab_bytes;
+    d_q_rot_     = cur; cur += q_bytes;
+    d_wy_G_      = cur; cur += wy_g_bytes;
+    d_wy_T_      = cur; cur += wy_tm_bytes;
+    d_wy_M_      = cur; cur += wy_tm_bytes;
+    d_wy_W_      = cur; cur += wy_w_bytes;
+    d_splitk_o_  = cur; cur += splitk_o_bytes;
+    d_splitk_ml_ = cur;
     if (on_scratch_realloc_) on_scratch_realloc_();
     return ORBIQ_OK;
 }
@@ -482,7 +529,7 @@ orbiq_status_t CudaOpsDispatcher::deltanet_step(
         &batch, &nk, &nv, &dh, &eps
     };
     return driver_->launch_kernel(fn_gdn_step_fused_, cfg.n_v, batch, 1u,
-                                  128u, 1u, 1u, 0u, stream, a_step);
+                                  512u, 1u, 1u, 0u, stream, a_step);
 }
 
 orbiq_status_t CudaOpsDispatcher::deltanet_prefill_chunked(
@@ -542,10 +589,22 @@ orbiq_status_t CudaOpsDispatcher::deltanet_prefill_chunked(
                                     32u, 1u, 1u, 0u, stream, a_prep);
         if (st != ORBIQ_OK) return st;
 
-        DevicePtr yt = d_y_tmp_;
-        void* a_wy[10] = { &ssm_state, &qh, &kh, &vh, &gl, &bt, &yt, &chunk, &nv, &dh };
-        st = driver_->launch_kernel(fn_gdn_chunk64_wy_, cfg.n_v, n_tiles, 1u,
-                                    128u, 1u, 1u, 0u, stream, a_wy);
+        DevicePtr yt  = d_y_tmp_;
+        DevicePtr wg  = d_wy_G_;
+        DevicePtr wt  = d_wy_T_;
+        DevicePtr wm  = d_wy_M_;
+        DevicePtr ww  = d_wy_W_;
+        uint32_t  t0z = 0u;
+        void* a_wy_prep[12] = { &qh, &kh, &gl, &bt, &wg, &wt, &wm, &ww, &t0z, &chunk, &nv, &dh };
+        st = driver_->launch_kernel(fn_gdn_chunk64_wy_prep_, cfg.n_v, 1u, 1u,
+                                    128u, 1u, 1u, 0u, stream, a_wy_prep);
+        if (st != ORBIQ_OK) return st;
+
+        void* a_wy_apply[14] = {
+            &ssm_state, &qh, &kh, &vh, &bt, &wg, &wt, &wm, &ww, &yt, &t0z, &chunk, &nv, &dh
+        };
+        st = driver_->launch_kernel(fn_gdn_chunk64_wy_apply_, cfg.n_v, n_tiles, 1u,
+                                    128u, 1u, 1u, 0u, stream, a_wy_apply);
         if (st != ORBIQ_OK) return st;
 
         void* a_gn[9] = { &yt, &z_c, &norm_w, &nw32, &out_c, &chunk, &nv, &dh, &eps };
@@ -610,6 +669,28 @@ orbiq_status_t CudaOpsDispatcher::paged_gqa_decode(
     if (st != ORBIQ_OK) return st;
 
     float attn_scale = 1.0f / std::sqrt(static_cast<float>(cfg.head_dim));
+    const uint32_t n_splits = (batch == 1u) ? kAttnDecodeSplits
+                            : ((batch == 2u) ? 4u : ((batch <= 4u) ? 2u : 1u));
+    if (n_splits > 1u) {
+        uint32_t  ns  = n_splits;
+        DevicePtr po  = d_splitk_o_;
+        DevicePtr pml = d_splitk_ml_;
+        void* a_sk[14] = {
+            &q_rot, &kv_pages, &block_table, &seq_lens, &po, &pml,
+            &batch, &ns, &max_pages_per_seq, &page_size, &n_q, &n_kv, &head_dim, &attn_scale
+        };
+        st = driver_->launch_kernel(fn_attn_paged_dec_splitk_, cfg.n_q, n_splits, batch,
+                                    256u, 1u, 1u, 0u, stream, a_sk);
+        if (st != ORBIQ_OK) return st;
+
+        void* a_red[10] = {
+            &po, &pml, &q_and_gate, &out,
+            &batch, &ns, &n_q, &head_dim, &q_stride, &gmode
+        };
+        return driver_->launch_kernel(fn_attn_paged_dec_reduce_, cfg.n_q, batch, 1u,
+                                      256u, 1u, 1u, 0u, stream, a_red);
+    }
+
     void* a_dec[15] = {
         &q_rot, &q_and_gate, &kv_pages, &block_table, &seq_lens, &out,
         &batch, &max_pages_per_seq, &page_size, &n_q, &n_kv, &head_dim,
