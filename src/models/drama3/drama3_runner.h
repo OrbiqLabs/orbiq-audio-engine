@@ -18,14 +18,20 @@
 #include "runtime/kv_gdn_pool.h"
 #include "runtime/memory_planner.h"
 #include "runtime/pinned_dma.h"
+#include "runtime/ref_prefix_cache.h"
 #include "runtime/scheduler.h"
 #include "tokenizer/bpe_tokenizer.h"
 #include "tokenizer/drama3_prompt.h"
 
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace orbiq::models {
@@ -53,11 +59,11 @@ public:
     ) override;
 
     void close() noexcept override;
-    bool is_loaded() const noexcept override { return loaded_; }
+    bool is_loaded() const noexcept override { return loaded_.load(std::memory_order_acquire); }
 
     ModelCapabilities  capabilities() const noexcept override;
     orbiq_model_info_t model_info() const noexcept override;
-    orbiq_telemetry_t  last_telemetry() const noexcept override { return last_telemetry_; }
+    orbiq_telemetry_t  last_telemetry() const noexcept override;
 
     orbiq_status_t verify_weights(
         bool         full_sha256,
@@ -68,6 +74,15 @@ public:
         const TtsRequest&    req,
         orbiq_pcm_callback_t pcm_cb,
         void*                user_data,
+        orbiq_telemetry_t*   out_telemetry,
+        std::string*         err_out = nullptr
+    ) override;
+
+    orbiq_status_t synthesize_tts_cancellable(
+        const TtsRequest&    req,
+        orbiq_pcm_callback_t pcm_cb,
+        void*                user_data,
+        std::atomic<bool>*   cancel_flag,
         orbiq_telemetry_t*   out_telemetry,
         std::string*         err_out = nullptr
     ) override;
@@ -84,9 +99,14 @@ public:
     const drama3::Drama3Config&     config() const noexcept { return cfg_; }
     const runtime::TierPlan&        tier_plan() const noexcept { return plan_; }
     const runtime::ExpertLruCache&  expert_cache() const noexcept { return expert_cache_; }
+    const runtime::KvGdnPool&       kv_pool() const noexcept { return kv_pool_; }
+    const runtime::RefPrefixCache&  ref_prefix_cache() const noexcept { return ref_prefix_cache_; }
+    runtime::SchedulerStats         scheduler_stats() const noexcept { return scheduler_.stats(); }
     const tokenizer::BpeTokenizer&  tokenizer() const noexcept { return tokenizer_; }
-    uint64_t                        peak_vram_bytes() const noexcept { return peak_vram_bytes_; }
-    uint64_t                        vram_used_bytes() const noexcept { return vram_used_bytes_; }
+    uint64_t                        peak_vram_bytes() const noexcept { return peak_vram_bytes_.load(std::memory_order_acquire); }
+    uint64_t                        vram_used_bytes() const noexcept { return vram_used_bytes_.load(std::memory_order_acquire); }
+    uint32_t                        max_observed_batch_size() const noexcept { return max_observed_batch_size_.load(std::memory_order_acquire); }
+    uint64_t                        batched_decode_steps() const noexcept { return batched_decode_steps_.load(std::memory_order_acquire); }
 
     // Evaluates next-token semantic+EOS logits (`[4097]`) over a prompt token sequence.
     // Supports `force_sequential = true` (chunk=1) vs `false` (batched chunk=32) for prefill parity testing.
@@ -136,13 +156,54 @@ private:
         std::string                             bytes_sha256;
         size_t                                  bytes_len        = 0u;
         std::string                             ref_text;
+        runtime::RefPrefixCacheKey              cache_key{};
+        runtime::RefPrefixCacheEntry            cached_entry{};
         std::vector<tokenizer::Drama3Reference> refs;
     };
+
+    struct BatchJob;
+
+    orbiq_status_t build_ref_cache_key(
+        const orbiq_tts_params_t& params,
+        ResolvedRefContext&       out,
+        std::string*              err_out
+    );
 
     orbiq_status_t resolve_tts_reference(
         const orbiq_tts_params_t& params,
         ResolvedRefContext&       out,
         std::string*              err_out
+    );
+
+    orbiq_status_t encode_reference_pcm_direct(
+        std::span<const float> pcm_44k1_mono,
+        std::vector<int32_t>&  out_codes_tx10,
+        uint32_t&              out_frames,
+        std::string*           err_out
+    );
+
+    orbiq_status_t eval_next_semantic_logits_direct(
+        std::span<const int32_t> token_ids,
+        bool                     force_sequential,
+        std::vector<float>&      out_logits,
+        std::string*             err_out,
+        uint32_t                 max_layers
+    );
+
+    orbiq_status_t bridge_mtp_after_prefix(
+        drama3::Drama3ExecContext&          ctx,
+        uint32_t                            slot_idx,
+        const tokenizer::Drama3PromptMatrix& pm,
+        cuda::StreamHandle                  stream,
+        std::string*                        err_out
+    );
+
+    void capture_ref_prefix_snapshot(
+        uint32_t                       slot_idx,
+        uint32_t                       prefix_rows,
+        const ResolvedRefContext&      base_ref_ctx,
+        const tokenizer::Drama3Reference& ref0,
+        cuda::StreamHandle             stream
     );
 
     orbiq_status_t synthesize_tts_single_pass(
@@ -154,6 +215,7 @@ private:
         std::vector<float>*                        out_pcm,
         orbiq_pcm_callback_t                       pcm_cb,
         void*                                      user_data,
+        std::atomic<bool>*                         cancel_flag,
         orbiq_telemetry_t*                         out_telemetry,
         drama3::DecodeGuard*                       guard_opt,
         std::string*                               err_out
@@ -164,32 +226,24 @@ private:
         std::vector<int32_t>* out_codes_tx10,
         orbiq_pcm_callback_t  pcm_cb,
         void*                 user_data,
+        std::atomic<bool>*    cancel_flag,
         orbiq_telemetry_t*    out_telemetry,
         std::string*          err_out
     );
 
-    struct RefPrefixCache {
-        bool                        valid         = false;
-        bool                        using_bytes   = false;
-        std::string                 wav_path;
-        uint64_t                    wav_file_size = 0ULL;
-        int64_t                     wav_mtime_ns  = 0LL;
-        std::string                 bytes_sha256;
-        size_t                      bytes_len     = 0u;
-        std::string                 ref_text;
-        tokenizer::Drama3Reference  encoded_ref;
-        uint32_t                    prefix_rows   = 0u;
-        runtime::SlotStateSnapshot  snapshot;
-        std::vector<float>          last_prefix_h_final;
-    };
+    orbiq_status_t submit_batch_job(std::shared_ptr<BatchJob> job);
+    void           batch_worker_loop() noexcept;
+    void           stop_batch_worker() noexcept;
 
     drama3::Drama3ExecContext make_exec_ctx() noexcept;
     void track_vram_peak() noexcept;
+    void record_last_telemetry(const orbiq_telemetry_t& tel) noexcept;
     orbiq_status_t bulk_promote_hot_experts(cuda::StreamHandle stream, uint32_t max_swaps, std::string* err_out);
     orbiq_status_t process_step_topk_and_promote(
-        cuda::StreamHandle stream, drama3::Drama3ProfileStats* prof, uint32_t* out_promoted, std::string* err_out);
+        cuda::StreamHandle stream, uint32_t batch_lanes,
+        drama3::Drama3ProfileStats* prof, uint32_t* out_promoted, std::string* err_out);
 
-    bool                         loaded_ = false;
+    std::atomic<bool>            loaded_{false};
     bool                         uva_zero_sync_mode_ = false;
     std::vector<uint32_t>        expert_freq_;
     std::vector<MissCand>        scratch_misses_;
@@ -218,23 +272,33 @@ private:
     runtime::ContinuousBatchScheduler scheduler_;
 
     audio::CausalDacCodec        dac_codec_;
-    std::unique_ptr<audio::IAudioStreamState> dac_state_;
+    std::vector<std::unique_ptr<audio::IAudioStreamState>> dac_states_;
     bool                         has_dac_         = false;
     uint32_t                     dac_chunk_frames_ = 16u;
     cuda::DeviceBuffer           d_dac_codes_;
     cuda::DeviceBuffer           d_dac_pcm_;
     cuda::PinnedBuffer           h_dac_pcm_;
+    cuda::DeviceBuffer           d_slot_last_h_final_;
 
     cuda::CudaStream             compute_stream_;
     cuda::CudaStream             dac_stream_;
     cuda::CudaEvent              dac_done_ev_;
 
-    RefPrefixCache               ref_prefix_cache_;
+    runtime::RefPrefixCache      ref_prefix_cache_;
 
-    uint64_t                     vram_free_at_open_  = 0ULL;
-    uint64_t                     vram_total_at_open_ = 0ULL;
-    uint64_t                     vram_used_bytes_    = 0ULL;
-    uint64_t                     peak_vram_bytes_    = 0ULL;
+    std::mutex                   batch_mu_;
+    std::condition_variable      batch_cv_;
+    std::deque<std::shared_ptr<BatchJob>> batch_queue_;
+    bool                         batch_stop_ = false;
+    std::thread                  batch_worker_thread_;
+
+    std::atomic<uint64_t>        vram_free_at_open_{0ULL};
+    std::atomic<uint64_t>        vram_total_at_open_{0ULL};
+    std::atomic<uint64_t>        vram_used_bytes_{0ULL};
+    std::atomic<uint64_t>        peak_vram_bytes_{0ULL};
+    std::atomic<uint32_t>        max_observed_batch_size_{0u};
+    std::atomic<uint64_t>        batched_decode_steps_{0ULL};
+    mutable std::mutex           telemetry_mu_;
     orbiq_telemetry_t            last_telemetry_{};
 };
 

@@ -1,17 +1,22 @@
+#include "core/wav_io.h"
 #include "models/drama3/drama3_runner.h"
 #include "tests/common/test_env.h"
 #include "tests/common/test_harness.h"
 #include "tokenizer/drama3_prompt.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -478,6 +483,297 @@ ORBIQ_TEST(Drama3RunnerE2E, Uint6VsQ4DriftAndDisableUvaFallback) {
         EXPECT_LE(tel.peak_vram_bytes, kTierHMaxVramBytes);
         r.close();
     }
+}
+
+ORBIQ_TEST(Drama3RunnerE2E, ContinuousBatchingB2ParityCancelAndMultiVoiceLru) {
+    const auto env = orbiq::test::resolve_test_env();
+    const std::string omoe_path = orbiq::test::resolve_omoe_path(env);
+    if (omoe_path.empty()) {
+        TEST_SKIP("ORBIQ_TEST_MODEL_DIR not set or .omoe not found");
+    }
+    const std::string ref_wav_path = orbiq::test::resolve_sample_file(env, "user_vi_ref.wav");
+    if (ref_wav_path.empty()) {
+        TEST_SKIP("ORBIQ_TEST_SAMPLES_DIR not set or user_vi_ref.wav missing");
+    }
+    const std::string bundle_spec = make_bundle_spec(env);
+
+    orbiq_open_options_t opts{};
+    init_open_opts(opts);
+    opts.max_batch_size = 2u;
+
+    Drama3Runner r;
+    std::string err;
+    REQUIRE_EQ(r.load(bundle_spec, opts, &err), ORBIQ_OK);
+    REQUIRE_TRUE(r.is_loaded());
+
+    const ModelCapabilities caps = r.capabilities();
+    EXPECT_TRUE(caps.supports_tts);
+    EXPECT_TRUE(caps.supports_voice_cloning);
+    EXPECT_TRUE(caps.supports_concurrent_tts);
+    EXPECT_EQ(caps.max_concurrent_requests, 2u);
+    EXPECT_EQ(r.tier_plan().max_batch_size, 2u);
+    EXPECT_LE(r.peak_vram_bytes(), kTierHMaxVramBytes);
+
+    const uint32_t total_pages = r.kv_pool().total_kv_pages();
+    EXPECT_EQ(r.kv_pool().free_kv_pages(), total_pages);
+
+    // 1. Baseline solo reqA (temp=0, seed=42, max_audio_frames=16)
+    TtsRequest reqA{};
+    reqA.text_utf8 = "Hello from concurrent batching slot A.";
+    init_tts_params(reqA.params);
+    reqA.params.temperature        = 0.0f;
+    reqA.params.top_p              = 1.0f;
+    reqA.params.top_k              = 0u;
+    reqA.params.repetition_penalty = 1.0f;
+    reqA.params.max_audio_frames   = 16u;
+    reqA.params.seed               = 42ULL;
+
+    std::vector<int32_t> codes_b1;
+    PcmCollector pcm_solo{};
+    orbiq_telemetry_t tel_solo{};
+    REQUIRE_EQ(r.synthesize_tts_with_codes(reqA, codes_b1, collect_pcm_cb, &pcm_solo, &tel_solo, &err), ORBIQ_OK);
+    double rms_solo = 0.0;
+    float  peak_solo = 0.0f;
+    REQUIRE_TRUE(compute_pcm_stats(pcm_solo.samples, rms_solo, peak_solo));
+    EXPECT_GT(rms_solo, 0.005);
+    EXPECT_LE(peak_solo, 1.0f);
+    EXPECT_EQ(r.kv_pool().free_kv_pages(), total_pages);
+
+    const uint64_t vram_baseline = r.vram_used_bytes();
+
+    // 2. Concurrent B=2: reqA (temp=0, seed=42, 16 frames) + reqB (temp=0.7, seed=101, 20 frames)
+    {
+        TtsRequest reqB{};
+        reqB.text_utf8 = "Xin chào Việt Nam, luồng thứ hai đang chạy song song.";
+        init_tts_params(reqB.params);
+        reqB.params.temperature        = 0.7f;
+        reqB.params.top_p              = 0.8f;
+        reqB.params.top_k              = 30u;
+        reqB.params.repetition_penalty = 1.05f;
+        reqB.params.max_audio_frames   = 20u;
+        reqB.params.seed               = 101ULL;
+
+        std::vector<int32_t> codes_A_b2, codes_B_b2;
+        PcmCollector pcmA{}, pcmB{};
+        orbiq_telemetry_t telA{}, telB{};
+        std::string errA, errB;
+        orbiq_status_t stA = ORBIQ_ERR_INTERNAL, stB = ORBIQ_ERR_INTERNAL;
+
+        std::mutex start_mu;
+        std::condition_variable start_cv;
+        int ready_threads = 0;
+        bool go = false;
+        auto wait_barrier = [&]() {
+            std::unique_lock<std::mutex> lk(start_mu);
+            ++ready_threads;
+            if (ready_threads == 2) start_cv.notify_all();
+            start_cv.wait(lk, [&]() { return go; });
+        };
+
+        std::thread thA([&]() {
+            wait_barrier();
+            stA = r.synthesize_tts_with_codes(reqA, codes_A_b2, collect_pcm_cb, &pcmA, &telA, &errA);
+        });
+        std::thread thB([&]() {
+            wait_barrier();
+            stB = r.synthesize_tts_with_codes(reqB, codes_B_b2, collect_pcm_cb, &pcmB, &telB, &errB);
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(start_mu);
+            start_cv.wait(lk, [&]() { return ready_threads == 2; });
+            go = true;
+        }
+        start_cv.notify_all();
+        thA.join();
+        thB.join();
+
+        REQUIRE_EQ(stA, ORBIQ_OK);
+        REQUIRE_EQ(stB, ORBIQ_OK);
+
+        double rmsA = 0.0, rmsB = 0.0;
+        float  peakA = 0.0f, peakB = 0.0f;
+        REQUIRE_TRUE(compute_pcm_stats(pcmA.samples, rmsA, peakA));
+        REQUIRE_TRUE(compute_pcm_stats(pcmB.samples, rmsB, peakB));
+        EXPECT_GT(rmsA, 0.005);
+        EXPECT_LE(peakA, 1.0f);
+        EXPECT_GT(rmsB, 0.005);
+        EXPECT_LE(peakB, 1.0f);
+
+        EXPECT_GE(r.max_observed_batch_size(), 2u);
+        EXPECT_GT(r.batched_decode_steps(), 0ULL);
+        EXPECT_NE(codes_A_b2, codes_B_b2);
+
+        const uint32_t n_cb = r.config().mtp.num_codebooks;
+        const size_t min_frames = std::min(codes_b1.size(), codes_A_b2.size()) / n_cb;
+        REQUIRE_GT(min_frames, 0u);
+        size_t c0_matches = 0u;
+        size_t full_code_matches = 0u;
+        for (size_t fi = 0u; fi < min_frames; ++fi) {
+            if (codes_b1[fi * n_cb] == codes_A_b2[fi * n_cb]) ++c0_matches;
+            for (uint32_t cb = 0u; cb < n_cb; ++cb) {
+                if (codes_b1[fi * n_cb + cb] == codes_A_b2[fi * n_cb + cb]) ++full_code_matches;
+            }
+        }
+        const double c0_ratio = static_cast<double>(c0_matches) / static_cast<double>(min_frames);
+        std::printf("[B=2 concurrent] max_b=%u batched_steps=%llu framesA=%zu framesB=%zu "
+                    "c0_match=%zu/%zu (%.1f%%) full_codes=%zu/%zu rmsA=%.4f rmsB=%.4f peak_vram=%.2f MiB\n",
+                    r.max_observed_batch_size(),
+                    static_cast<unsigned long long>(r.batched_decode_steps()),
+                    codes_A_b2.size() / n_cb, codes_B_b2.size() / n_cb,
+                    c0_matches, min_frames, 100.0 * c0_ratio,
+                    full_code_matches, min_frames * n_cb, rmsA, rmsB,
+                    static_cast<double>(r.peak_vram_bytes()) / static_cast<double>(kMiB));
+        EXPECT_EQ(codes_A_b2[0], codes_b1[0]);
+        EXPECT_EQ(r.kv_pool().free_kv_pages(), total_pages);
+        EXPECT_EQ(r.vram_used_bytes(), vram_baseline);
+        EXPECT_LE(r.peak_vram_bytes(), kTierHMaxVramBytes);
+    }
+
+    // 3. Mid-batch per-slot cancellation isolation (reqC cancels on chunk 1, reqD finishes 24 frames cleanly)
+    {
+        TtsRequest reqC{};
+        reqC.text_utf8 = "This cancelled slot produces at least sixteen frames and cancels on chunk one cleanly.";
+        init_tts_params(reqC.params);
+        reqC.params.temperature      = 0.5f;
+        reqC.params.top_k            = 30u;
+        reqC.params.top_p            = 0.8f;
+        reqC.params.max_audio_frames = 48u;
+        reqC.params.seed             = 77ULL;
+
+        TtsRequest reqD{};
+        reqD.text_utf8 = "Surviving request D continues generating clean speech while sibling cancels.";
+        init_tts_params(reqD.params);
+        reqD.params.temperature      = 0.5f;
+        reqD.params.top_k            = 30u;
+        reqD.params.top_p            = 0.8f;
+        reqD.params.max_audio_frames = 24u;
+        reqD.params.seed             = 88ULL;
+
+        PcmCollector pcmC{}, pcmD{};
+        pcmC.cancel_after_first = true;
+        orbiq_telemetry_t telC{}, telD{};
+        std::string errC, errD;
+        orbiq_status_t stC = ORBIQ_OK, stD = ORBIQ_ERR_INTERNAL;
+
+        std::mutex start_mu;
+        std::condition_variable start_cv;
+        int ready_threads = 0;
+        bool go = false;
+        auto wait_barrier = [&]() {
+            std::unique_lock<std::mutex> lk(start_mu);
+            ++ready_threads;
+            if (ready_threads == 2) start_cv.notify_all();
+            start_cv.wait(lk, [&]() { return go; });
+        };
+
+        std::thread thC([&]() {
+            wait_barrier();
+            stC = r.synthesize_tts(reqC, collect_pcm_cb, &pcmC, &telC, &errC);
+        });
+        std::thread thD([&]() {
+            wait_barrier();
+            stD = r.synthesize_tts(reqD, collect_pcm_cb, &pcmD, &telD, &errD);
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(start_mu);
+            start_cv.wait(lk, [&]() { return ready_threads == 2; });
+            go = true;
+        }
+        start_cv.notify_all();
+        thC.join();
+        thD.join();
+
+        EXPECT_EQ(stC, ORBIQ_ERR_CANCELLED);
+        EXPECT_EQ(pcmC.callbacks, 1u);
+        REQUIRE_EQ(stD, ORBIQ_OK);
+        EXPECT_EQ(telD.generated_tokens, 24ULL);
+        double rmsD = 0.0;
+        float  peakD = 0.0f;
+        REQUIRE_TRUE(compute_pcm_stats(pcmD.samples, rmsD, peakD));
+        EXPECT_GT(rmsD, 0.005);
+        EXPECT_LE(peakD, 1.0f);
+
+        EXPECT_EQ(r.kv_pool().free_kv_pages(), total_pages);
+        EXPECT_EQ(r.vram_used_bytes(), vram_baseline);
+        EXPECT_LE(r.peak_vram_bytes(), kTierHMaxVramBytes);
+    }
+
+    // 4. Multi-voice LRU RefPrefixCache: Voice A -> Voice B (bytes) -> Voice A (warm hit!)
+    {
+        TtsRequest reqVA{};
+        reqVA.text_utf8 = "Xin chào Việt Nam, thử nghiệm bộ nhớ đệm nhiều giọng.";
+        init_tts_params(reqVA.params);
+        reqVA.params.temperature        = 0.0f;
+        reqVA.params.top_k              = 0u;
+        reqVA.params.top_p              = 1.0f;
+        reqVA.params.repetition_penalty = 1.0f;
+        reqVA.params.max_audio_frames   = 16u;
+        reqVA.params.seed               = 301ULL;
+        reqVA.params.reference_wav_path = ref_wav_path.c_str();
+        reqVA.params.reference_text     = "Xin chào.";
+
+        std::vector<int32_t> codes_vA_cold, codes_vB, codes_vA_warm;
+        PcmCollector pcm_vA_cold{}, pcm_vB{}, pcm_vA_warm{};
+        orbiq_telemetry_t tel_vA_cold{}, tel_vB{}, tel_vA_warm{};
+
+        REQUIRE_EQ(r.synthesize_tts_with_codes(reqVA, codes_vA_cold, collect_pcm_cb, &pcm_vA_cold, &tel_vA_cold, &err), ORBIQ_OK);
+        const uint64_t hits_before = r.ref_prefix_cache().hits();
+
+        // Build synthetic 2-second 44.1 kHz Voice B WAV in memory
+        std::vector<float> synth_pcm(44100u * 2u, 0.0f);
+        for (size_t i = 0u; i < synth_pcm.size(); ++i) {
+            const double t = static_cast<double>(i) / 44100.0;
+            synth_pcm[i] = static_cast<float>(
+                0.25 * std::sin(2.0 * 3.14159265358979323846 * 220.0 * t) +
+                0.12 * std::sin(2.0 * 3.14159265358979323846 * 440.0 * t));
+        }
+        std::vector<uint8_t> wav_b_bytes;
+        REQUIRE_EQ(orbiq::core::WavIo::encode_pcm16_bytes(synth_pcm, 44100u, wav_b_bytes, &err), ORBIQ_OK);
+
+        TtsRequest reqVB{};
+        reqVB.text_utf8 = "Testing synthetic second voice reference in LRU cache.";
+        init_tts_params(reqVB.params);
+        reqVB.params.temperature         = 0.5f;
+        reqVB.params.top_k               = 30u;
+        reqVB.params.top_p               = 0.8f;
+        reqVB.params.max_audio_frames    = 12u;
+        reqVB.params.seed                = 302ULL;
+        reqVB.params.reference_wav_bytes = wav_b_bytes.data();
+        reqVB.params.reference_wav_len   = wav_b_bytes.size();
+        reqVB.params.reference_text      = "Synthetic voice B sample.";
+
+        REQUIRE_EQ(r.synthesize_tts_with_codes(reqVB, codes_vB, collect_pcm_cb, &pcm_vB, &tel_vB, &err), ORBIQ_OK);
+        double rms_vB = 0.0;
+        float  peak_vB = 0.0f;
+        REQUIRE_TRUE(compute_pcm_stats(pcm_vB.samples, rms_vB, peak_vB));
+        EXPECT_GT(rms_vB, 0.005);
+
+        REQUIRE_EQ(r.synthesize_tts_with_codes(reqVA, codes_vA_warm, collect_pcm_cb, &pcm_vA_warm, &tel_vA_warm, &err), ORBIQ_OK);
+        REQUIRE_EQ(pcm_vA_warm.samples.size(), pcm_vA_cold.samples.size());
+        float max_diff = 0.0f;
+        for (size_t i = 0u; i < pcm_vA_cold.samples.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(pcm_vA_cold.samples[i] - pcm_vA_warm.samples[i]));
+        }
+
+        std::printf("[MultiVoice LRU] entries=%zu hits=%llu cold=%.2fms warm=%.2fms pcm_diff=%.3e\n",
+                    r.ref_prefix_cache().size(),
+                    static_cast<unsigned long long>(r.ref_prefix_cache().hits()),
+                    tel_vA_cold.prefill_ms, tel_vA_warm.prefill_ms, max_diff);
+        EXPECT_GE(r.ref_prefix_cache().size(), 2u);
+        EXPECT_GT(r.ref_prefix_cache().hits(), hits_before);
+        EXPECT_LT(tel_vA_warm.prefill_ms, 0.4 * tel_vA_cold.prefill_ms);
+        EXPECT_EQ(codes_vA_warm, codes_vA_cold);
+        EXPECT_LE(max_diff, 1e-4f);
+
+        EXPECT_EQ(r.kv_pool().free_kv_pages(), total_pages);
+        EXPECT_EQ(r.vram_used_bytes(), vram_baseline);
+        EXPECT_LE(r.peak_vram_bytes(), kTierHMaxVramBytes);
+    }
+
+    r.close();
+    EXPECT_FALSE(r.is_loaded());
 }
 
 ORBIQ_TEST_MAIN("test_drama3_runner")
