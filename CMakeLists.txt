@@ -75,6 +75,7 @@ target_compile_options(orbiq_format PRIVATE ${ORBIQ_CXX_FLAGS})
 add_library(orbiq_tokenizer STATIC
     src/tokenizer/bpe_tokenizer.cpp
     src/tokenizer/drama3_prompt.cpp
+    src/tokenizer/text_chunker.cpp
 )
 target_link_libraries(orbiq_tokenizer PUBLIC orbiq_core)
 target_compile_options(orbiq_tokenizer PRIVATE ${ORBIQ_CXX_FLAGS})
@@ -179,6 +180,8 @@ add_library(orbiq_drama3 STATIC
     src/models/drama3/drama3_loader.cpp
     src/models/drama3/drama3_prefill.cpp
     src/models/drama3/drama3_mtp.cpp
+    src/models/drama3/drama3_decode_guard.cpp
+    src/models/drama3/drama3_longform.cpp
     src/models/drama3/drama3_runner.cpp
 )
 target_link_libraries(orbiq_drama3 PUBLIC
@@ -339,6 +342,18 @@ if(ORBIQ_BUILD_TESTS)
     target_link_options(test_http_server_unit PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
     add_test(NAME test_http_server_unit COMMAND test_http_server_unit --strict-no-skip)
     set_tests_properties(test_http_server_unit PROPERTIES LABELS "cpu")
+
+    add_executable(test_longform_and_guards tests/test_longform_and_guards.cpp)
+    target_link_libraries(test_longform_and_guards PRIVATE orbiq_test_fixtures orbiq_drama3 orbiq_tokenizer orbiq_core)
+    if(WIN32)
+        target_link_libraries(test_longform_and_guards PRIVATE psapi)
+    elseif(UNIX AND NOT APPLE)
+        target_link_libraries(test_longform_and_guards PRIVATE ${CMAKE_DL_LIBS} pthread)
+    endif()
+    target_compile_options(test_longform_and_guards PRIVATE ${ORBIQ_CXX_FLAGS})
+    target_link_options(test_longform_and_guards PRIVATE ${ORBIQ_INSTR_LINK_FLAGS})
+    add_test(NAME test_longform_and_guards COMMAND test_longform_and_guards --strict-no-skip)
+    set_tests_properties(test_longform_and_guards PROPERTIES LABELS "cpu")
 
     # Tier 2: GPU Synthetic Tests (`ctest -L gpu -j1`)
     add_executable(test_cuda_rht tests/test_cuda_rht.cpp)
