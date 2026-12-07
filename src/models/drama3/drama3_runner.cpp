@@ -2,16 +2,21 @@
 
 #include "core/sha256.h"
 #include "core/wav_io.h"
+#include "models/drama3/drama3_decode_guard.h"
+#include "models/drama3/drama3_longform.h"
 #include "models/drama3/drama3_mtp.h"
+#include "tokenizer/text_chunker.h"
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -828,6 +833,89 @@ orbiq_status_t Drama3Runner::synthesize_tts_with_codes(
     return synthesize_tts_impl(req, &out_codes_tx10, pcm_cb, user_data, out_telemetry, err_out);
 }
 
+orbiq_status_t Drama3Runner::resolve_tts_reference(
+    const orbiq_tts_params_t& params,
+    ResolvedRefContext&       out,
+    std::string*              err_out
+) {
+    out = ResolvedRefContext{};
+    const bool has_ref_bytes = (params.reference_wav_bytes != nullptr && params.reference_wav_len > 0u);
+    const bool has_ref_path  = (!has_ref_bytes && params.reference_wav_path != nullptr && params.reference_wav_path[0] != '\0');
+    out.has_any_ref          = has_ref_bytes || has_ref_path;
+    if (!out.has_any_ref) return ORBIQ_OK;
+
+    if (!has_dac_ || !codec_zip_.is_open()) {
+        set_err(err_out, "Drama3Runner: voice-cloning requires codec.pth");
+        return ORBIQ_ERR_UNSUPPORTED;
+    }
+
+    out.using_bytes = has_ref_bytes;
+    out.ref_text = (params.reference_text != nullptr && params.reference_text[0] != '\0')
+        ? std::string(params.reference_text)
+        : std::string();
+    const bool prefix_cache_on = (opts_.disable_prefix_cache == 0u);
+
+    if (has_ref_bytes) {
+        const std::span<const uint8_t> wav_span(params.reference_wav_bytes, params.reference_wav_len);
+        out.bytes_len    = params.reference_wav_len;
+        out.bytes_sha256 = core::Sha256::hex(wav_span);
+        if (prefix_cache_on && ref_prefix_cache_.valid && ref_prefix_cache_.using_bytes &&
+            ref_prefix_cache_.bytes_len == out.bytes_len &&
+            ref_prefix_cache_.bytes_sha256 == out.bytes_sha256 &&
+            ref_prefix_cache_.ref_text == out.ref_text &&
+            ref_prefix_cache_.encoded_ref.n_frames > 0u) {
+            out.refs.push_back(ref_prefix_cache_.encoded_ref);
+            out.prefix_cache_hit = true;
+        } else {
+            std::vector<float> ref_pcm;
+            orbiq_status_t ws_st = core::WavIo::read_mono_44k1(wav_span, ref_pcm, nullptr, err_out);
+            if (ws_st != ORBIQ_OK) return ws_st;
+            core::WavIo::preprocess_voice_reference(ref_pcm);
+            tokenizer::Drama3Reference r{};
+            r.text        = out.ref_text;
+            r.n_codebooks = cfg_.mtp.num_codebooks;
+            ws_st = encode_reference_pcm(ref_pcm, r.codes_row_major, r.n_frames, err_out);
+            if (ws_st != ORBIQ_OK) return ws_st;
+            if (r.n_frames > 0u) out.refs.push_back(std::move(r));
+        }
+    } else {
+        out.wav_path = std::string(params.reference_wav_path);
+        std::error_code ec;
+        const fs::path ref_fs_path = utf8_path(out.wav_path);
+        const auto sz = fs::file_size(ref_fs_path, ec);
+        if (ec) {
+            set_err(err_out, "Drama3Runner: reference WAV not found: " + out.wav_path);
+            return ORBIQ_ERR_IO;
+        }
+        out.file_size = static_cast<uint64_t>(sz);
+        const auto mt = fs::last_write_time(ref_fs_path, ec);
+        if (!ec) out.mtime_ns = static_cast<int64_t>(mt.time_since_epoch().count());
+
+        if (prefix_cache_on && ref_prefix_cache_.valid && !ref_prefix_cache_.using_bytes &&
+            ref_prefix_cache_.wav_path == out.wav_path &&
+            ref_prefix_cache_.wav_file_size == out.file_size &&
+            ref_prefix_cache_.wav_mtime_ns == out.mtime_ns &&
+            ref_prefix_cache_.ref_text == out.ref_text &&
+            ref_prefix_cache_.encoded_ref.n_frames > 0u) {
+            out.refs.push_back(ref_prefix_cache_.encoded_ref);
+            out.prefix_cache_hit = true;
+        } else {
+            std::vector<float> ref_pcm;
+            orbiq_status_t ws_st = core::WavIo::read_mono_44k1(out.wav_path, ref_pcm, nullptr, err_out);
+            if (ws_st != ORBIQ_OK) return ws_st;
+            core::WavIo::preprocess_voice_reference(ref_pcm);
+            tokenizer::Drama3Reference r{};
+            r.text        = out.ref_text;
+            r.n_codebooks = cfg_.mtp.num_codebooks;
+            ws_st = encode_reference_pcm(ref_pcm, r.codes_row_major, r.n_frames, err_out);
+            if (ws_st != ORBIQ_OK) return ws_st;
+            if (r.n_frames > 0u) out.refs.push_back(std::move(r));
+        }
+    }
+
+    return ORBIQ_OK;
+}
+
 orbiq_status_t Drama3Runner::synthesize_tts_impl(
     const TtsRequest&     req,
     std::vector<int32_t>* out_codes_tx10,
@@ -863,90 +951,110 @@ orbiq_status_t Drama3Runner::synthesize_tts_impl(
         return cst;
     }
 
-    const auto t_start = std::chrono::steady_clock::now();
+    ResolvedRefContext ref_ctx{};
+    const orbiq_status_t ref_st = resolve_tts_reference(params, ref_ctx, err_out);
+    if (ref_st != ORBIQ_OK) return ref_st;
 
-    // 1. Resolve optional voice-cloning reference WAV + check RefPrefixCache
-    const bool has_ref_bytes = (params.reference_wav_bytes != nullptr && params.reference_wav_len > 0u);
-    const bool has_ref_path  = (!has_ref_bytes && params.reference_wav_path != nullptr && params.reference_wav_path[0] != '\0');
-    const bool has_any_ref   = has_ref_bytes || has_ref_path;
-    const std::string ref_txt_str = (params.reference_text != nullptr && params.reference_text[0] != '\0')
-        ? std::string(params.reference_text)
-        : std::string();
+    const bool deterministic_or_short_cap =
+        (params.temperature == 0.0f) ||
+        (params.max_audio_frames > 0u && params.max_audio_frames <= 32u);
 
-    std::vector<tokenizer::Drama3Reference> refs;
-    std::string ref_wav_str = has_ref_path ? std::string(params.reference_wav_path) : std::string();
-    uint64_t    ref_fsize   = 0ULL;
-    int64_t     ref_mtime   = 0LL;
-    std::string ref_sha256;
-    bool        prefix_cache_hit = false;
-    const bool  prefix_cache_on  = (opts_.disable_prefix_cache == 0u);
+    if (!deterministic_or_short_cap) {
+        tokenizer::ChunkerConfig ccfg{};
+        const std::vector<tokenizer::TextChunk> chunks =
+            tokenizer::TextChunker::chunk(req.text_utf8, ccfg, &tokenizer_);
+        if (chunks.size() >= 2u) {
+            drama3::LongFormConfig lf_cfg{};
+            lf_cfg.chunker       = ccfg;
+            lf_cfg.sample_rate   = audio::DacDecoder::kSampleRate;
+            lf_cfg.hop_length    = audio::DacDecoder::kHopLength;
+            lf_cfg.num_codebooks = cfg_.mtp.num_codebooks;
+            lf_cfg.max_seq_len   = kv_pool_.config().max_seq_len;
 
-    if (has_any_ref) {
-        if (!has_dac_ || !codec_zip_.is_open()) {
-            set_err(err_out, "Drama3Runner: voice-cloning requires codec.pth");
-            return ORBIQ_ERR_UNSUPPORTED;
-        }
-        if (has_ref_bytes) {
-            const std::span<const uint8_t> wav_span(params.reference_wav_bytes, params.reference_wav_len);
-            ref_sha256 = core::Sha256::hex(wav_span);
-            if (prefix_cache_on && ref_prefix_cache_.valid && ref_prefix_cache_.using_bytes &&
-                ref_prefix_cache_.bytes_len == params.reference_wav_len &&
-                ref_prefix_cache_.bytes_sha256 == ref_sha256 &&
-                ref_prefix_cache_.ref_text == ref_txt_str &&
-                ref_prefix_cache_.encoded_ref.n_frames > 0u) {
-                refs.push_back(ref_prefix_cache_.encoded_ref);
-                prefix_cache_hit = true;
-            } else {
-                std::vector<float> ref_pcm;
-                orbiq_status_t ws_st = core::WavIo::read_mono_44k1(wav_span, ref_pcm, nullptr, err_out);
-                if (ws_st != ORBIQ_OK) return ws_st;
-                core::WavIo::preprocess_voice_reference(ref_pcm);
-                tokenizer::Drama3Reference r{};
-                r.text        = ref_txt_str;
-                r.n_codebooks = cfg_.mtp.num_codebooks;
-                ws_st = encode_reference_pcm(ref_pcm, r.codes_row_major, r.n_frames, err_out);
-                if (ws_st != ORBIQ_OK) return ws_st;
-                if (r.n_frames > 0u) refs.push_back(std::move(r));
-            }
-        } else {
-            std::error_code ec;
-            const fs::path ref_fs_path = utf8_path(ref_wav_str);
-            const auto sz = fs::file_size(ref_fs_path, ec);
-            if (ec) {
-                set_err(err_out, "Drama3Runner: reference WAV not found: " + ref_wav_str);
-                return ORBIQ_ERR_IO;
-            }
-            ref_fsize = static_cast<uint64_t>(sz);
-            const auto mt = fs::last_write_time(ref_fs_path, ec);
-            if (!ec) ref_mtime = static_cast<int64_t>(mt.time_since_epoch().count());
+            auto synth_fn = [&](
+                const tokenizer::TextChunk&                 chunk,
+                std::span<const tokenizer::Drama3Reference> chunk_refs,
+                const drama3::RetryParams&                  rp,
+                uint32_t                                    chunk_max_frames,
+                drama3::DecodeGuard&                        guard,
+                drama3::ChunkAttemptResult&                 out_att,
+                std::string*                                chunk_err
+            ) -> orbiq_status_t {
+                orbiq_tts_params_t cp = params;
+                cp.seed               = rp.seed;
+                cp.temperature        = rp.temperature;
+                cp.repetition_penalty = rp.repetition_penalty;
+                cp.max_audio_frames   = chunk_max_frames;
 
-            if (prefix_cache_on && ref_prefix_cache_.valid && !ref_prefix_cache_.using_bytes &&
-                ref_prefix_cache_.wav_path == ref_wav_str &&
-                ref_prefix_cache_.wav_file_size == ref_fsize &&
-                ref_prefix_cache_.wav_mtime_ns == ref_mtime &&
-                ref_prefix_cache_.ref_text == ref_txt_str &&
-                ref_prefix_cache_.encoded_ref.n_frames > 0u) {
-                refs.push_back(ref_prefix_cache_.encoded_ref);
-                prefix_cache_hit = true;
-            } else {
-                std::vector<float> ref_pcm;
-                orbiq_status_t ws_st = core::WavIo::read_mono_44k1(ref_wav_str, ref_pcm, nullptr, err_out);
-                if (ws_st != ORBIQ_OK) return ws_st;
-                core::WavIo::preprocess_voice_reference(ref_pcm);
-                tokenizer::Drama3Reference r{};
-                r.text        = ref_txt_str;
-                r.n_codebooks = cfg_.mtp.num_codebooks;
-                ws_st = encode_reference_pcm(ref_pcm, r.codes_row_major, r.n_frames, err_out);
-                if (ws_st != ORBIQ_OK) return ws_st;
-                if (r.n_frames > 0u) refs.push_back(std::move(r));
-            }
+                ResolvedRefContext eff_ctx = ref_ctx;
+                if (chunk_refs.size() > 1u) {
+                    eff_ctx.prefix_cache_hit = false;
+                } else if (chunk_refs.size() == 1u && ref_ctx.has_any_ref && !eff_ctx.prefix_cache_hit &&
+                           opts_.disable_prefix_cache == 0u && ref_prefix_cache_.valid &&
+                           ref_prefix_cache_.using_bytes == ref_ctx.using_bytes &&
+                           ref_prefix_cache_.ref_text == ref_ctx.ref_text &&
+                           ref_prefix_cache_.encoded_ref.n_frames > 0u) {
+                    const bool match = ref_ctx.using_bytes
+                        ? (ref_prefix_cache_.bytes_len == ref_ctx.bytes_len &&
+                           ref_prefix_cache_.bytes_sha256 == ref_ctx.bytes_sha256)
+                        : (ref_prefix_cache_.wav_path == ref_ctx.wav_path &&
+                           ref_prefix_cache_.wav_file_size == ref_ctx.file_size &&
+                           ref_prefix_cache_.wav_mtime_ns == ref_ctx.mtime_ns);
+                    if (match) eff_ctx.prefix_cache_hit = true;
+                }
+
+                const orbiq_status_t st = synthesize_tts_single_pass(
+                    chunk.text, cp, chunk_refs, eff_ctx,
+                    &out_att.codes_tx10, &out_att.pcm,
+                    nullptr, nullptr, &out_att.telemetry, &guard, chunk_err);
+                out_att.frames = (cfg_.mtp.num_codebooks > 0u)
+                    ? static_cast<uint32_t>(out_att.codes_tx10.size() / cfg_.mtp.num_codebooks)
+                    : 0u;
+                return st;
+            };
+
+            orbiq_telemetry_t lf_tel{};
+            const orbiq_status_t st = drama3::LongFormSynthesizer::synthesize(
+                chunks, ref_ctx.refs, params, lf_cfg, synth_fn,
+                pcm_cb, user_data, &lf_tel, out_codes_tx10, err_out);
+            last_telemetry_ = lf_tel;
+            if (out_telemetry != nullptr) *out_telemetry = lf_tel;
+            return st;
         }
     }
+
+    drama3::DecodeGuard passive_guard;
+    drama3::DecodeGuard* guard_ptr = deterministic_or_short_cap ? nullptr : &passive_guard;
+    return synthesize_tts_single_pass(
+        req.text_utf8, params, ref_ctx.refs, ref_ctx,
+        out_codes_tx10, nullptr, pcm_cb, user_data, out_telemetry, guard_ptr, err_out);
+}
+
+orbiq_status_t Drama3Runner::synthesize_tts_single_pass(
+    std::string_view                           text_utf8,
+    const orbiq_tts_params_t&                  params,
+    std::span<const tokenizer::Drama3Reference> refs,
+    const ResolvedRefContext&                  base_ref_ctx,
+    std::vector<int32_t>*                      out_codes_tx10,
+    std::vector<float>*                        out_pcm,
+    orbiq_pcm_callback_t                       pcm_cb,
+    void*                                      user_data,
+    orbiq_telemetry_t*                         out_telemetry,
+    drama3::DecodeGuard*                       guard_opt,
+    std::string*                               err_out
+) {
+    if (out_codes_tx10) out_codes_tx10->clear();
+    if (out_pcm) out_pcm->clear();
+
+    const auto t_start = std::chrono::steady_clock::now();
+
+    const bool prefix_cache_on  = (opts_.disable_prefix_cache == 0u) && (refs.size() <= 1u);
+    const bool prefix_cache_hit = prefix_cache_on && base_ref_ctx.prefix_cache_hit;
 
     // 2. Build `reference-bracket-v1` multimodal prompt matrix
     tokenizer::Drama3PromptMatrix pm{};
     orbiq_status_t st = tokenizer::Drama3PromptBuilder::build(
-        tokenizer_, req.text_utf8, refs, pm,
+        tokenizer_, text_utf8, refs, pm,
         cfg_.semantic_start_id, cfg_.mtp.num_codebooks, kv_pool_.config().max_seq_len, err_out);
     if (st != ORBIQ_OK) return st;
 
@@ -1015,7 +1123,7 @@ orbiq_status_t Drama3Runner::synthesize_tts_impl(
     }
 
     const bool should_capture_prefix =
-        (prefix_cache_on && has_any_ref && !prefix_cache_hit && !refs.empty() &&
+        (prefix_cache_on && base_ref_ctx.has_any_ref && !prefix_cache_hit && refs.size() == 1u &&
          prompt_has_vq && prefix_rows >= 2u && prefix_rows < pm.rows);
 
     if (should_capture_prefix) {
@@ -1049,13 +1157,13 @@ orbiq_status_t Drama3Runner::synthesize_tts_impl(
                                           static_cast<size_t>(cfg_.hidden_size) * sizeof(float), st_c) == ORBIQ_OK &&
                 driver_.stream_synchronize(st_c) == ORBIQ_OK) {
                 ref_prefix_cache_.valid               = true;
-                ref_prefix_cache_.using_bytes         = has_ref_bytes;
-                ref_prefix_cache_.wav_path            = ref_wav_str;
-                ref_prefix_cache_.wav_file_size       = ref_fsize;
-                ref_prefix_cache_.wav_mtime_ns        = ref_mtime;
-                ref_prefix_cache_.bytes_sha256        = ref_sha256;
-                ref_prefix_cache_.bytes_len           = params.reference_wav_len;
-                ref_prefix_cache_.ref_text            = ref_txt_str;
+                ref_prefix_cache_.using_bytes         = base_ref_ctx.using_bytes;
+                ref_prefix_cache_.wav_path            = base_ref_ctx.wav_path;
+                ref_prefix_cache_.wav_file_size       = base_ref_ctx.file_size;
+                ref_prefix_cache_.wav_mtime_ns        = base_ref_ctx.mtime_ns;
+                ref_prefix_cache_.bytes_sha256        = base_ref_ctx.bytes_sha256;
+                ref_prefix_cache_.bytes_len           = base_ref_ctx.bytes_len;
+                ref_prefix_cache_.ref_text            = base_ref_ctx.ref_text;
                 ref_prefix_cache_.encoded_ref         = refs[0];
                 ref_prefix_cache_.prefix_rows         = prefix_rows;
                 ref_prefix_cache_.snapshot            = std::move(snap);
@@ -1145,14 +1253,41 @@ orbiq_status_t Drama3Runner::synthesize_tts_impl(
         dac_pending_samples = 0u;
         if (es != ORBIQ_OK) return es;
         if (deliver && ns > 0u) {
+            const float* hpcm = static_cast<const float*>(h_dac_pcm_.host_ptr());
+            if (guard_opt != nullptr) {
+                double sum_sq = 0.0;
+                size_t flat_or_clip = 0u;
+                bool has_non_finite = false;
+                for (size_t s = 0u; s < ns; ++s) {
+                    const float x = hpcm[s];
+                    if (!std::isfinite(x)) {
+                        has_non_finite = true;
+                    } else {
+                        sum_sq += static_cast<double>(x) * static_cast<double>(x);
+                    }
+                    if (!std::isfinite(x) || std::fabs(x) >= 0.999f ||
+                        (s > 0u && std::isfinite(hpcm[s - 1u]) && std::fabs(x) > 0.01f &&
+                         std::fabs(x - hpcm[s - 1u]) < 1e-6f)) {
+                        ++flat_or_clip;
+                    }
+                }
+                const float chunk_rms = has_non_finite
+                    ? std::numeric_limits<float>::quiet_NaN()
+                    : static_cast<float>(std::sqrt(sum_sq / static_cast<double>(ns)));
+                const float flat_ratio = static_cast<float>(flat_or_clip) / static_cast<float>(ns);
+                const uint32_t nf_dec = static_cast<uint32_t>(ns / audio::DacDecoder::kHopLength);
+                guard_opt->on_acoustic_chunk(chunk_rms, flat_ratio, nf_dec);
+            }
             if (!first_audio_sent) {
                 first_audio_sent = true;
                 tel.ttfa_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - t_start).count();
             }
             tel.audio_samples += ns;
+            if (out_pcm != nullptr) {
+                out_pcm->insert(out_pcm->end(), hpcm, hpcm + ns);
+            }
             if (pcm_cb != nullptr) {
-                const float* hpcm = static_cast<const float*>(h_dac_pcm_.host_ptr());
                 if (pcm_cb(hpcm, ns, audio::DacDecoder::kSampleRate, user_data) != 0) {
                     return ORBIQ_ERR_CANCELLED;
                 }
@@ -1266,11 +1401,18 @@ orbiq_status_t Drama3Runner::synthesize_tts_impl(
         }
         ++tel.generated_tokens;
 
+        if (guard_opt != nullptr && guard_opt->on_frame(c0) != drama3::GuardAbortReason::None) {
+            break;
+        }
+
         // 5C. Overlapped Async Causal `DacDecoder` on `dac_stream` every `dac_chunk_frames_` frames
         if (has_dac_ && (chunk_codes.size() / n_cb) >= dac_chunk_frames_) {
             const uint32_t nf = static_cast<uint32_t>(chunk_codes.size() / n_cb);
             st = drain_async_dac(true);
             if (st != ORBIQ_OK) { ret = st; break; }
+            if (guard_opt != nullptr && guard_opt->abort_reason() != drama3::GuardAbortReason::None) {
+                break;
+            }
             st = launch_async_dac(chunk_codes, nf);
             if (st != ORBIQ_OK) { ret = st; break; }
             chunk_codes.clear();
@@ -1369,13 +1511,39 @@ orbiq_status_t Drama3Runner::synthesize_tts_impl(
         if (ret == ORBIQ_OK && ds != ORBIQ_OK) ret = ds;
     }
     if (ret == ORBIQ_OK && has_dac_ && !chunk_codes.empty()) {
-        const uint32_t nf = static_cast<uint32_t>(chunk_codes.size() / n_cb);
-        orbiq_status_t ls = launch_async_dac(chunk_codes, nf);
-        if (ls != ORBIQ_OK) {
-            ret = ls;
-        } else {
-            ret = drain_async_dac(true);
+        uint32_t nf = static_cast<uint32_t>(chunk_codes.size() / n_cb);
+        if (guard_opt != nullptr && guard_opt->abort_reason() != drama3::GuardAbortReason::None) {
+            const uint64_t delivered_frames = tel.audio_samples / audio::DacDecoder::kHopLength;
+            const uint64_t trim_to = guard_opt->trim_to_frame();
+            nf = (delivered_frames < trim_to)
+                ? static_cast<uint32_t>(std::min<uint64_t>(nf, trim_to - delivered_frames))
+                : 0u;
         }
+        if (nf > 0u) {
+            orbiq_status_t ls = launch_async_dac(chunk_codes, nf);
+            if (ls != ORBIQ_OK) {
+                ret = ls;
+            } else {
+                ret = drain_async_dac(true);
+            }
+        }
+    }
+    if (ret == ORBIQ_OK && guard_opt != nullptr &&
+        guard_opt->abort_reason() != drama3::GuardAbortReason::None) {
+        const uint32_t trim_to = guard_opt->trim_to_frame();
+        if (out_codes_tx10 != nullptr) {
+            const size_t keep_codes = static_cast<size_t>(trim_to) * n_cb;
+            if (keep_codes < out_codes_tx10->size()) {
+                out_codes_tx10->resize(keep_codes);
+            }
+        }
+        if (out_pcm != nullptr) {
+            const size_t keep_pcm = static_cast<size_t>(trim_to) * audio::DacDecoder::kHopLength;
+            if (keep_pcm < out_pcm->size()) {
+                out_pcm->resize(keep_pcm);
+            }
+        }
+        tel.generated_tokens = std::min<uint64_t>(tel.generated_tokens, trim_to);
     }
 
     // Reclaim KV pages cleanly before returning (guarantees 0 page leak on both success and cancel!)

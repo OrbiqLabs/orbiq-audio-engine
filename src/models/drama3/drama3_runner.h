@@ -30,6 +30,8 @@
 
 namespace orbiq::models {
 
+namespace drama3 { class DecodeGuard; }
+
 // Concrete Layer-4 `IModelRunner` for Fish Drama-3-35B (`OQ2_M`, `OQ4_L`):
 //   - 40-layer Hybrid 3:1 Gated DeltaNet + Full Attention + 256-expert Sparse MoE
 //   - 13-layer Codebook-MTP (4 shared enrichment + 9 acoustic residual heads)
@@ -123,6 +125,39 @@ private:
         uint32_t L    = 0u;
         uint32_t E    = 0u;
     };
+
+    struct ResolvedRefContext {
+        bool                                    has_any_ref      = false;
+        bool                                    using_bytes      = false;
+        bool                                    prefix_cache_hit = false;
+        std::string                             wav_path;
+        uint64_t                                file_size        = 0ULL;
+        int64_t                                 mtime_ns         = 0LL;
+        std::string                             bytes_sha256;
+        size_t                                  bytes_len        = 0u;
+        std::string                             ref_text;
+        std::vector<tokenizer::Drama3Reference> refs;
+    };
+
+    orbiq_status_t resolve_tts_reference(
+        const orbiq_tts_params_t& params,
+        ResolvedRefContext&       out,
+        std::string*              err_out
+    );
+
+    orbiq_status_t synthesize_tts_single_pass(
+        std::string_view                           text_utf8,
+        const orbiq_tts_params_t&                  params,
+        std::span<const tokenizer::Drama3Reference> refs,
+        const ResolvedRefContext&                  base_ref_ctx,
+        std::vector<int32_t>*                      out_codes_tx10,
+        std::vector<float>*                        out_pcm,
+        orbiq_pcm_callback_t                       pcm_cb,
+        void*                                      user_data,
+        orbiq_telemetry_t*                         out_telemetry,
+        drama3::DecodeGuard*                       guard_opt,
+        std::string*                               err_out
+    );
 
     orbiq_status_t synthesize_tts_impl(
         const TtsRequest&     req,

@@ -27,6 +27,7 @@ const format_srcs = [_][]const u8{
 const tokenizer_srcs = [_][]const u8{
     "src/tokenizer/bpe_tokenizer.cpp",
     "src/tokenizer/drama3_prompt.cpp",
+    "src/tokenizer/text_chunker.cpp",
 };
 
 const cuda_base_srcs = [_][]const u8{
@@ -61,6 +62,8 @@ const drama3_srcs = [_][]const u8{
     "src/models/drama3/drama3_loader.cpp",
     "src/models/drama3/drama3_prefill.cpp",
     "src/models/drama3/drama3_mtp.cpp",
+    "src/models/drama3/drama3_decode_guard.cpp",
+    "src/models/drama3/drama3_longform.cpp",
     "src/models/drama3/drama3_runner.cpp",
 };
 
@@ -701,6 +704,29 @@ pub fn build(b: *std.Build) void {
         .root_module = http_unit_mod,
     });
 
+    const longform_unit_mod = makeTestCppModule(b, target, optimize, sanitize);
+    longform_unit_mod.addCSourceFile(.{ .file = b.path("tests/test_longform_and_guards.cpp"), .flags = cpp_flags });
+    longform_unit_mod.linkLibrary(lib_test_fixtures);
+    longform_unit_mod.linkLibrary(lib_drama3);
+    longform_unit_mod.linkLibrary(lib_runtime);
+    longform_unit_mod.linkLibrary(lib_audio_dac);
+    longform_unit_mod.linkLibrary(lib_cuda_codecs);
+    longform_unit_mod.linkLibrary(lib_cuda_ops);
+    longform_unit_mod.linkLibrary(lib_cuda_base);
+    longform_unit_mod.linkLibrary(lib_tokenizer);
+    longform_unit_mod.linkLibrary(lib_format);
+    longform_unit_mod.linkLibrary(lib_core);
+    if (target.result.os.tag == .windows) {
+        longform_unit_mod.linkSystemLibrary("psapi", .{});
+    } else if (target.result.os.tag == .linux) {
+        longform_unit_mod.linkSystemLibrary("dl", .{});
+        longform_unit_mod.linkSystemLibrary("pthread", .{});
+    }
+    const exe_test_longform_unit = b.addExecutable(.{
+        .name = "test_longform_and_guards",
+        .root_module = longform_unit_mod,
+    });
+
     const test_cpu_step = b.step("test-cpu", "Build and run Tier-1 hermetic CPU unit test suite (zero GPU/model)");
     const cpu_tests = [_]*std.Build.Step.Compile{
         exe_test_c11,
@@ -709,6 +735,7 @@ pub fn build(b: *std.Build) void {
         exe_test_rt_cpu,
         exe_test_model_reg,
         exe_test_http_unit,
+        exe_test_longform_unit,
     };
     chainSequentialTests(b, test_cpu_step, &cpu_tests, strict_no_skip, test_filter);
 
@@ -899,6 +926,7 @@ pub fn build(b: *std.Build) void {
         exe_test_rt_cpu,
         exe_test_model_reg,
         exe_test_http_unit,
+        exe_test_longform_unit,
         exe_test_rht,
         exe_test_codecs,
         exe_test_ops,
