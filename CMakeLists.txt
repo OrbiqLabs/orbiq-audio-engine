@@ -117,6 +117,7 @@ add_custom_command(
     DEPENDS
         ptxgen
         "${CMAKE_CURRENT_SOURCE_DIR}/cuda/common.cuh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/cuda/mma.cuh"
         "${CMAKE_CURRENT_SOURCE_DIR}/cuda/rht.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/cuda/repack.cu"
         "${CMAKE_CURRENT_SOURCE_DIR}/cuda/codec_alu_f12.cu"

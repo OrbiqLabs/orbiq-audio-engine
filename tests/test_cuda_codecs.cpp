@@ -499,12 +499,16 @@ GpuCodecEnv& env() {
 ORBIQ_TEST(CudaCodecs, ZeroSpillAuditAllCodecs) {
     auto& e = env();
     const char* expected[] = {
-        "gemv_dense_alu_f12", "gemm_dense_alu_f12", "moe_gu_alu_f12_dev", "moe_dn_alu_f12_dev",
-        "gemv_dense_alu_generic", "gemm_dense_alu_generic", "moe_gu_alu_generic_dev", "moe_dn_alu_generic_dev",
-        "gemv_dense_kwt_q4_l16", "gemm_dense_kwt_q4_l16", "moe_gu_kwt_q4_l16_dev", "moe_dn_kwt_q4_l16_dev",
+        "moe_group_slots_u32", "moe_reduce_slots_f32",
+        "gemv_dense_alu_f12", "gemm_dense_alu_f12", "gemm_dense_alu_f12_tc_bm16", "gemm_dense_alu_f12_tc_bm32",
+        "moe_gu_alu_f12_dev", "moe_dn_alu_f12_dev", "moe_gu_alu_f12_grouped_dev", "moe_dn_alu_f12_grouped_dev",
+        "gemv_dense_alu_generic", "gemm_dense_alu_generic", "gemm_dense_alu_generic_tc_bm16", "gemm_dense_alu_generic_tc_bm32",
+        "moe_gu_alu_generic_dev", "moe_dn_alu_generic_dev", "moe_gu_alu_generic_grouped_dev", "moe_dn_alu_generic_grouped_dev",
+        "gemv_dense_kwt_q4_l16", "gemm_dense_kwt_q4_l16", "gemm_dense_kwt_q4_l16_tc_bm16", "gemm_dense_kwt_q4_l16_tc_bm32",
+        "moe_gu_kwt_q4_l16_dev", "moe_dn_kwt_q4_l16_dev", "moe_gu_kwt_q4_l16_grouped_dev", "moe_dn_kwt_q4_l16_grouped_dev",
         "embed_gather_q4_l16", "embed_gather_fp16", "gemv_dense_fp16", "gemm_dense_fp16",
-        "unpack_q4_l16_to_i8_b256", "gemv_dense_i8_b256", "gemm_dense_i8_b256",
-        "unpack_q4_l16_to_u6_b256", "gemv_dense_u6_b256", "gemm_dense_u6_b256"
+        "unpack_q4_l16_to_i8_b256", "gemv_dense_i8_b256", "gemm_dense_i8_b256", "gemm_dense_i8_b256_tc_bm16", "gemm_dense_i8_b256_tc_bm32",
+        "unpack_q4_l16_to_u6_b256", "gemv_dense_u6_b256", "gemm_dense_u6_b256", "gemm_dense_u6_b256_tc_bm16", "gemm_dense_u6_b256_tc_bm32"
     };
     for (const char* name : expected) {
         const auto* ka = e.reg.get_attributes(name);
@@ -1114,6 +1118,496 @@ ORBIQ_TEST(CudaCodecs, AluF12DenseNullXsumAndTrueEndToEndStage1Plus2MoeParity) {
             EXPECT_EQ(realloc_hits, 0);
             REQUIRE_EQ(backend.reserve_scratch(128u, 2048u), ORBIQ_OK);
             EXPECT_GT(realloc_hits, 0);
+        }
+    }
+
+    EXPECT_EQ(e.drv.live_alloc_bytes(), base_live);
+}
+
+ORBIQ_TEST(CudaCodecs, PrefillEdgeSizesAndGroupedMoeParity) {
+    auto& e = env();
+    const uint64_t base_live = e.drv.live_alloc_bytes();
+
+    {
+        CudaCodecBackend backend(e.drv, e.reg);
+        REQUIRE_EQ(backend.reserve_scratch(64u, 2048u), ORBIQ_OK);
+
+        const auto* lut_q4_tbl = e.reader.codec_table(OMOE_CODEC_Q4_KWT_L16);
+        REQUIRE_TRUE(lut_q4_tbl != nullptr && lut_q4_tbl->data.size == 4096u);
+        DeviceBuffer d_lut_q4;
+        REQUIRE_EQ(d_lut_q4.allocate(e.drv, 4096u), ORBIQ_OK);
+        REQUIRE_EQ(d_lut_q4.copy_from_host(lut_q4_tbl->data.data, 4096u), ORBIQ_OK);
+        const CodecLutDevice lut_q4 = CodecLutDevice::for_q4_l16(d_lut_q4.ptr(), 4096u, 1.0f);
+
+        const uint32_t edge_ns[] = {1u, 3u, 7u, 15u, 16u, 17u, 31u, 32u, 48u, 64u};
+        const uint32_t M_odd = 259u;
+        const uint32_t K     = 512u;
+        const uint32_t mt_odd = (M_odd + 31u) >> 5u;
+        const uint32_t n_b256 = K >> 8u;
+        const uint64_t seed   = 0xCAFEBABE12345678ULL;
+        const omoe_rht_mode_t rmode = OMOE_RHT_256;
+
+        std::vector<float> h_X(64u * K);
+        fill_det_f32(h_X, 0x5150ULL, 0.5f);
+        DeviceBuffer d_X, d_Y, d_Y1;
+        REQUIRE_EQ(d_X.allocate(e.drv, h_X.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(d_Y.allocate(e.drv, 64u * M_odd * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(d_Y1.allocate(e.drv, M_odd * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(d_X.copy_from_host(h_X.data(), d_X.size()), ORBIQ_OK);
+
+        std::vector<float> h_Xrot(64u * K);
+        apply_rht_cpu(h_X.data(), h_Xrot.data(), 64u, K, seed, rmode, false);
+
+        // 1. Q4_KWT_L16, I8_b256, U6_b256 on odd M=259 across ALL N edge sizes (non-TC + TC bm16 + TC bm32)
+        {
+            std::vector<uint32_t> raw_q4(static_cast<size_t>(M_odd) * (K / 8u));
+            std::vector<uint16_t> sc_q4(static_cast<size_t>(M_odd) * n_b256);
+            for (size_t i = 0; i < raw_q4.size(); ++i) raw_q4[i] = static_cast<uint32_t>(i * 0x9E3779B1u + 0x13579BDFu);
+            for (size_t i = 0; i < sc_q4.size(); ++i) sc_q4[i] = (i & 1u) ? 0x3800u : 0x3400u; // 0.5, 0.25
+
+            auto W_q4 = dequant_rot_q4_l16_cpu(
+                raw_q4.data(), sc_q4.data(),
+                reinterpret_cast<const uint16_t*>(lut_q4_tbl->data.data), M_odd, K);
+
+            DeviceBuffer d_rw, d_rs, d_wt, d_ws, d_wi8, d_wsc, d_wu6, d_wu6sc;
+            REQUIRE_EQ(d_rw.allocate(e.drv, raw_q4.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_rs.allocate(e.drv, sc_q4.size() * 2u), ORBIQ_OK);
+            REQUIRE_EQ(d_wt.allocate(e.drv, static_cast<size_t>(mt_odd) * n_b256 * 256u * 16u), ORBIQ_OK);
+            REQUIRE_EQ(d_ws.allocate(e.drv, static_cast<size_t>(mt_odd) * n_b256 * 32u * 2u), ORBIQ_OK);
+            REQUIRE_EQ(d_wi8.allocate(e.drv, static_cast<size_t>(M_odd) * K), ORBIQ_OK);
+            REQUIRE_EQ(d_wsc.allocate(e.drv, static_cast<size_t>(M_odd) * n_b256 * 2u), ORBIQ_OK);
+            REQUIRE_EQ(d_wu6.allocate(e.drv, static_cast<size_t>(M_odd) * n_b256 * 192u), ORBIQ_OK);
+            REQUIRE_EQ(d_wu6sc.allocate(e.drv, static_cast<size_t>(M_odd) * n_b256 * 4u), ORBIQ_OK);
+
+            REQUIRE_EQ(d_rw.copy_from_host(raw_q4.data(), d_rw.size()), ORBIQ_OK);
+            REQUIRE_EQ(d_rs.copy_from_host(sc_q4.data(), d_rs.size()), ORBIQ_OK);
+            REQUIRE_EQ(backend.repack_tiles(OMOE_CODEC_Q4_KWT_L16, d_rw.ptr(), d_wt.ptr(), M_odd, K, e.stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(backend.repack_q4_scales(d_rs.ptr(), d_ws.ptr(), M_odd, K, e.stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(backend.unpack_q4_to_i8_b256(d_rw.ptr(), d_rs.ptr(), lut_q4, d_wi8.ptr(), d_wsc.ptr(), M_odd, K, e.stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(backend.unpack_q4_to_u6_b256(d_rw.ptr(), d_rs.ptr(), lut_q4, d_wu6.ptr(), d_wu6sc.ptr(), M_odd, K, e.stream.handle()), ORBIQ_OK);
+
+            auto cos_sim = [](const std::vector<float>& a, const std::vector<float>& b) {
+                double dot = 0.0, n1 = 0.0, n2 = 0.0;
+                for (size_t i = 0; i < a.size(); ++i) {
+                    dot += static_cast<double>(a[i]) * b[i];
+                    n1  += static_cast<double>(a[i]) * a[i];
+                    n2  += static_cast<double>(b[i]) * b[i];
+                }
+                return dot / (std::sqrt(n1) * std::sqrt(n2) + 1e-30);
+            };
+
+            for (uint32_t N : edge_ns) {
+                auto Y_ref = matmul_nt_cpu(h_Xrot, W_q4, N, M_odd, K);
+                std::vector<float> y_q4(static_cast<size_t>(N) * M_odd);
+                std::vector<float> y_i8(static_cast<size_t>(N) * M_odd);
+                std::vector<float> y_u6(static_cast<size_t>(N) * M_odd);
+
+                REQUIRE_EQ(backend.dense_gemm(OMOE_CODEC_Q4_KWT_L16, d_wt.ptr(), d_ws.ptr(), lut_q4,
+                                              d_X.ptr(), d_Y.ptr(), N, M_odd, K, seed, rmode, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(d_Y.copy_to_host(y_q4.data(), y_q4.size() * sizeof(float)), ORBIQ_OK);
+                EXPECT_LE(max_abs_diff(y_q4, Y_ref), 1e-4f);
+
+                REQUIRE_EQ(backend.dense_gemm_i8_b256(d_wi8.ptr(), d_wsc.ptr(), d_X.ptr(), d_Y.ptr(),
+                                                      N, M_odd, K, seed, rmode, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(d_Y.copy_to_host(y_i8.data(), y_i8.size() * sizeof(float)), ORBIQ_OK);
+                EXPECT_GE(cos_sim(Y_ref, y_i8), 0.9998);
+
+                REQUIRE_EQ(backend.dense_gemv_i8_b256(d_wi8.ptr(), d_wsc.ptr(), d_X.ptr(), d_Y1.ptr(),
+                                                      M_odd, K, seed, rmode, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                std::vector<float> r0(M_odd);
+                REQUIRE_EQ(d_Y1.copy_to_host(r0.data(), M_odd * sizeof(float)), ORBIQ_OK);
+                EXPECT_LE(max_abs_diff(r0, std::vector<float>(y_i8.begin(), y_i8.begin() + M_odd)), 1e-5f);
+
+                REQUIRE_EQ(backend.dense_gemm_u6_b256(d_wu6.ptr(), d_wu6sc.ptr(), d_X.ptr(), d_Y.ptr(),
+                                                      N, M_odd, K, seed, rmode, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(d_Y.copy_to_host(y_u6.data(), y_u6.size() * sizeof(float)), ORBIQ_OK);
+                EXPECT_GE(cos_sim(Y_ref, y_u6), 0.9990);
+
+                REQUIRE_EQ(backend.dense_gemv_u6_b256(d_wu6.ptr(), d_wu6sc.ptr(), d_X.ptr(), d_Y1.ptr(),
+                                                      M_odd, K, seed, rmode, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(d_Y1.copy_to_host(r0.data(), M_odd * sizeof(float)), ORBIQ_OK);
+                EXPECT_LE(max_abs_diff(r0, std::vector<float>(y_u6.begin(), y_u6.begin() + M_odd)), 1e-5f);
+            }
+        }
+
+        // 2. Q2_IHT_F12 (fast + generic LUT) on odd M=259 across ALL N edge sizes
+        {
+            std::vector<uint32_t> raw_q2(static_cast<size_t>(M_odd) * (K / 16u));
+            std::vector<uint16_t> sc_q2(M_odd);
+            for (size_t i = 0; i < raw_q2.size(); ++i) raw_q2[i] = static_cast<uint32_t>(i * 0x85EBCA6Bu + 0x2468ACE1u);
+            for (size_t i = 0; i < sc_q2.size(); ++i) sc_q2[i] = (i & 1u) ? 0x3800u : 0x3400u;
+
+            DeviceBuffer d_rw, d_wt, d_ws;
+            REQUIRE_EQ(d_rw.allocate(e.drv, raw_q2.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_wt.allocate(e.drv, static_cast<size_t>(mt_odd) * n_b256 * 128u * 16u), ORBIQ_OK);
+            REQUIRE_EQ(d_ws.allocate(e.drv, sc_q2.size() * 2u), ORBIQ_OK);
+            REQUIRE_EQ(d_rw.copy_from_host(raw_q2.data(), d_rw.size()), ORBIQ_OK);
+            REQUIRE_EQ(d_ws.copy_from_host(sc_q2.data(), d_ws.size()), ORBIQ_OK);
+            REQUIRE_EQ(backend.repack_tiles(OMOE_CODEC_Q2_IHT_F12, d_rw.ptr(), d_wt.ptr(), M_odd, K, e.stream.handle()), ORBIQ_OK);
+
+            std::vector<float> X_dq;
+            rht_quant_dequant_cpu(h_X.data(), 64u, K, seed, rmode, X_dq);
+
+            CodecLutDevice luts[2] = {
+                CodecLutDevice::for_alu_f12(0.5f, 16u, 5u),
+                CodecLutDevice::for_alu_f12(0.5f, 15u, 5u)
+            };
+            for (const CodecLutDevice& lut : luts) {
+                auto W_alu = dequant_rot_alu_f12_cpu(
+                    raw_q2.data(), sc_q2.data(), lut.gamma, M_odd, K, lut.tr_mask, lut.fold_sh);
+                for (uint32_t N : edge_ns) {
+                    auto Y_ref = matmul_nt_cpu(X_dq, W_alu, N, M_odd, K);
+                    REQUIRE_EQ(backend.dense_gemm(OMOE_CODEC_Q2_IHT_F12, d_wt.ptr(), d_ws.ptr(), lut,
+                                                  d_X.ptr(), d_Y.ptr(), N, M_odd, K, seed, rmode, e.stream.handle()), ORBIQ_OK);
+                    REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                    std::vector<float> y_gpu(static_cast<size_t>(N) * M_odd);
+                    REQUIRE_EQ(d_Y.copy_to_host(y_gpu.data(), y_gpu.size() * sizeof(float)), ORBIQ_OK);
+                    EXPECT_LE(max_abs_diff(y_gpu, Y_ref), 1e-5f);
+                }
+            }
+        }
+
+        // 3. RAW FP16 (gemm_dense_fp16 + gemv_dense_fp16) on odd M=259 across ALL N edge sizes
+        {
+            std::vector<uint16_t> raw_w16(static_cast<size_t>(M_odd) * K);
+            std::vector<float>    W_fp16(static_cast<size_t>(M_odd) * K);
+            for (size_t i = 0; i < raw_w16.size(); ++i) {
+                const uint32_t m = static_cast<uint32_t>(i % 7u);
+                const uint16_t h16 = static_cast<uint16_t>(0x3400u + m * 0x0111u);
+                raw_w16[i] = (i & 1u) ? static_cast<uint16_t>(h16 | 0x8000u) : h16;
+                // Decode exact FP16 via existing helper logic: IEEE 754 normal sub-table
+                const int sgn = (raw_w16[i] & 0x8000u) ? -1 : 1;
+                const int exp = static_cast<int>((raw_w16[i] >> 10u) & 0x1Fu) - 15;
+                const int man = static_cast<int>(raw_w16[i] & 0x3FFu);
+                W_fp16[i] = static_cast<float>(sgn * std::ldexp(1.0 + man / 1024.0, exp));
+            }
+            DeviceBuffer d_w16;
+            REQUIRE_EQ(d_w16.allocate(e.drv, raw_w16.size() * sizeof(uint16_t)), ORBIQ_OK);
+            REQUIRE_EQ(d_w16.copy_from_host(raw_w16.data(), d_w16.size()), ORBIQ_OK);
+            for (uint32_t N : edge_ns) {
+                auto Y_ref = matmul_nt_cpu(h_X, W_fp16, N, M_odd, K);
+                REQUIRE_EQ(backend.dense_gemm(OMOE_CODEC_RAW, d_w16.ptr(), 0ULL, CodecLutDevice{},
+                                              d_X.ptr(), d_Y.ptr(), N, M_odd, K, 0ULL, OMOE_RHT_NONE, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                std::vector<float> y_gpu(static_cast<size_t>(N) * M_odd);
+                REQUIRE_EQ(d_Y.copy_to_host(y_gpu.data(), y_gpu.size() * sizeof(float)), ORBIQ_OK);
+                EXPECT_LE(max_abs_diff(y_gpu, Y_ref), 1e-5f);
+            }
+        }
+
+        // 4. Grouped MoE Prefill Parity (B = 4, 8, 16, 32) vs per-token B=1 MoE on Q2_IHT_F12 (fast+generic) AND Q4_KWT_L16
+        {
+            const uint32_t hidden = 2048u, inter_stride = 512u, top_k = 8u;
+            const uint32_t num_experts = 8u;
+            const uint32_t max_B = 32u;
+
+            std::vector<GpuPackedTensor> g_q2(7), u_q2(7), d_q2(7);
+            std::vector<GpuPackedTensor> g_q4(7), u_q4(7), d_q4(7);
+            std::vector<DeviceExpertSlot> tbl_q2(num_experts), tbl_q4(num_experts);
+            uint64_t s_gu2 = 0ULL, s_dn2 = 0ULL, s_gu4 = 0ULL, s_dn4 = 0ULL;
+            omoe_rht_mode_t m_gu2 = OMOE_RHT_FULL, m_dn2 = OMOE_RHT_FULL;
+            omoe_rht_mode_t m_gu4 = OMOE_RHT_FULL, m_dn4 = OMOE_RHT_FULL;
+            float gamma_q2 = 1.0f;
+
+            for (uint32_t ex = 0; ex < 7u; ++ex) {
+                const std::string pfx = "layers.0.mlp.experts." + std::to_string(ex) + ".";
+                const auto* tg = e.reader.find_tensor(pfx + "gate_proj");
+                const auto* tu = e.reader.find_tensor(pfx + "up_proj");
+                const auto* td = e.reader.find_tensor(pfx + "down_proj");
+                REQUIRE_TRUE(tg && tu && td);
+                s_gu2 = tg->rht_seed; m_gu2 = tg->rht_mode;
+                s_dn2 = td->rht_seed; m_dn2 = td->rht_mode;
+                gamma_q2 = static_cast<float>(tg->gamma);
+                g_q2[ex] = upload_and_repack(e.drv, backend, *tg, e.stream.handle());
+                u_q2[ex] = upload_and_repack(e.drv, backend, *tu, e.stream.handle());
+                d_q2[ex] = upload_and_repack(e.drv, backend, *td, e.stream.handle());
+                tbl_q2[ex] = {
+                    g_q2[ex].w_tiles.ptr(), g_q2[ex].scales.ptr(),
+                    u_q2[ex].w_tiles.ptr(), u_q2[ex].scales.ptr(),
+                    d_q2[ex].w_tiles.ptr(), d_q2[ex].scales.ptr(),
+                    tg->metadata.n_active, td->metadata.down_padded_k
+                };
+            }
+            tbl_q2[7] = DeviceExpertSlot{};
+
+            const auto* sg = e.reader.find_tensor("layers.0.mlp.shared_expert.gate_proj");
+            const auto* su = e.reader.find_tensor("layers.0.mlp.shared_expert.up_proj");
+            const auto* sd = e.reader.find_tensor("layers.0.mlp.shared_expert.down_proj");
+            REQUIRE_TRUE(sg && su && sd);
+            s_gu4 = sg->rht_seed; m_gu4 = sg->rht_mode;
+            s_dn4 = sd->rht_seed; m_dn4 = sd->rht_mode;
+            for (uint32_t ex = 0; ex < 7u; ++ex) {
+                g_q4[ex] = upload_and_repack(e.drv, backend, *sg, e.stream.handle());
+                u_q4[ex] = upload_and_repack(e.drv, backend, *su, e.stream.handle());
+                d_q4[ex] = upload_and_repack(e.drv, backend, *sd, e.stream.handle());
+                tbl_q4[ex] = {
+                    g_q4[ex].w_tiles.ptr(), g_q4[ex].scales.ptr(),
+                    u_q4[ex].w_tiles.ptr(), u_q4[ex].scales.ptr(),
+                    d_q4[ex].w_tiles.ptr(), d_q4[ex].scales.ptr(),
+                    512u, 512u
+                };
+            }
+            tbl_q4[7] = DeviceExpertSlot{};
+
+            std::vector<int32_t> ids(max_B * top_k);
+            std::vector<float>   tws(max_B * top_k);
+            for (uint32_t b = 0; b < max_B; ++b) {
+                for (uint32_t k = 0; k < top_k; ++k) {
+                    if (k == 0u) ids[b * top_k + k] = 0;
+                    else if (k == 7u && (b & 3u) == 3u) ids[b * top_k + k] = -1; // negative OOB test
+                    else if (k == 6u && (b & 3u) == 2u) ids[b * top_k + k] = 7;  // compacted empty test
+                    else ids[b * top_k + k] = static_cast<int32_t>((b * 3u + k) % 7u);
+                    tws[b * top_k + k] = 0.08f + 0.01f * static_cast<float>((b + k) % 5u);
+                }
+            }
+            std::vector<float> hx(max_B * hidden);
+            fill_det_f32(hx, 0x99887766ULL, 0.4f);
+
+            DeviceBuffer d_tbl2, d_tbl4, d_ids, d_w, d_x, d_xi8, d_xsc, d_xsum, d_h, d_hi8, d_hsc, d_hsum;
+            DeviceBuffer d_xrot, d_hrot, d_hrot_seq, d_h_seq, d_hi8_seq, d_hsc_seq, d_hsum_seq, d_y_grp, d_y_seq;
+            REQUIRE_EQ(d_tbl2.allocate(e.drv, tbl_q2.size() * sizeof(DeviceExpertSlot)), ORBIQ_OK);
+            REQUIRE_EQ(d_tbl4.allocate(e.drv, tbl_q4.size() * sizeof(DeviceExpertSlot)), ORBIQ_OK);
+            REQUIRE_EQ(d_ids.allocate(e.drv, ids.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_w.allocate(e.drv, tws.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_x.allocate(e.drv, hx.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_xi8.allocate(e.drv, max_B * hidden), ORBIQ_OK);
+            REQUIRE_EQ(d_xsc.allocate(e.drv, max_B * (hidden / 256u) * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_xsum.allocate(e.drv, max_B * (hidden / 256u) * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_h.allocate(e.drv, max_B * top_k * inter_stride * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_h_seq.allocate(e.drv, max_B * top_k * inter_stride * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_hi8.allocate(e.drv, max_B * top_k * inter_stride), ORBIQ_OK);
+            REQUIRE_EQ(d_hsc.allocate(e.drv, max_B * top_k * (inter_stride / 256u) * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_hsum.allocate(e.drv, max_B * top_k * (inter_stride / 256u) * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_hi8_seq.allocate(e.drv, max_B * top_k * inter_stride), ORBIQ_OK);
+            REQUIRE_EQ(d_hsc_seq.allocate(e.drv, max_B * top_k * (inter_stride / 256u) * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_hsum_seq.allocate(e.drv, max_B * top_k * (inter_stride / 256u) * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_xrot.allocate(e.drv, max_B * hidden * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_hrot.allocate(e.drv, max_B * top_k * inter_stride * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_hrot_seq.allocate(e.drv, max_B * top_k * inter_stride * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_y_grp.allocate(e.drv, max_B * hidden * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_y_seq.allocate(e.drv, max_B * hidden * 4u), ORBIQ_OK);
+
+            REQUIRE_EQ(d_tbl2.copy_from_host(tbl_q2.data(), d_tbl2.size()), ORBIQ_OK);
+            REQUIRE_EQ(d_tbl4.copy_from_host(tbl_q4.data(), d_tbl4.size()), ORBIQ_OK);
+            REQUIRE_EQ(d_ids.copy_from_host(ids.data(), d_ids.size()), ORBIQ_OK);
+            REQUIRE_EQ(d_w.copy_from_host(tws.data(), d_w.size()), ORBIQ_OK);
+            REQUIRE_EQ(d_x.copy_from_host(hx.data(), d_x.size()), ORBIQ_OK);
+
+            const CodecLutDevice lut_alu_fast = CodecLutDevice::for_alu_f12(gamma_q2, 16u, 5u);
+            const CodecLutDevice lut_alu_gen  = CodecLutDevice::for_alu_f12(gamma_q2, 15u, 5u);
+            const uint32_t batch_cases[] = {4u, 8u, 13u, 16u, 32u};
+
+            for (uint32_t B : batch_cases) {
+                for (const CodecLutDevice& lut2 : {lut_alu_fast, lut_alu_gen}) {
+                    for (bool use_xsum : {true, false}) {
+                        const DevicePtr p_xs_grp = use_xsum ? d_xsum.ptr() : 0ULL;
+                        const DevicePtr p_hs_grp = use_xsum ? d_hsum.ptr() : 0ULL;
+                        d_h.zero();
+                        d_h_seq.zero();
+                        REQUIRE_EQ(backend.rht256_quant_i8(d_x.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(),
+                                                           B, hidden, s_gu2, m_gu2, e.stream.handle()), ORBIQ_OK);
+                        REQUIRE_EQ(backend.moe_gate_up_swiglu_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), d_ids.ptr(),
+                                                                  d_xi8.ptr(), d_xsc.ptr(), p_xs_grp, d_h.ptr(),
+                                                                  B, top_k, inter_stride, hidden, lut2, e.stream.handle(), num_experts), ORBIQ_OK);
+                        REQUIRE_EQ(backend.rht_moe_down_prep_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), d_ids.ptr(),
+                                                                 d_h.ptr(), d_hi8.ptr(), d_hsc.ptr(), d_hsum.ptr(),
+                                                                 B, top_k, inter_stride, s_dn2, m_dn2, e.stream.handle(), num_experts), ORBIQ_OK);
+                        REQUIRE_EQ(backend.moe_down_reduce_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), d_ids.ptr(), d_w.ptr(),
+                                                               d_hi8.ptr(), d_hsc.ptr(), p_hs_grp, d_y_grp.ptr(),
+                                                               B, top_k, hidden, inter_stride, lut2, e.stream.handle(), num_experts), ORBIQ_OK);
+
+                        for (uint32_t t = 0; t < B; ++t) {
+                            const DevicePtr p_ids = d_ids.ptr()     + static_cast<size_t>(t) * top_k * 4u;
+                            const DevicePtr p_w   = d_w.ptr()       + static_cast<size_t>(t) * top_k * 4u;
+                            const DevicePtr p_xi  = d_xi8.ptr()     + static_cast<size_t>(t) * hidden;
+                            const DevicePtr p_xs  = d_xsc.ptr()     + static_cast<size_t>(t) * (hidden / 256u) * 4u;
+                            const DevicePtr p_xm  = d_xsum.ptr()    + static_cast<size_t>(t) * (hidden / 256u) * 4u;
+                            const DevicePtr p_h   = d_h_seq.ptr()   + static_cast<size_t>(t) * top_k * inter_stride * 4u;
+                            const DevicePtr p_hi  = d_hi8_seq.ptr() + static_cast<size_t>(t) * top_k * inter_stride;
+                            const DevicePtr p_hs  = d_hsc_seq.ptr() + static_cast<size_t>(t) * top_k * (inter_stride / 256u) * 4u;
+                            const DevicePtr p_hm  = d_hsum_seq.ptr() + static_cast<size_t>(t) * top_k * (inter_stride / 256u) * 4u;
+                            const DevicePtr p_y   = d_y_seq.ptr()   + static_cast<size_t>(t) * hidden * 4u;
+                            REQUIRE_EQ(backend.moe_gate_up_swiglu_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), p_ids,
+                                                                      p_xi, p_xs, p_xm, p_h,
+                                                                      1u, top_k, inter_stride, hidden, lut2, e.stream.handle(), num_experts), ORBIQ_OK);
+                            REQUIRE_EQ(backend.rht_moe_down_prep_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), p_ids,
+                                                                     p_h, p_hi, p_hs, p_hm,
+                                                                     1u, top_k, inter_stride, s_dn2, m_dn2, e.stream.handle(), num_experts), ORBIQ_OK);
+                            REQUIRE_EQ(backend.moe_down_reduce_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), p_ids, p_w,
+                                                                   p_hi, p_hs, p_hm, p_y,
+                                                                   1u, top_k, hidden, inter_stride, lut2, e.stream.handle(), num_experts), ORBIQ_OK);
+                        }
+                        REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                        std::vector<float> hg(B * top_k * inter_stride), hs(B * top_k * inter_stride);
+                        std::vector<float> yg(B * hidden), ys(B * hidden);
+                        REQUIRE_EQ(d_h.copy_to_host(hg.data(), hg.size() * 4u), ORBIQ_OK);
+                        REQUIRE_EQ(d_h_seq.copy_to_host(hs.data(), hs.size() * 4u), ORBIQ_OK);
+                        REQUIRE_EQ(d_y_grp.copy_to_host(yg.data(), yg.size() * 4u), ORBIQ_OK);
+                        REQUIRE_EQ(d_y_seq.copy_to_host(ys.data(), ys.size() * 4u), ORBIQ_OK);
+                        EXPECT_LE(max_abs_diff(hg, hs), 1e-5f);
+                        EXPECT_LE(max_abs_diff(yg, ys), 1e-5f);
+                    }
+                }
+
+                // Q4_KWT_L16 Grouped vs B=1 per-token MoE
+                d_h.zero();
+                d_h_seq.zero();
+                REQUIRE_EQ(backend.rht_forward(d_x.ptr(), d_xrot.ptr(), B, hidden, s_gu4, m_gu4, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.moe_gate_up_swiglu_dev(OMOE_CODEC_Q4_KWT_L16, d_tbl4.ptr(), d_ids.ptr(),
+                                                          d_xrot.ptr(), 0ULL, 0ULL, d_h.ptr(),
+                                                          B, top_k, inter_stride, hidden, lut_q4, e.stream.handle(), num_experts), ORBIQ_OK);
+                REQUIRE_EQ(backend.rht_moe_down_prep_dev(OMOE_CODEC_Q4_KWT_L16, d_tbl4.ptr(), d_ids.ptr(),
+                                                         d_h.ptr(), d_hrot.ptr(), 0ULL, 0ULL,
+                                                         B, top_k, inter_stride, s_dn4, m_dn4, e.stream.handle(), num_experts), ORBIQ_OK);
+                REQUIRE_EQ(backend.moe_down_reduce_dev(OMOE_CODEC_Q4_KWT_L16, d_tbl4.ptr(), d_ids.ptr(), d_w.ptr(),
+                                                       d_hrot.ptr(), 0ULL, 0ULL, d_y_grp.ptr(),
+                                                       B, top_k, hidden, inter_stride, lut_q4, e.stream.handle(), num_experts), ORBIQ_OK);
+
+                for (uint32_t t = 0; t < B; ++t) {
+                    const DevicePtr p_ids = d_ids.ptr()     + static_cast<size_t>(t) * top_k * 4u;
+                    const DevicePtr p_w   = d_w.ptr()       + static_cast<size_t>(t) * top_k * 4u;
+                    const DevicePtr p_xr  = d_xrot.ptr()    + static_cast<size_t>(t) * hidden * 4u;
+                    const DevicePtr p_h   = d_h_seq.ptr()   + static_cast<size_t>(t) * top_k * inter_stride * 4u;
+                    const DevicePtr p_hr  = d_hrot_seq.ptr() + static_cast<size_t>(t) * top_k * inter_stride * 4u;
+                    const DevicePtr p_y   = d_y_seq.ptr()   + static_cast<size_t>(t) * hidden * 4u;
+                    REQUIRE_EQ(backend.moe_gate_up_swiglu_dev(OMOE_CODEC_Q4_KWT_L16, d_tbl4.ptr(), p_ids,
+                                                              p_xr, 0ULL, 0ULL, p_h,
+                                                              1u, top_k, inter_stride, hidden, lut_q4, e.stream.handle(), num_experts), ORBIQ_OK);
+                    REQUIRE_EQ(backend.rht_moe_down_prep_dev(OMOE_CODEC_Q4_KWT_L16, d_tbl4.ptr(), p_ids,
+                                                             p_h, p_hr, 0ULL, 0ULL,
+                                                             1u, top_k, inter_stride, s_dn4, m_dn4, e.stream.handle(), num_experts), ORBIQ_OK);
+                    REQUIRE_EQ(backend.moe_down_reduce_dev(OMOE_CODEC_Q4_KWT_L16, d_tbl4.ptr(), p_ids, p_w,
+                                                           p_hr, 0ULL, 0ULL, p_y,
+                                                           1u, top_k, hidden, inter_stride, lut_q4, e.stream.handle(), num_experts), ORBIQ_OK);
+                }
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                std::vector<float> hg(B * top_k * inter_stride), hs(B * top_k * inter_stride);
+                std::vector<float> yg(B * hidden), ys(B * hidden);
+                REQUIRE_EQ(d_h.copy_to_host(hg.data(), hg.size() * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_h_seq.copy_to_host(hs.data(), hs.size() * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_y_grp.copy_to_host(yg.data(), yg.size() * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_y_seq.copy_to_host(ys.data(), ys.size() * 4u), ORBIQ_OK);
+                EXPECT_LE(max_abs_diff(hg, hs), 1e-5f);
+                EXPECT_LE(max_abs_diff(yg, ys), 1e-5f);
+            }
+        }
+    }
+
+    EXPECT_EQ(e.drv.live_alloc_bytes(), base_live);
+}
+
+ORBIQ_TEST(CudaCodecs, MultiBlockBm32TcDeterminismAndParity) {
+    auto& e = env();
+    const uint64_t base_live = e.drv.live_alloc_bytes();
+
+    {
+        CudaCodecBackend backend(e.drv, e.reg);
+        constexpr uint32_t N = 46u;
+        constexpr uint32_t M = 1057u; // > 1024 to select tc_bm32 kernels
+        constexpr uint32_t K = 2048u; // 8 x b256 blocks to stress cross-iteration sync
+        constexpr uint32_t mt = (M + 31u) >> 5u;
+        constexpr uint32_t n_b256 = K >> 8u;
+        constexpr uint64_t seed = 0xCAFEBABE12345678ULL;
+        constexpr omoe_rht_mode_t rmode = OMOE_RHT_256;
+        REQUIRE_EQ(backend.reserve_scratch(N, K), ORBIQ_OK);
+
+        const auto* lut_q4_tbl = e.reader.codec_table(OMOE_CODEC_Q4_KWT_L16);
+        REQUIRE_TRUE(lut_q4_tbl != nullptr && lut_q4_tbl->data.size == 4096u);
+        DeviceBuffer d_lut_q4;
+        REQUIRE_EQ(d_lut_q4.allocate(e.drv, 4096u), ORBIQ_OK);
+        REQUIRE_EQ(d_lut_q4.copy_from_host(lut_q4_tbl->data.data, 4096u), ORBIQ_OK);
+        const CodecLutDevice lut_q4 = CodecLutDevice::for_q4_l16(d_lut_q4.ptr(), 4096u, 1.0f);
+
+        std::vector<float> h_X(static_cast<size_t>(N) * K);
+        fill_det_f32(h_X, 0xA11CE46ULL, 0.35f);
+        DeviceBuffer d_X, d_Y, d_Y1;
+        REQUIRE_EQ(d_X.allocate(e.drv, h_X.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(d_Y.allocate(e.drv, static_cast<size_t>(N) * M * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(d_Y1.allocate(e.drv, M * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(d_X.copy_from_host(h_X.data(), d_X.size()), ORBIQ_OK);
+
+        const uint32_t probe_rows[] = {0u, 15u, 16u, 31u, 32u, 45u};
+        auto check_tc_codec = [&](auto&& run_gemm, auto&& run_gemv, float tol) {
+            std::vector<float> y_a(static_cast<size_t>(N) * M), y_b(static_cast<size_t>(N) * M), y_row(M);
+            REQUIRE_EQ(run_gemm(), ORBIQ_OK);
+            REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(d_Y.copy_to_host(y_a.data(), y_a.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(run_gemm(), ORBIQ_OK);
+            REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(d_Y.copy_to_host(y_b.data(), y_b.size() * 4u), ORBIQ_OK);
+            EXPECT_TRUE(y_a == y_b);
+            for (uint32_t t : probe_rows) {
+                const DevicePtr xt = d_X.ptr() + static_cast<size_t>(t) * K * 4u;
+                REQUIRE_EQ(run_gemv(xt), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(d_Y1.copy_to_host(y_row.data(), M * 4u), ORBIQ_OK);
+                std::vector<float> slice(y_a.begin() + static_cast<size_t>(t) * M, y_a.begin() + static_cast<size_t>(t + 1u) * M);
+                EXPECT_LE(max_abs_diff(slice, y_row), tol);
+            }
+        };
+
+        // 1. Q4_KWT_L16 / I8_b256 / U6_b256 tc_bm32
+        {
+            std::vector<uint32_t> raw_q4(static_cast<size_t>(M) * (K / 8u));
+            std::vector<uint16_t> sc_q4(static_cast<size_t>(M) * n_b256);
+            for (size_t i = 0; i < raw_q4.size(); ++i) raw_q4[i] = static_cast<uint32_t>(i * 0x9E3779B1u + 0x13579BDFu);
+            for (size_t i = 0; i < sc_q4.size(); ++i) sc_q4[i] = (i & 1u) ? 0x3800u : 0x3400u;
+
+            DeviceBuffer d_rw, d_rs, d_wt, d_ws, d_wi8, d_wsc, d_wu6, d_wu6sc;
+            REQUIRE_EQ(d_rw.allocate(e.drv, raw_q4.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_rs.allocate(e.drv, sc_q4.size() * 2u), ORBIQ_OK);
+            REQUIRE_EQ(d_wt.allocate(e.drv, static_cast<size_t>(mt) * n_b256 * 256u * 16u), ORBIQ_OK);
+            REQUIRE_EQ(d_ws.allocate(e.drv, static_cast<size_t>(mt) * n_b256 * 32u * 2u), ORBIQ_OK);
+            REQUIRE_EQ(d_wi8.allocate(e.drv, static_cast<size_t>(M) * K), ORBIQ_OK);
+            REQUIRE_EQ(d_wsc.allocate(e.drv, static_cast<size_t>(M) * n_b256 * 2u), ORBIQ_OK);
+            REQUIRE_EQ(d_wu6.allocate(e.drv, static_cast<size_t>(M) * n_b256 * 192u), ORBIQ_OK);
+            REQUIRE_EQ(d_wu6sc.allocate(e.drv, static_cast<size_t>(M) * n_b256 * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_rw.copy_from_host(raw_q4.data(), d_rw.size()), ORBIQ_OK);
+            REQUIRE_EQ(d_rs.copy_from_host(sc_q4.data(), d_rs.size()), ORBIQ_OK);
+            REQUIRE_EQ(backend.repack_tiles(OMOE_CODEC_Q4_KWT_L16, d_rw.ptr(), d_wt.ptr(), M, K, e.stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(backend.repack_q4_scales(d_rs.ptr(), d_ws.ptr(), M, K, e.stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(backend.unpack_q4_to_i8_b256(d_rw.ptr(), d_rs.ptr(), lut_q4, d_wi8.ptr(), d_wsc.ptr(), M, K, e.stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(backend.unpack_q4_to_u6_b256(d_rw.ptr(), d_rs.ptr(), lut_q4, d_wu6.ptr(), d_wu6sc.ptr(), M, K, e.stream.handle()), ORBIQ_OK);
+
+            check_tc_codec(
+                [&]() { return backend.dense_gemm(OMOE_CODEC_Q4_KWT_L16, d_wt.ptr(), d_ws.ptr(), lut_q4, d_X.ptr(), d_Y.ptr(), N, M, K, seed, rmode, e.stream.handle()); },
+                [&](DevicePtr xt) { return backend.dense_gemv(OMOE_CODEC_Q4_KWT_L16, d_wt.ptr(), d_ws.ptr(), lut_q4, xt, d_Y1.ptr(), M, K, seed, rmode, e.stream.handle()); },
+                5e-4f);
+            check_tc_codec(
+                [&]() { return backend.dense_gemm_i8_b256(d_wi8.ptr(), d_wsc.ptr(), d_X.ptr(), d_Y.ptr(), N, M, K, seed, rmode, e.stream.handle()); },
+                [&](DevicePtr xt) { return backend.dense_gemv_i8_b256(d_wi8.ptr(), d_wsc.ptr(), xt, d_Y1.ptr(), M, K, seed, rmode, e.stream.handle()); },
+                1e-4f);
+            check_tc_codec(
+                [&]() { return backend.dense_gemm_u6_b256(d_wu6.ptr(), d_wu6sc.ptr(), d_X.ptr(), d_Y.ptr(), N, M, K, seed, rmode, e.stream.handle()); },
+                [&](DevicePtr xt) { return backend.dense_gemv_u6_b256(d_wu6.ptr(), d_wu6sc.ptr(), xt, d_Y1.ptr(), M, K, seed, rmode, e.stream.handle()); },
+                1e-4f);
+        }
+
+        // 2. Q2_IHT_F12 tc_bm32
+        {
+            std::vector<uint32_t> raw_q2(static_cast<size_t>(M) * (K / 16u));
+            std::vector<uint16_t> sc_q2(M);
+            for (size_t i = 0; i < raw_q2.size(); ++i) raw_q2[i] = static_cast<uint32_t>(i * 0x85EBCA6Bu + 0x2468ACE1u);
+            for (size_t i = 0; i < sc_q2.size(); ++i) sc_q2[i] = (i & 1u) ? 0x3800u : 0x3400u;
+
+            DeviceBuffer d_rw, d_wt, d_ws;
+            REQUIRE_EQ(d_rw.allocate(e.drv, raw_q2.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_wt.allocate(e.drv, static_cast<size_t>(mt) * n_b256 * 128u * 16u), ORBIQ_OK);
+            REQUIRE_EQ(d_ws.allocate(e.drv, sc_q2.size() * 2u), ORBIQ_OK);
+            REQUIRE_EQ(d_rw.copy_from_host(raw_q2.data(), d_rw.size()), ORBIQ_OK);
+            REQUIRE_EQ(d_ws.copy_from_host(sc_q2.data(), d_ws.size()), ORBIQ_OK);
+            REQUIRE_EQ(backend.repack_tiles(OMOE_CODEC_Q2_IHT_F12, d_rw.ptr(), d_wt.ptr(), M, K, e.stream.handle()), ORBIQ_OK);
+
+            const CodecLutDevice lut = CodecLutDevice::for_alu_f12(0.5f, 16u, 5u);
+            check_tc_codec(
+                [&]() { return backend.dense_gemm(OMOE_CODEC_Q2_IHT_F12, d_wt.ptr(), d_ws.ptr(), lut, d_X.ptr(), d_Y.ptr(), N, M, K, seed, rmode, e.stream.handle()); },
+                [&](DevicePtr xt) { return backend.dense_gemv(OMOE_CODEC_Q2_IHT_F12, d_wt.ptr(), d_ws.ptr(), lut, xt, d_Y1.ptr(), M, K, seed, rmode, e.stream.handle()); },
+                1e-4f);
         }
     }
 

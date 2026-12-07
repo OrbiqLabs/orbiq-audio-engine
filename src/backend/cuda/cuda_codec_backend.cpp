@@ -44,6 +44,11 @@ CudaCodecBackend::CudaCodecBackend(CudaCodecBackend&& other) noexcept
       scratch_xi8_(std::move(other.scratch_xi8_)),
       scratch_xsc_(std::move(other.scratch_xsc_)),
       scratch_xsum_(std::move(other.scratch_xsum_)),
+      scratch_moe_sorted_slots_(std::move(other.scratch_moe_sorted_slots_)),
+      scratch_moe_unique_eids_(std::move(other.scratch_moe_unique_eids_)),
+      scratch_moe_group_offsets_(std::move(other.scratch_moe_group_offsets_)),
+      scratch_moe_num_groups_(std::move(other.scratch_moe_num_groups_)),
+      scratch_moe_slot_y_(std::move(other.scratch_moe_slot_y_)),
       on_scratch_realloc_(std::move(other.on_scratch_realloc_)) {
     other.driver_   = nullptr;
     other.registry_ = nullptr;
@@ -52,17 +57,22 @@ CudaCodecBackend::CudaCodecBackend(CudaCodecBackend&& other) noexcept
 
 CudaCodecBackend& CudaCodecBackend::operator=(CudaCodecBackend&& other) noexcept {
     if (this != &other) {
-        driver_             = other.driver_;
-        registry_           = other.registry_;
-        last_error_         = std::move(other.last_error_);
-        scratch_rot_f32_    = std::move(other.scratch_rot_f32_);
-        scratch_xi8_        = std::move(other.scratch_xi8_);
-        scratch_xsc_        = std::move(other.scratch_xsc_);
-        scratch_xsum_       = std::move(other.scratch_xsum_);
-        on_scratch_realloc_ = std::move(other.on_scratch_realloc_);
-        other.driver_             = nullptr;
-        other.registry_           = nullptr;
-        other.on_scratch_realloc_ = nullptr;
+        driver_                    = other.driver_;
+        registry_                  = other.registry_;
+        last_error_                = std::move(other.last_error_);
+        scratch_rot_f32_           = std::move(other.scratch_rot_f32_);
+        scratch_xi8_               = std::move(other.scratch_xi8_);
+        scratch_xsc_               = std::move(other.scratch_xsc_);
+        scratch_xsum_              = std::move(other.scratch_xsum_);
+        scratch_moe_sorted_slots_  = std::move(other.scratch_moe_sorted_slots_);
+        scratch_moe_unique_eids_   = std::move(other.scratch_moe_unique_eids_);
+        scratch_moe_group_offsets_ = std::move(other.scratch_moe_group_offsets_);
+        scratch_moe_num_groups_    = std::move(other.scratch_moe_num_groups_);
+        scratch_moe_slot_y_        = std::move(other.scratch_moe_slot_y_);
+        on_scratch_realloc_        = std::move(other.on_scratch_realloc_);
+        other.driver_              = nullptr;
+        other.registry_            = nullptr;
+        other.on_scratch_realloc_  = nullptr;
     }
     return *this;
 }
@@ -128,6 +138,49 @@ orbiq_status_t CudaCodecBackend::ensure_scratch_q2(size_t rows, uint32_t K) {
     return ORBIQ_OK;
 }
 
+orbiq_status_t CudaCodecBackend::ensure_scratch_moe(uint32_t max_slots, uint32_t out_dim) {
+    if (!driver_ || !driver_->is_open()) return fail(ORBIQ_ERR_CUDA, "CudaDriver is not open");
+    const size_t need_slots  = static_cast<size_t>(max_slots) * sizeof(int32_t);
+    const size_t need_off    = static_cast<size_t>(max_slots + 1u) * sizeof(int32_t);
+    const size_t need_ngrp   = sizeof(uint32_t);
+    const size_t need_slot_y = static_cast<size_t>(max_slots) * out_dim * sizeof(float);
+    const bool grow_s = (scratch_moe_sorted_slots_.size()  < need_slots);
+    const bool grow_u = (scratch_moe_unique_eids_.size()   < need_slots);
+    const bool grow_o = (scratch_moe_group_offsets_.size() < need_off);
+    const bool grow_n = (scratch_moe_num_groups_.size()    < need_ngrp);
+    const bool grow_y = (need_slot_y > 0u && scratch_moe_slot_y_.size() < need_slot_y);
+    if (!grow_s && !grow_u && !grow_o && !grow_n && !grow_y) return ORBIQ_OK;
+
+    DeviceBuffer ns, nu, no, nn, ny;
+    if (grow_s) {
+        const orbiq_status_t st = ns.allocate(*driver_, need_slots);
+        if (st != ORBIQ_OK) return fail(st, "Failed allocating scratch_moe_sorted_slots");
+    }
+    if (grow_u) {
+        const orbiq_status_t st = nu.allocate(*driver_, need_slots);
+        if (st != ORBIQ_OK) return fail(st, "Failed allocating scratch_moe_unique_eids");
+    }
+    if (grow_o) {
+        const orbiq_status_t st = no.allocate(*driver_, need_off);
+        if (st != ORBIQ_OK) return fail(st, "Failed allocating scratch_moe_group_offsets");
+    }
+    if (grow_n) {
+        const orbiq_status_t st = nn.allocate(*driver_, need_ngrp);
+        if (st != ORBIQ_OK) return fail(st, "Failed allocating scratch_moe_num_groups");
+    }
+    if (grow_y) {
+        const orbiq_status_t st = ny.allocate(*driver_, need_slot_y);
+        if (st != ORBIQ_OK) return fail(st, "Failed allocating scratch_moe_slot_y");
+    }
+    if (grow_s) scratch_moe_sorted_slots_  = std::move(ns);
+    if (grow_u) scratch_moe_unique_eids_   = std::move(nu);
+    if (grow_o) scratch_moe_group_offsets_ = std::move(no);
+    if (grow_n) scratch_moe_num_groups_    = std::move(nn);
+    if (grow_y) scratch_moe_slot_y_        = std::move(ny);
+    if (on_scratch_realloc_) on_scratch_realloc_();
+    return ORBIQ_OK;
+}
+
 orbiq_status_t CudaCodecBackend::reserve_scratch(uint32_t max_tokens, uint32_t max_k) {
     if (!driver_ || !driver_->is_open()) return fail(ORBIQ_ERR_CUDA, "CudaDriver is not open");
     if (max_tokens == 0u || max_k < 256u || (max_k % 256u) != 0u) {
@@ -136,7 +189,9 @@ orbiq_status_t CudaCodecBackend::reserve_scratch(uint32_t max_tokens, uint32_t m
     const size_t total = static_cast<size_t>(max_tokens) * static_cast<size_t>(max_k);
     orbiq_status_t st = ensure_scratch_f32(total);
     if (st != ORBIQ_OK) return st;
-    return ensure_scratch_q2(max_tokens, max_k);
+    st = ensure_scratch_q2(max_tokens, max_k);
+    if (st != ORBIQ_OK) return st;
+    return ensure_scratch_moe(std::max<uint32_t>(max_tokens * 8u, 512u), max_k);
 }
 
 // =============================================================================
@@ -526,6 +581,17 @@ orbiq_status_t CudaCodecBackend::dense_gemm_prerot_q4(
     if (!w_tiles || !scales || !lut.ptr || !X_rot_f32 || !Y_batch_f32 || (K % 256u) != 0u) {
         return fail(ORBIQ_ERR_INVALID_ARG, "dense_gemm_prerot_q4 invalid arguments");
     }
+    if (N_tokens >= 16u) {
+        const bool use_bm16 = (N_tokens < 24u) || (M <= 1024u);
+        FunctionHandle fn = require_kernel(use_bm16 ? "gemm_dense_kwt_q4_l16_tc_bm16" : "gemm_dense_kwt_q4_l16_tc_bm32");
+        if (!fn) return ORBIQ_ERR_NOT_FOUND;
+        const uint32_t bm = use_bm16 ? 16u : 32u;
+        const uint32_t gx = (M + 31u) >> 5u;
+        const uint32_t gy = (N_tokens + bm - 1u) / bm;
+        DevicePtr lut_ptr = lut.ptr;
+        void* args[] = {&w_tiles, &scales, &lut_ptr, &X_rot_f32, &Y_batch_f32, &N_tokens, &M, &K};
+        return driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
+    }
     FunctionHandle fn = require_kernel("gemm_dense_kwt_q4_l16");
     if (!fn) return ORBIQ_ERR_NOT_FOUND;
     const uint32_t gx = (M + 127u) >> 7u;
@@ -597,6 +663,16 @@ orbiq_status_t CudaCodecBackend::dense_gemm_prerot_i8(
     }
     if (!w_i8 || !w_sc_fp16 || !X_i8 || !X_sc_f32 || !Y_batch_f32 || K < 256u || (K % 256u) != 0u) {
         return fail(ORBIQ_ERR_INVALID_ARG, "dense_gemm_prerot_i8 invalid arguments");
+    }
+    if (N_tokens >= 16u) {
+        const bool use_bm16 = (N_tokens < 24u) || (M <= 1024u);
+        FunctionHandle fn = require_kernel(use_bm16 ? "gemm_dense_i8_b256_tc_bm16" : "gemm_dense_i8_b256_tc_bm32");
+        if (!fn) return ORBIQ_ERR_NOT_FOUND;
+        const uint32_t bm = use_bm16 ? 16u : 32u;
+        const uint32_t gx = (M + 31u) >> 5u;
+        const uint32_t gy = (N_tokens + bm - 1u) / bm;
+        void* args[] = {&w_i8, &w_sc_fp16, &X_i8, &X_sc_f32, &Y_batch_f32, &N_tokens, &M, &K};
+        return driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
     }
     FunctionHandle fn = require_kernel("gemm_dense_i8_b256");
     if (!fn) return ORBIQ_ERR_NOT_FOUND;
@@ -718,6 +794,16 @@ orbiq_status_t CudaCodecBackend::dense_gemm_prerot_u6(
     }
     if (!w_u6 || !w_sc_u32 || !X_i8 || !X_sc_f32 || !X_sum_i32 || !Y_batch_f32 || K < 256u || (K % 256u) != 0u) {
         return fail(ORBIQ_ERR_INVALID_ARG, "dense_gemm_prerot_u6 invalid arguments");
+    }
+    if (N_tokens >= 16u) {
+        const bool use_bm16 = (N_tokens < 24u) || (M <= 1024u);
+        FunctionHandle fn = require_kernel(use_bm16 ? "gemm_dense_u6_b256_tc_bm16" : "gemm_dense_u6_b256_tc_bm32");
+        if (!fn) return ORBIQ_ERR_NOT_FOUND;
+        const uint32_t bm = use_bm16 ? 16u : 32u;
+        const uint32_t gx = (M + 31u) >> 5u;
+        const uint32_t gy = (N_tokens + bm - 1u) / bm;
+        void* args[] = {&w_u6, &w_sc_u32, &X_i8, &X_sc_f32, &X_sum_i32, &Y_batch_f32, &N_tokens, &M, &K};
+        return driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
     }
     FunctionHandle fn = require_kernel("gemm_dense_u6_b256");
     if (!fn) return ORBIQ_ERR_NOT_FOUND;
@@ -841,13 +927,37 @@ orbiq_status_t CudaCodecBackend::dense_gemv(
         1u, K, rht_seed, rht_mode, stream);
     if (st != ORBIQ_OK) return st;
 
-    DevicePtr xi8  = scratch_xi8_.ptr();
-    DevicePtr xsc  = scratch_xsc_.ptr();
-    DevicePtr xsum = scratch_xsum_.ptr();
+    return dense_gemv_prerot_alu(
+        codec, w_tiles, scales, lut,
+        scratch_xi8_.ptr(), scratch_xsc_.ptr(), scratch_xsum_.ptr(),
+        y_f32, M, K, stream);
+}
+
+orbiq_status_t CudaCodecBackend::dense_gemv_prerot_alu(
+    omoe_codec_id_t       codec,
+    DevicePtr             w_tiles,
+    DevicePtr             scales,
+    const CodecLutDevice& lut,
+    DevicePtr             x_i8,
+    DevicePtr             x_sc_f32,
+    DevicePtr             x_sum_i32,
+    DevicePtr             y_f32,
+    uint32_t              M,
+    uint32_t              K,
+    StreamHandle          stream
+) {
+    if (M == 0u || K == 0u) return ORBIQ_OK;
+    if (!w_tiles || !scales || !x_i8 || !x_sc_f32 || !x_sum_i32 || !y_f32 ||
+        K < 256u || (K % 256u) != 0u || !is_q2_codec(codec)) {
+        return fail(ORBIQ_ERR_INVALID_ARG, "dense_gemv_prerot_alu invalid arguments");
+    }
+
+    DevicePtr xi8  = x_i8;
+    DevicePtr xsc  = x_sc_f32;
+    DevicePtr xsum = x_sum_i32;
     float gamma = lut.gamma;
     const uint32_t gx = (M + 31u) >> 5u;
 
-    // Q2_IHT_F12
     bool is_fast_f12 = false;
     uint32_t tr_mask = 0u, fold_sh = 0u, use_f12 = 0u, is_ih4 = 0u;
     resolve_alu_params(lut, is_fast_f12, tr_mask, fold_sh, use_f12, is_ih4);
@@ -899,7 +1009,7 @@ orbiq_status_t CudaCodecBackend::dense_gemm(
         }
         FunctionHandle fn = require_kernel("gemm_dense_fp16");
         if (!fn) return ORBIQ_ERR_NOT_FOUND;
-        const uint32_t gx = (M + 127u) >> 7u;
+        const uint32_t gx = (M + 7u) >> 3u;
         const uint32_t gy = (N_tokens + 7u) >> 3u;
         void* args[] = {&w_tiles, &x_src, &Y_batch_f32, &N_tokens, &M, &K};
         return driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
@@ -932,9 +1042,39 @@ orbiq_status_t CudaCodecBackend::dense_gemm(
         N_tokens, K, rht_seed, rht_mode, stream);
     if (st != ORBIQ_OK) return st;
 
-    DevicePtr xi8  = scratch_xi8_.ptr();
-    DevicePtr xsc  = scratch_xsc_.ptr();
-    DevicePtr xsum = scratch_xsum_.ptr();
+    return dense_gemm_prerot_alu(
+        codec, w_tiles, scales, lut,
+        scratch_xi8_.ptr(), scratch_xsc_.ptr(), scratch_xsum_.ptr(),
+        Y_batch_f32, N_tokens, M, K, stream);
+}
+
+orbiq_status_t CudaCodecBackend::dense_gemm_prerot_alu(
+    omoe_codec_id_t       codec,
+    DevicePtr             w_tiles,
+    DevicePtr             scales,
+    const CodecLutDevice& lut,
+    DevicePtr             X_i8,
+    DevicePtr             X_sc_f32,
+    DevicePtr             X_sum_i32,
+    DevicePtr             Y_batch_f32,
+    uint32_t              N_tokens,
+    uint32_t              M,
+    uint32_t              K,
+    StreamHandle          stream
+) {
+    if (N_tokens == 0u || M == 0u || K == 0u) return ORBIQ_OK;
+    if (N_tokens == 1u) {
+        return dense_gemv_prerot_alu(
+            codec, w_tiles, scales, lut, X_i8, X_sc_f32, X_sum_i32, Y_batch_f32, M, K, stream);
+    }
+    if (!w_tiles || !scales || !X_i8 || !X_sc_f32 || !X_sum_i32 || !Y_batch_f32 ||
+        K < 256u || (K % 256u) != 0u || !is_q2_codec(codec)) {
+        return fail(ORBIQ_ERR_INVALID_ARG, "dense_gemm_prerot_alu invalid arguments");
+    }
+
+    DevicePtr xi8  = X_i8;
+    DevicePtr xsc  = X_sc_f32;
+    DevicePtr xsum = X_sum_i32;
     float gamma = lut.gamma;
     const uint32_t gx = (M + 127u) >> 7u;
     const uint32_t gy = (N_tokens + 7u) >> 3u;
@@ -942,6 +1082,28 @@ orbiq_status_t CudaCodecBackend::dense_gemm(
     bool is_fast_f12 = false;
     uint32_t tr_mask = 0u, fold_sh = 0u, use_f12 = 0u, is_ih4 = 0u;
     resolve_alu_params(lut, is_fast_f12, tr_mask, fold_sh, use_f12, is_ih4);
+    if (N_tokens >= 16u) {
+        const bool use_bm16 = (N_tokens < 24u) || (M <= 1024u);
+        const uint32_t bm = use_bm16 ? 16u : 32u;
+        const uint32_t gx_tc = (M + 31u) >> 5u;
+        const uint32_t gy_tc = (N_tokens + bm - 1u) / bm;
+        if (is_fast_f12) {
+            FunctionHandle fn = require_kernel(use_bm16 ? "gemm_dense_alu_f12_tc_bm16" : "gemm_dense_alu_f12_tc_bm32");
+            if (!fn) return ORBIQ_ERR_NOT_FOUND;
+            void* args[] = {
+                &w_tiles, &scales, &xi8, &xsc, &xsum, &Y_batch_f32,
+                &N_tokens, &M, &K, &gamma
+            };
+            return driver_->launch_kernel(fn, gx_tc, gy_tc, 1u, 128u, 1u, 1u, 0u, stream, args);
+        }
+        FunctionHandle fn = require_kernel(use_bm16 ? "gemm_dense_alu_generic_tc_bm16" : "gemm_dense_alu_generic_tc_bm32");
+        if (!fn) return ORBIQ_ERR_NOT_FOUND;
+        void* args[] = {
+            &w_tiles, &scales, &xi8, &xsc, &xsum, &Y_batch_f32,
+            &N_tokens, &M, &K, &gamma, &tr_mask, &fold_sh, &use_f12, &is_ih4
+        };
+        return driver_->launch_kernel(fn, gx_tc, gy_tc, 1u, 128u, 1u, 1u, 0u, stream, args);
+    }
     if (is_fast_f12) {
         FunctionHandle fn = require_kernel("gemm_dense_alu_f12");
         if (!fn) return ORBIQ_ERR_NOT_FOUND;
@@ -1045,8 +1207,64 @@ orbiq_status_t CudaCodecBackend::moe_gate_up_swiglu_dev(
     if (total_slots64 > 65535ULL) {
         return fail(ORBIQ_ERR_INVALID_ARG, "moe_gate_up_swiglu_dev batch_size * top_k exceeds gridDim.y limit");
     }
+    const uint32_t total_slots = static_cast<uint32_t>(total_slots64);
+    const bool use_grouped = (batch_size >= 4u && num_experts > 0u && num_experts <= 511u);
+    if (use_grouped) {
+        orbiq_status_t st = ensure_scratch_moe(total_slots);
+        if (st != ORBIQ_OK) return st;
+        FunctionHandle grp_fn = require_kernel("moe_group_slots_u32");
+        if (!grp_fn) return ORBIQ_ERR_NOT_FOUND;
+        DevicePtr p_sorted = scratch_moe_sorted_slots_.ptr();
+        DevicePtr p_ueids  = scratch_moe_unique_eids_.ptr();
+        DevicePtr p_offs   = scratch_moe_group_offsets_.ptr();
+        DevicePtr p_ngrp   = scratch_moe_num_groups_.ptr();
+        uint32_t  ts_arg   = total_slots;
+        void* grp_args[] = {&d_topk_ids_i32, &p_sorted, &p_ueids, &p_offs, &p_ngrp, &ts_arg, &num_experts};
+        st = driver_->launch_kernel(grp_fn, 1u, 1u, 1u, 256u, 1u, 1u, 0u, stream, grp_args);
+        if (st != ORBIQ_OK) return st;
+
+        const uint32_t gx = (inter_stride + 127u) >> 7u;
+        const uint32_t gy = total_slots;
+        if (codec == OMOE_CODEC_Q4_KWT_L16) {
+            if (!lut.ptr) return fail(ORBIQ_ERR_INVALID_ARG, "Q4 MoE requires non-null LUT");
+            FunctionHandle fn = require_kernel("moe_gu_kwt_q4_l16_grouped_dev");
+            if (!fn) return ORBIQ_ERR_NOT_FOUND;
+            DevicePtr lut_ptr = lut.ptr;
+            void* args[] = {
+                &d_layer_table, &p_sorted, &p_ueids, &p_offs, &p_ngrp,
+                &lut_ptr, &x_data, &h_out_f32, &top_k, &inter_stride, &in_dim, &num_experts
+            };
+            return driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
+        }
+        if (!x_scales) return fail(ORBIQ_ERR_INVALID_ARG, "Q2 moe_gate_up_swiglu_dev requires x_scales");
+        float gamma = lut.gamma;
+        if (codec == OMOE_CODEC_Q2_IHT_F12) {
+            bool is_fast_f12 = false;
+            uint32_t tr_mask = 0u, fold_sh = 0u, use_f12 = 0u, is_ih4 = 0u;
+            resolve_alu_params(lut, is_fast_f12, tr_mask, fold_sh, use_f12, is_ih4);
+            if (is_fast_f12) {
+                FunctionHandle fn = require_kernel("moe_gu_alu_f12_grouped_dev");
+                if (!fn) return ORBIQ_ERR_NOT_FOUND;
+                void* args[] = {
+                    &d_layer_table, &p_sorted, &p_ueids, &p_offs, &p_ngrp,
+                    &x_data, &x_scales, &x_sum, &h_out_f32, &top_k, &inter_stride, &in_dim, &gamma, &num_experts
+                };
+                return driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
+            }
+            FunctionHandle fn = require_kernel("moe_gu_alu_generic_grouped_dev");
+            if (!fn) return ORBIQ_ERR_NOT_FOUND;
+            void* args[] = {
+                &d_layer_table, &p_sorted, &p_ueids, &p_offs, &p_ngrp,
+                &x_data, &x_scales, &x_sum, &h_out_f32, &top_k, &inter_stride, &in_dim, &gamma,
+                &tr_mask, &fold_sh, &use_f12, &is_ih4, &num_experts
+            };
+            return driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
+        }
+        return fail(ORBIQ_ERR_UNSUPPORTED, "Unsupported codec in moe_gate_up_swiglu_dev");
+    }
+
     const uint32_t gx = (inter_stride + 31u) >> 5u;
-    const uint32_t gy = static_cast<uint32_t>(total_slots64);
+    const uint32_t gy = total_slots;
 
     if (codec == OMOE_CODEC_Q4_KWT_L16) {
         if (!lut.ptr) return fail(ORBIQ_ERR_INVALID_ARG, "Q4 MoE requires non-null LUT");
@@ -1116,6 +1334,71 @@ orbiq_status_t CudaCodecBackend::moe_down_reduce_dev(
         inter_stride < 256u || (inter_stride % 256u) != 0u) {
         return fail(ORBIQ_ERR_INVALID_ARG, "moe_down_reduce_dev invalid arguments");
     }
+    const uint64_t total_slots64 = static_cast<uint64_t>(batch_size) * top_k;
+    const bool use_grouped = (batch_size >= 4u && num_experts > 0u && num_experts <= 511u && total_slots64 <= 65535ULL);
+    if (use_grouped) {
+        const uint32_t total_slots = static_cast<uint32_t>(total_slots64);
+        orbiq_status_t st = ensure_scratch_moe(total_slots, out_dim);
+        if (st != ORBIQ_OK) return st;
+        FunctionHandle grp_fn = require_kernel("moe_group_slots_u32");
+        if (!grp_fn) return ORBIQ_ERR_NOT_FOUND;
+        FunctionHandle red_fn = require_kernel("moe_reduce_slots_f32");
+        if (!red_fn) return ORBIQ_ERR_NOT_FOUND;
+        DevicePtr p_sorted = scratch_moe_sorted_slots_.ptr();
+        DevicePtr p_ueids  = scratch_moe_unique_eids_.ptr();
+        DevicePtr p_offs   = scratch_moe_group_offsets_.ptr();
+        DevicePtr p_ngrp   = scratch_moe_num_groups_.ptr();
+        DevicePtr p_slot_y = scratch_moe_slot_y_.ptr();
+        uint32_t  ts_arg   = total_slots;
+        void* grp_args[] = {&d_topk_ids_i32, &p_sorted, &p_ueids, &p_offs, &p_ngrp, &ts_arg, &num_experts};
+        st = driver_->launch_kernel(grp_fn, 1u, 1u, 1u, 256u, 1u, 1u, 0u, stream, grp_args);
+        if (st != ORBIQ_OK) return st;
+
+        const uint32_t gx = (out_dim + 127u) >> 7u;
+        const uint32_t gy = total_slots;
+        if (codec == OMOE_CODEC_Q4_KWT_L16) {
+            if (!lut.ptr) return fail(ORBIQ_ERR_INVALID_ARG, "Q4 MoE down requires non-null LUT");
+            FunctionHandle fn = require_kernel("moe_dn_kwt_q4_l16_grouped_dev");
+            if (!fn) return ORBIQ_ERR_NOT_FOUND;
+            DevicePtr lut_ptr = lut.ptr;
+            void* args[] = {
+                &d_layer_table, &p_sorted, &p_ueids, &p_offs, &p_ngrp, &d_topk_w_f32,
+                &lut_ptr, &h_data, &p_slot_y, &top_k, &out_dim, &inter_stride, &num_experts
+            };
+            st = driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
+        } else if (codec == OMOE_CODEC_Q2_IHT_F12) {
+            if (!h_scales) return fail(ORBIQ_ERR_INVALID_ARG, "Q2 moe_down_reduce_dev requires h_scales");
+            float gamma = lut.gamma;
+            bool is_fast_f12 = false;
+            uint32_t tr_mask = 0u, fold_sh = 0u, use_f12 = 0u, is_ih4 = 0u;
+            resolve_alu_params(lut, is_fast_f12, tr_mask, fold_sh, use_f12, is_ih4);
+            if (is_fast_f12) {
+                FunctionHandle fn = require_kernel("moe_dn_alu_f12_grouped_dev");
+                if (!fn) return ORBIQ_ERR_NOT_FOUND;
+                void* args[] = {
+                    &d_layer_table, &p_sorted, &p_ueids, &p_offs, &p_ngrp, &d_topk_w_f32,
+                    &h_data, &h_scales, &h_sum, &p_slot_y, &top_k, &out_dim, &inter_stride, &gamma, &num_experts
+                };
+                st = driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
+            } else {
+                FunctionHandle fn = require_kernel("moe_dn_alu_generic_grouped_dev");
+                if (!fn) return ORBIQ_ERR_NOT_FOUND;
+                void* args[] = {
+                    &d_layer_table, &p_sorted, &p_ueids, &p_offs, &p_ngrp, &d_topk_w_f32,
+                    &h_data, &h_scales, &h_sum, &p_slot_y, &top_k, &out_dim, &inter_stride, &gamma,
+                    &tr_mask, &fold_sh, &use_f12, &is_ih4, &num_experts
+                };
+                st = driver_->launch_kernel(fn, gx, gy, 1u, 128u, 1u, 1u, 0u, stream, args);
+            }
+        } else {
+            return fail(ORBIQ_ERR_UNSUPPORTED, "Unsupported codec in moe_down_reduce_dev");
+        }
+        if (st != ORBIQ_OK) return st;
+
+        void* red_args[] = {&p_slot_y, &y_out_f32, &batch_size, &top_k, &out_dim};
+        return driver_->launch_kernel(red_fn, gx, batch_size, 1u, 128u, 1u, 1u, 0u, stream, red_args);
+    }
+
     const uint32_t gx = (out_dim + 31u) >> 5u;
     const uint32_t gy = batch_size;
 

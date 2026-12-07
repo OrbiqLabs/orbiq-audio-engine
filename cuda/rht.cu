@@ -86,191 +86,80 @@ void rht256_f32_kernel(
 
 // =============================================================================
 // 3. Single-Launch CTA RHT-Full Forward/Inverse & Fused RHT-Full->INT8 Quant
-//    Static unrolled register butterflies for K = 512, 1024, 2048, 4096 (loc=0B)
+//    Template-parameterized for K = 512, 1024, 2048, 4096 (loc=0B)
 // =============================================================================
 
-// K = 512 (n_blk = 2, 64 threads, 2 KB SMEM)
-extern "C" __global__ __launch_bounds__(64, 8)
-void rht_full_f32_k512(
-    const float* __restrict__ x_in,
-    float*       __restrict__ y_out,
-    u32 n_rows,
-    u64 rht_seed,
-    int inverse
-) {
-    const u32 row = blockIdx.x;
-    if (row >= n_rows) return;
-    __shared__ float s_buf[2][256];
-    const u32 tid = threadIdx.x, wid = tid >> 5u, lane = tid & 31u;
-    const float* xr = x_in + (size_t)row * 512ULL;
-    float* yr = y_out + (size_t)row * 512ULL;
-    const float norm = 0.04419417382415922f; // 1 / sqrt(512)
+__device__ __forceinline__ float rht_norm_from_nblk(u32 n_b) {
+    if (n_b == 2u) return 0.04419417382415922f; // 1 / sqrt(512)
+    if (n_b == 4u) return 0.03125f;             // 1 / sqrt(1024)
+    if (n_b == 8u) return 0.02209708691207961f; // 1 / sqrt(2048)
+    return 0.015625f;                           // 1 / sqrt(4096)
+}
 
-    if (!inverse) {
-        float v[8];
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(wid << 8u) + (lane << 3u) + i];
-        apply_splitmix_signs8(v, wid, lane, rht_seed);
-        fwht256_warp_unscaled(v, lane);
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) s_buf[wid][(lane << 3u) + i] = v[i];
-        __syncthreads();
-        for (u32 idx = tid; idx < 256u; idx += 64u) {
-            float a = s_buf[0][idx], b = s_buf[1][idx];
+template <bool SRC_GLOBAL, bool DST_GLOBAL, u32 N_THREADS, u32 MAX_NB = 16u>
+__device__ __forceinline__ void fwht_axis_pass(
+    const float* src,
+    float s_buf[][256],
+    float* dst,
+    u32 tid,
+    u32 n_b,
+    float norm
+) {
+    auto rd = [&](u32 b, u32 idx) -> float {
+        return SRC_GLOBAL ? src[((size_t)b << 8u) + idx] : s_buf[b][idx];
+    };
+    auto wr = [&](u32 b, u32 idx, float v) {
+        if (DST_GLOBAL) dst[((size_t)b << 8u) + idx] = v;
+        else            s_buf[b][idx] = v;
+    };
+
+    if (MAX_NB == 2u || n_b == 2u) {
+        for (u32 idx = tid; idx < 256u; idx += N_THREADS) {
+            float a = rd(0u, idx), b = rd(1u, idx);
             fwht2_reg(a, b);
-            yr[idx] = a * norm;
-            yr[256u + idx] = b * norm;
+            wr(0u, idx, a * norm); wr(1u, idx, b * norm);
         }
-    } else {
-        for (u32 idx = tid; idx < 256u; idx += 64u) {
-            float a = xr[idx], b = xr[256u + idx];
-            fwht2_reg(a, b);
-            s_buf[0][idx] = a;
-            s_buf[1][idx] = b;
-        }
-        __syncthreads();
-        float v[8];
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) v[i] = s_buf[wid][(lane << 3u) + i];
-        fwht256_warp_unscaled(v, lane);
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) v[i] *= norm;
-        apply_splitmix_signs8(v, wid, lane, rht_seed);
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) yr[(wid << 8u) + (lane << 3u) + i] = v[i];
-    }
-}
-
-extern "C" __global__ __launch_bounds__(64, 8)
-void rht_full_quant_i8_k512(
-    const float* __restrict__ x_in,
-    i32*         __restrict__ out_xi8,
-    float*       __restrict__ out_sc,
-    i32*         __restrict__ out_sum,
-    u32 n_batch,
-    u64 rht_seed
-) {
-    const u32 batch = blockIdx.x;
-    if (batch >= n_batch) return;
-    __shared__ float s_buf[2][256];
-    const u32 tid = threadIdx.x, wid = tid >> 5u, lane = tid & 31u;
-    const float* xr = x_in + (size_t)batch * 512ULL;
-    const float norm = 0.04419417382415922f;
-
-    float v[8];
-    #pragma unroll
-    for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(wid << 8u) + (lane << 3u) + i];
-    apply_splitmix_signs8(v, wid, lane, rht_seed);
-    fwht256_warp_unscaled(v, lane);
-    #pragma unroll
-    for (u32 i = 0u; i < 8u; ++i) s_buf[wid][(lane << 3u) + i] = v[i];
-    __syncthreads();
-    for (u32 idx = tid; idx < 256u; idx += 64u) {
-        float a = s_buf[0][idx], b = s_buf[1][idx];
-        fwht2_reg(a, b);
-        s_buf[0][idx] = a * norm;
-        s_buf[1][idx] = b * norm;
-    }
-    __syncthreads();
-    #pragma unroll
-    for (u32 i = 0u; i < 8u; ++i) v[i] = s_buf[wid][(lane << 3u) + i];
-    i32* dst_w = out_xi8 + (size_t)batch * 128ULL + ((size_t)wid << 6u);
-    const size_t blk_idx = (size_t)batch * 2ULL + wid;
-    quant_warp_i8_sum(v, 1.0f, dst_w, out_sc + blk_idx, out_sum ? (out_sum + blk_idx) : nullptr, lane);
-}
-
-// K = 1024 (n_blk = 4, 128 threads, 4 KB SMEM)
-extern "C" __global__ __launch_bounds__(128, 6)
-void rht_full_f32_k1024(
-    const float* __restrict__ x_in,
-    float*       __restrict__ y_out,
-    u32 n_rows,
-    u64 rht_seed,
-    int inverse
-) {
-    const u32 row = blockIdx.x;
-    if (row >= n_rows) return;
-    __shared__ float s_buf[4][256];
-    const u32 tid = threadIdx.x, wid = tid >> 5u, lane = tid & 31u;
-    const float* xr = x_in + (size_t)row * 1024ULL;
-    float* yr = y_out + (size_t)row * 1024ULL;
-    const float norm = 0.03125f; // 1 / 32
-
-    if (!inverse) {
-        float v[8];
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(wid << 8u) + (lane << 3u) + i];
-        apply_splitmix_signs8(v, wid, lane, rht_seed);
-        fwht256_warp_unscaled(v, lane);
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) s_buf[wid][(lane << 3u) + i] = v[i];
-        __syncthreads();
-        for (u32 idx = tid; idx < 256u; idx += 128u) {
-            float t0 = s_buf[0][idx], t1 = s_buf[1][idx], t2 = s_buf[2][idx], t3 = s_buf[3][idx];
+    } else if (MAX_NB >= 4u && n_b == 4u) {
+        for (u32 idx = tid; idx < 256u; idx += N_THREADS) {
+            float t0 = rd(0u, idx), t1 = rd(1u, idx), t2 = rd(2u, idx), t3 = rd(3u, idx);
             fwht4_reg(t0, t1, t2, t3);
-            yr[0u + idx] = t0 * norm; yr[256u + idx] = t1 * norm;
-            yr[512u + idx] = t2 * norm; yr[768u + idx] = t3 * norm;
+            wr(0u, idx, t0 * norm); wr(1u, idx, t1 * norm);
+            wr(2u, idx, t2 * norm); wr(3u, idx, t3 * norm);
         }
-    } else {
-        for (u32 idx = tid; idx < 256u; idx += 128u) {
-            float t0 = xr[0u + idx], t1 = xr[256u + idx], t2 = xr[512u + idx], t3 = xr[768u + idx];
-            fwht4_reg(t0, t1, t2, t3);
-            s_buf[0][idx] = t0; s_buf[1][idx] = t1; s_buf[2][idx] = t2; s_buf[3][idx] = t3;
+    } else if (MAX_NB >= 8u && n_b == 8u) {
+        for (u32 idx = tid; idx < 256u; idx += N_THREADS) {
+            float t0 = rd(0u, idx), t1 = rd(1u, idx), t2 = rd(2u, idx), t3 = rd(3u, idx);
+            float t4 = rd(4u, idx), t5 = rd(5u, idx), t6 = rd(6u, idx), t7 = rd(7u, idx);
+            fwht8_reg(t0, t1, t2, t3, t4, t5, t6, t7);
+            wr(0u, idx, t0 * norm); wr(1u, idx, t1 * norm);
+            wr(2u, idx, t2 * norm); wr(3u, idx, t3 * norm);
+            wr(4u, idx, t4 * norm); wr(5u, idx, t5 * norm);
+            wr(6u, idx, t6 * norm); wr(7u, idx, t7 * norm);
         }
-        __syncthreads();
-        float v[8];
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) v[i] = s_buf[wid][(lane << 3u) + i];
-        fwht256_warp_unscaled(v, lane);
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) v[i] *= norm;
-        apply_splitmix_signs8(v, wid, lane, rht_seed);
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) yr[(wid << 8u) + (lane << 3u) + i] = v[i];
+    } else if (MAX_NB >= 16u) {
+        for (u32 idx = tid; idx < 256u; idx += N_THREADS) {
+            float a0 = rd( 0u, idx), a1 = rd( 1u, idx), a2 = rd( 2u, idx), a3 = rd( 3u, idx);
+            float a4 = rd( 4u, idx), a5 = rd( 5u, idx), a6 = rd( 6u, idx), a7 = rd( 7u, idx);
+            float b0 = rd( 8u, idx), b1 = rd( 9u, idx), b2 = rd(10u, idx), b3 = rd(11u, idx);
+            float b4 = rd(12u, idx), b5 = rd(13u, idx), b6 = rd(14u, idx), b7 = rd(15u, idx);
+            fwht8_reg(a0, a1, a2, a3, a4, a5, a6, a7);
+            fwht8_reg(b0, b1, b2, b3, b4, b5, b6, b7);
+            fwht2_reg(a0, b0); fwht2_reg(a1, b1); fwht2_reg(a2, b2); fwht2_reg(a3, b3);
+            fwht2_reg(a4, b4); fwht2_reg(a5, b5); fwht2_reg(a6, b6); fwht2_reg(a7, b7);
+            wr( 0u, idx, a0 * norm); wr( 1u, idx, a1 * norm);
+            wr( 2u, idx, a2 * norm); wr( 3u, idx, a3 * norm);
+            wr( 4u, idx, a4 * norm); wr( 5u, idx, a5 * norm);
+            wr( 6u, idx, a6 * norm); wr( 7u, idx, a7 * norm);
+            wr( 8u, idx, b0 * norm); wr( 9u, idx, b1 * norm);
+            wr(10u, idx, b2 * norm); wr(11u, idx, b3 * norm);
+            wr(12u, idx, b4 * norm); wr(13u, idx, b5 * norm);
+            wr(14u, idx, b6 * norm); wr(15u, idx, b7 * norm);
+        }
     }
 }
 
-extern "C" __global__ __launch_bounds__(128, 6)
-void rht_full_quant_i8_k1024(
-    const float* __restrict__ x_in,
-    i32*         __restrict__ out_xi8,
-    float*       __restrict__ out_sc,
-    i32*         __restrict__ out_sum,
-    u32 n_batch,
-    u64 rht_seed
-) {
-    const u32 batch = blockIdx.x;
-    if (batch >= n_batch) return;
-    __shared__ float s_buf[4][256];
-    const u32 tid = threadIdx.x, wid = tid >> 5u, lane = tid & 31u;
-    const float* xr = x_in + (size_t)batch * 1024ULL;
-    const float norm = 0.03125f;
-
-    float v[8];
-    #pragma unroll
-    for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(wid << 8u) + (lane << 3u) + i];
-    apply_splitmix_signs8(v, wid, lane, rht_seed);
-    fwht256_warp_unscaled(v, lane);
-    #pragma unroll
-    for (u32 i = 0u; i < 8u; ++i) s_buf[wid][(lane << 3u) + i] = v[i];
-    __syncthreads();
-    for (u32 idx = tid; idx < 256u; idx += 128u) {
-        float t0 = s_buf[0][idx], t1 = s_buf[1][idx], t2 = s_buf[2][idx], t3 = s_buf[3][idx];
-        fwht4_reg(t0, t1, t2, t3);
-        s_buf[0][idx] = t0 * norm; s_buf[1][idx] = t1 * norm;
-        s_buf[2][idx] = t2 * norm; s_buf[3][idx] = t3 * norm;
-    }
-    __syncthreads();
-    #pragma unroll
-    for (u32 i = 0u; i < 8u; ++i) v[i] = s_buf[wid][(lane << 3u) + i];
-    i32* dst_w = out_xi8 + (size_t)batch * 256ULL + ((size_t)wid << 6u);
-    const size_t blk_idx = (size_t)batch * 4ULL + wid;
-    quant_warp_i8_sum(v, 1.0f, dst_w, out_sc + blk_idx, out_sum ? (out_sum + blk_idx) : nullptr, lane);
-}
-
-// K = 2048 (n_blk = 8, 256 threads, 8 KB SMEM)
-extern "C" __global__ __launch_bounds__(256, 4)
-void rht_full_f32_k2048(
+template <u32 N_BLK, u32 N_THREADS>
+__device__ __forceinline__ void rht_full_f32_impl(
     const float* __restrict__ x_in,
     float*       __restrict__ y_out,
     u32 n_rows,
@@ -279,107 +168,17 @@ void rht_full_f32_k2048(
 ) {
     const u32 row = blockIdx.x;
     if (row >= n_rows) return;
-    __shared__ float s_buf[8][256];
+    __shared__ float s_buf[N_BLK][256];
     const u32 tid = threadIdx.x, wid = tid >> 5u, lane = tid & 31u;
-    const float* xr = x_in + (size_t)row * 2048ULL;
-    float* yr = y_out + (size_t)row * 2048ULL;
-    const float norm = 0.02209708691207961f; // 1 / sqrt(2048)
-
-    if (!inverse) {
-        float v[8];
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(wid << 8u) + (lane << 3u) + i];
-        apply_splitmix_signs8(v, wid, lane, rht_seed);
-        fwht256_warp_unscaled(v, lane);
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) s_buf[wid][(lane << 3u) + i] = v[i];
-        __syncthreads();
-        float t0 = s_buf[0][tid], t1 = s_buf[1][tid], t2 = s_buf[2][tid], t3 = s_buf[3][tid];
-        float t4 = s_buf[4][tid], t5 = s_buf[5][tid], t6 = s_buf[6][tid], t7 = s_buf[7][tid];
-        fwht8_reg(t0, t1, t2, t3, t4, t5, t6, t7);
-        yr[   0u + tid] = t0 * norm; yr[ 256u + tid] = t1 * norm;
-        yr[ 512u + tid] = t2 * norm; yr[ 768u + tid] = t3 * norm;
-        yr[1024u + tid] = t4 * norm; yr[1280u + tid] = t5 * norm;
-        yr[1536u + tid] = t6 * norm; yr[1792u + tid] = t7 * norm;
-    } else {
-        float t0 = xr[   0u + tid], t1 = xr[ 256u + tid], t2 = xr[ 512u + tid], t3 = xr[ 768u + tid];
-        float t4 = xr[1024u + tid], t5 = xr[1280u + tid], t6 = xr[1536u + tid], t7 = xr[1792u + tid];
-        fwht8_reg(t0, t1, t2, t3, t4, t5, t6, t7);
-        s_buf[0][tid] = t0; s_buf[1][tid] = t1; s_buf[2][tid] = t2; s_buf[3][tid] = t3;
-        s_buf[4][tid] = t4; s_buf[5][tid] = t5; s_buf[6][tid] = t6; s_buf[7][tid] = t7;
-        __syncthreads();
-        float v[8];
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) v[i] = s_buf[wid][(lane << 3u) + i];
-        fwht256_warp_unscaled(v, lane);
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) v[i] *= norm;
-        apply_splitmix_signs8(v, wid, lane, rht_seed);
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) yr[(wid << 8u) + (lane << 3u) + i] = v[i];
-    }
-}
-
-extern "C" __global__ __launch_bounds__(256, 4)
-void rht_full_quant_i8_k2048(
-    const float* __restrict__ x_in,
-    i32*         __restrict__ out_xi8,
-    float*       __restrict__ out_sc,
-    i32*         __restrict__ out_sum,
-    u32 n_batch,
-    u64 rht_seed
-) {
-    const u32 batch = blockIdx.x;
-    if (batch >= n_batch) return;
-    __shared__ float s_buf[8][256];
-    const u32 tid = threadIdx.x, wid = tid >> 5u, lane = tid & 31u;
-    const float* xr = x_in + (size_t)batch * 2048ULL;
-    const float norm = 0.02209708691207961f;
-
-    float v[8];
-    #pragma unroll
-    for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(wid << 8u) + (lane << 3u) + i];
-    apply_splitmix_signs8(v, wid, lane, rht_seed);
-    fwht256_warp_unscaled(v, lane);
-    #pragma unroll
-    for (u32 i = 0u; i < 8u; ++i) s_buf[wid][(lane << 3u) + i] = v[i];
-    __syncthreads();
-    float t0 = s_buf[0][tid], t1 = s_buf[1][tid], t2 = s_buf[2][tid], t3 = s_buf[3][tid];
-    float t4 = s_buf[4][tid], t5 = s_buf[5][tid], t6 = s_buf[6][tid], t7 = s_buf[7][tid];
-    fwht8_reg(t0, t1, t2, t3, t4, t5, t6, t7);
-    s_buf[0][tid] = t0 * norm; s_buf[1][tid] = t1 * norm;
-    s_buf[2][tid] = t2 * norm; s_buf[3][tid] = t3 * norm;
-    s_buf[4][tid] = t4 * norm; s_buf[5][tid] = t5 * norm;
-    s_buf[6][tid] = t6 * norm; s_buf[7][tid] = t7 * norm;
-    __syncthreads();
-    #pragma unroll
-    for (u32 i = 0u; i < 8u; ++i) v[i] = s_buf[wid][(lane << 3u) + i];
-    i32* dst_w = out_xi8 + (size_t)batch * 512ULL + ((size_t)wid << 6u);
-    const size_t blk_idx = (size_t)batch * 8ULL + wid;
-    quant_warp_i8_sum(v, 1.0f, dst_w, out_sc + blk_idx, out_sum ? (out_sum + blk_idx) : nullptr, lane);
-}
-
-// K = 4096 (n_blk = 16, 256 threads, 16 KB SMEM)
-extern "C" __global__ __launch_bounds__(256, 2)
-void rht_full_f32_k4096(
-    const float* __restrict__ x_in,
-    float*       __restrict__ y_out,
-    u32 n_rows,
-    u64 rht_seed,
-    int inverse
-) {
-    const u32 row = blockIdx.x;
-    if (row >= n_rows) return;
-    __shared__ float s_buf[16][256];
-    const u32 tid = threadIdx.x, wid = tid >> 5u, lane = tid & 31u;
-    const float* xr = x_in + (size_t)row * 4096ULL;
-    float* yr = y_out + (size_t)row * 4096ULL;
-    const float norm = 0.015625f; // 1 / 64
+    constexpr u32 N_WARPS = N_THREADS >> 5u;
+    const size_t k_dim = (size_t)N_BLK << 8u;
+    const float* xr = x_in + (size_t)row * k_dim;
+    float*       yr = y_out + (size_t)row * k_dim;
+    const float  norm = rht_norm_from_nblk(N_BLK);
 
     if (!inverse) {
         #pragma unroll
-        for (u32 p = 0u; p < 2u; ++p) {
-            const u32 b = wid + p * 8u;
+        for (u32 b = wid; b < N_BLK; b += N_WARPS) {
             float v[8];
             #pragma unroll
             for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(b << 8u) + (lane << 3u) + i];
@@ -389,39 +188,12 @@ void rht_full_f32_k4096(
             for (u32 i = 0u; i < 8u; ++i) s_buf[b][(lane << 3u) + i] = v[i];
         }
         __syncthreads();
-        float a0 = s_buf[ 0][tid], a1 = s_buf[ 1][tid], a2 = s_buf[ 2][tid], a3 = s_buf[ 3][tid];
-        float a4 = s_buf[ 4][tid], a5 = s_buf[ 5][tid], a6 = s_buf[ 6][tid], a7 = s_buf[ 7][tid];
-        float b0 = s_buf[ 8][tid], b1 = s_buf[ 9][tid], b2 = s_buf[10][tid], b3 = s_buf[11][tid];
-        float b4 = s_buf[12][tid], b5 = s_buf[13][tid], b6 = s_buf[14][tid], b7 = s_buf[15][tid];
-        fwht8_reg(a0, a1, a2, a3, a4, a5, a6, a7);
-        fwht8_reg(b0, b1, b2, b3, b4, b5, b6, b7);
-        fwht2_reg(a0, b0); fwht2_reg(a1, b1); fwht2_reg(a2, b2); fwht2_reg(a3, b3);
-        fwht2_reg(a4, b4); fwht2_reg(a5, b5); fwht2_reg(a6, b6); fwht2_reg(a7, b7);
-        yr[   0u + tid] = a0 * norm; yr[ 256u + tid] = a1 * norm;
-        yr[ 512u + tid] = a2 * norm; yr[ 768u + tid] = a3 * norm;
-        yr[1024u + tid] = a4 * norm; yr[1280u + tid] = a5 * norm;
-        yr[1536u + tid] = a6 * norm; yr[1792u + tid] = a7 * norm;
-        yr[2048u + tid] = b0 * norm; yr[2304u + tid] = b1 * norm;
-        yr[2560u + tid] = b2 * norm; yr[2816u + tid] = b3 * norm;
-        yr[3072u + tid] = b4 * norm; yr[3328u + tid] = b5 * norm;
-        yr[3584u + tid] = b6 * norm; yr[3840u + tid] = b7 * norm;
+        fwht_axis_pass<false, true, N_THREADS>(nullptr, s_buf, yr, tid, N_BLK, norm);
     } else {
-        float a0 = xr[   0u + tid], a1 = xr[ 256u + tid], a2 = xr[ 512u + tid], a3 = xr[ 768u + tid];
-        float a4 = xr[1024u + tid], a5 = xr[1280u + tid], a6 = xr[1536u + tid], a7 = xr[1792u + tid];
-        float b0 = xr[2048u + tid], b1 = xr[2304u + tid], b2 = xr[2560u + tid], b3 = xr[2816u + tid];
-        float b4 = xr[3072u + tid], b5 = xr[3328u + tid], b6 = xr[3584u + tid], b7 = xr[3840u + tid];
-        fwht8_reg(a0, a1, a2, a3, a4, a5, a6, a7);
-        fwht8_reg(b0, b1, b2, b3, b4, b5, b6, b7);
-        fwht2_reg(a0, b0); fwht2_reg(a1, b1); fwht2_reg(a2, b2); fwht2_reg(a3, b3);
-        fwht2_reg(a4, b4); fwht2_reg(a5, b5); fwht2_reg(a6, b6); fwht2_reg(a7, b7);
-        s_buf[ 0][tid] = a0; s_buf[ 1][tid] = a1; s_buf[ 2][tid] = a2; s_buf[ 3][tid] = a3;
-        s_buf[ 4][tid] = a4; s_buf[ 5][tid] = a5; s_buf[ 6][tid] = a6; s_buf[ 7][tid] = a7;
-        s_buf[ 8][tid] = b0; s_buf[ 9][tid] = b1; s_buf[10][tid] = b2; s_buf[11][tid] = b3;
-        s_buf[12][tid] = b4; s_buf[13][tid] = b5; s_buf[14][tid] = b6; s_buf[15][tid] = b7;
+        fwht_axis_pass<true, false, N_THREADS>(xr, s_buf, nullptr, tid, N_BLK, 1.0f);
         __syncthreads();
         #pragma unroll
-        for (u32 p = 0u; p < 2u; ++p) {
-            const u32 b = wid + p * 8u;
+        for (u32 b = wid; b < N_BLK; b += N_WARPS) {
             float v[8];
             #pragma unroll
             for (u32 i = 0u; i < 8u; ++i) v[i] = s_buf[b][(lane << 3u) + i];
@@ -435,8 +207,8 @@ void rht_full_f32_k4096(
     }
 }
 
-extern "C" __global__ __launch_bounds__(256, 2)
-void rht_full_quant_i8_k4096(
+template <u32 N_BLK, u32 N_THREADS>
+__device__ __forceinline__ void rht_full_quant_i8_impl(
     const float* __restrict__ x_in,
     i32*         __restrict__ out_xi8,
     float*       __restrict__ out_sc,
@@ -446,14 +218,14 @@ void rht_full_quant_i8_k4096(
 ) {
     const u32 batch = blockIdx.x;
     if (batch >= n_batch) return;
-    __shared__ float s_buf[16][256];
+    __shared__ float s_buf[N_BLK][256];
     const u32 tid = threadIdx.x, wid = tid >> 5u, lane = tid & 31u;
-    const float* xr = x_in + (size_t)batch * 4096ULL;
-    const float norm = 0.015625f;
+    constexpr u32 N_WARPS = N_THREADS >> 5u;
+    const float* xr = x_in + (size_t)batch * ((size_t)N_BLK << 8u);
+    const float  norm = rht_norm_from_nblk(N_BLK);
 
     #pragma unroll
-    for (u32 p = 0u; p < 2u; ++p) {
-        const u32 b = wid + p * 8u;
+    for (u32 b = wid; b < N_BLK; b += N_WARPS) {
         float v[8];
         #pragma unroll
         for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(b << 8u) + (lane << 3u) + i];
@@ -463,34 +235,69 @@ void rht_full_quant_i8_k4096(
         for (u32 i = 0u; i < 8u; ++i) s_buf[b][(lane << 3u) + i] = v[i];
     }
     __syncthreads();
-    float a0 = s_buf[ 0][tid], a1 = s_buf[ 1][tid], a2 = s_buf[ 2][tid], a3 = s_buf[ 3][tid];
-    float a4 = s_buf[ 4][tid], a5 = s_buf[ 5][tid], a6 = s_buf[ 6][tid], a7 = s_buf[ 7][tid];
-    float b0 = s_buf[ 8][tid], b1 = s_buf[ 9][tid], b2 = s_buf[10][tid], b3 = s_buf[11][tid];
-    float b4 = s_buf[12][tid], b5 = s_buf[13][tid], b6 = s_buf[14][tid], b7 = s_buf[15][tid];
-    fwht8_reg(a0, a1, a2, a3, a4, a5, a6, a7);
-    fwht8_reg(b0, b1, b2, b3, b4, b5, b6, b7);
-    fwht2_reg(a0, b0); fwht2_reg(a1, b1); fwht2_reg(a2, b2); fwht2_reg(a3, b3);
-    fwht2_reg(a4, b4); fwht2_reg(a5, b5); fwht2_reg(a6, b6); fwht2_reg(a7, b7);
-    s_buf[ 0][tid] = a0 * norm; s_buf[ 1][tid] = a1 * norm;
-    s_buf[ 2][tid] = a2 * norm; s_buf[ 3][tid] = a3 * norm;
-    s_buf[ 4][tid] = a4 * norm; s_buf[ 5][tid] = a5 * norm;
-    s_buf[ 6][tid] = a6 * norm; s_buf[ 7][tid] = a7 * norm;
-    s_buf[ 8][tid] = b0 * norm; s_buf[ 9][tid] = b1 * norm;
-    s_buf[10][tid] = b2 * norm; s_buf[11][tid] = b3 * norm;
-    s_buf[12][tid] = b4 * norm; s_buf[13][tid] = b5 * norm;
-    s_buf[14][tid] = b6 * norm; s_buf[15][tid] = b7 * norm;
+    fwht_axis_pass<false, false, N_THREADS>(nullptr, s_buf, nullptr, tid, N_BLK, norm);
     __syncthreads();
-
     #pragma unroll
-    for (u32 p = 0u; p < 2u; ++p) {
-        const u32 b = wid + p * 8u;
+    for (u32 b = wid; b < N_BLK; b += N_WARPS) {
         float v[8];
         #pragma unroll
         for (u32 i = 0u; i < 8u; ++i) v[i] = s_buf[b][(lane << 3u) + i];
-        i32* dst_w = out_xi8 + (size_t)batch * 1024ULL + ((size_t)b << 6u);
-        const size_t blk_idx = (size_t)batch * 16ULL + b;
+        i32* dst_w = out_xi8 + (size_t)batch * ((size_t)N_BLK << 6u) + ((size_t)b << 6u);
+        const size_t blk_idx = (size_t)batch * N_BLK + b;
         quant_warp_i8_sum(v, 1.0f, dst_w, out_sc + blk_idx, out_sum ? (out_sum + blk_idx) : nullptr, lane);
     }
+}
+
+extern "C" __global__ __launch_bounds__(64, 8)
+void rht_full_f32_k512(const float* __restrict__ x_in, float* __restrict__ y_out, u32 n_rows, u64 rht_seed, int inverse) {
+    rht_full_f32_impl<2u, 64u>(x_in, y_out, n_rows, rht_seed, inverse);
+}
+
+extern "C" __global__ __launch_bounds__(64, 8)
+void rht_full_quant_i8_k512(
+    const float* __restrict__ x_in, i32* __restrict__ out_xi8, float* __restrict__ out_sc,
+    i32* __restrict__ out_sum, u32 n_batch, u64 rht_seed
+) {
+    rht_full_quant_i8_impl<2u, 64u>(x_in, out_xi8, out_sc, out_sum, n_batch, rht_seed);
+}
+
+extern "C" __global__ __launch_bounds__(128, 6)
+void rht_full_f32_k1024(const float* __restrict__ x_in, float* __restrict__ y_out, u32 n_rows, u64 rht_seed, int inverse) {
+    rht_full_f32_impl<4u, 128u>(x_in, y_out, n_rows, rht_seed, inverse);
+}
+
+extern "C" __global__ __launch_bounds__(128, 6)
+void rht_full_quant_i8_k1024(
+    const float* __restrict__ x_in, i32* __restrict__ out_xi8, float* __restrict__ out_sc,
+    i32* __restrict__ out_sum, u32 n_batch, u64 rht_seed
+) {
+    rht_full_quant_i8_impl<4u, 128u>(x_in, out_xi8, out_sc, out_sum, n_batch, rht_seed);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void rht_full_f32_k2048(const float* __restrict__ x_in, float* __restrict__ y_out, u32 n_rows, u64 rht_seed, int inverse) {
+    rht_full_f32_impl<8u, 256u>(x_in, y_out, n_rows, rht_seed, inverse);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4)
+void rht_full_quant_i8_k2048(
+    const float* __restrict__ x_in, i32* __restrict__ out_xi8, float* __restrict__ out_sc,
+    i32* __restrict__ out_sum, u32 n_batch, u64 rht_seed
+) {
+    rht_full_quant_i8_impl<8u, 256u>(x_in, out_xi8, out_sc, out_sum, n_batch, rht_seed);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void rht_full_f32_k4096(const float* __restrict__ x_in, float* __restrict__ y_out, u32 n_rows, u64 rht_seed, int inverse) {
+    rht_full_f32_impl<16u, 256u>(x_in, y_out, n_rows, rht_seed, inverse);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void rht_full_quant_i8_k4096(
+    const float* __restrict__ x_in, i32* __restrict__ out_xi8, float* __restrict__ out_sc,
+    i32* __restrict__ out_sum, u32 n_batch, u64 rht_seed
+) {
+    rht_full_quant_i8_impl<16u, 256u>(x_in, out_xi8, out_sc, out_sum, n_batch, rht_seed);
 }
 
 // =============================================================================
@@ -530,7 +337,128 @@ void fwht_blk_stage_f32(
 //    exact RHT block width.
 // =============================================================================
 
-// Fast small-inter kernel (64 threads, 2 KB SMEM): handles inter_stride <= 512 (Drama-3!)
+template <bool QUANT_I8, u32 MAX_NB, u32 N_THREADS>
+__device__ __forceinline__ void rht_moe_down_prep_impl(
+    const DeviceExpertSlotDev* __restrict__ d_layer_table,
+    const i32*                 __restrict__ d_topk_ids,
+    const float*               __restrict__ h_in,
+    i32*                       __restrict__ h_out_i8,
+    float*                     __restrict__ h_out_sc_or_f32,
+    i32*                       __restrict__ h_out_sum,
+    u32 n_slots,
+    u32 inter_stride,
+    u64 rht_seed,
+    u32 rht_mode,
+    u32 num_experts
+) {
+    const u32 slot = blockIdx.x;
+    if (slot >= n_slots) return;
+
+    __shared__ float s_buf[MAX_NB][256];
+    const u32 tid = threadIdx.x;
+    const u32 wid = tid >> 5u;
+    const u32 lane = tid & 31u;
+    constexpr u32 N_WARPS = N_THREADS >> 5u;
+    const u32 n_b_stride = inter_stride >> 8u;
+
+    const i32 eid = d_topk_ids[slot];
+    u32 dk = 0u;
+    if (eid >= 0 && (u32)eid < num_experts) {
+        const DeviceExpertSlotDev info = d_layer_table[eid];
+        if (info.n_active > 0u) dk = info.down_padded_k;
+    }
+    if (dk > inter_stride) dk = inter_stride;
+    const u32 n_b = dk >> 8u;
+
+    const float* xr           = h_in + (size_t)slot * inter_stride;
+    i32*         dst_i8_base  = QUANT_I8 ? (h_out_i8 + (size_t)slot * (inter_stride >> 2u)) : nullptr;
+    float*       dst_sc_base  = QUANT_I8 ? (h_out_sc_or_f32 + (size_t)slot * n_b_stride) : nullptr;
+    i32*         dst_sum_base = (QUANT_I8 && h_out_sum != nullptr) ? (h_out_sum + (size_t)slot * n_b_stride) : nullptr;
+    float*       yr           = QUANT_I8 ? nullptr : (h_out_sc_or_f32 + (size_t)slot * inter_stride);
+
+    if (n_b == 0u) {
+        if (QUANT_I8) {
+            for (u32 b = tid; b < n_b_stride; b += N_THREADS) {
+                dst_sc_base[b] = 0.0f;
+                if (dst_sum_base != nullptr) dst_sum_base[b] = 0;
+            }
+        } else {
+            for (u32 idx = tid; idx < inter_stride; idx += N_THREADS) yr[idx] = 0.0f;
+        }
+        return;
+    }
+
+    const bool full_pow2 = (rht_mode == 2u) && (rht_seed != 0ULL) &&
+                           (n_b == 2u || n_b == 4u || n_b == 8u || n_b == 16u);
+    if (!full_pow2) {
+        for (u32 b = wid; b < n_b; b += N_WARPS) {
+            float v[8];
+            #pragma unroll
+            for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(b << 8u) + (lane << 3u) + i];
+            float rht_norm = 1.0f;
+            if (rht_mode != 0u && rht_seed != 0ULL) {
+                apply_splitmix_signs8(v, b, lane, rht_seed);
+                fwht256_warp_unscaled(v, lane);
+                rht_norm = 0.0625f;
+            }
+            if (QUANT_I8) {
+                quant_warp_i8_sum(
+                    v, rht_norm,
+                    dst_i8_base + ((size_t)b << 6u),
+                    dst_sc_base + b,
+                    dst_sum_base ? (dst_sum_base + b) : nullptr,
+                    lane
+                );
+            } else {
+                #pragma unroll
+                for (u32 i = 0u; i < 8u; ++i) yr[(b << 8u) + (lane << 3u) + i] = v[i] * rht_norm;
+            }
+        }
+        if (MAX_NB == 2u && n_b == 1u) {
+            if (QUANT_I8) {
+                if (wid == 1u && lane == 0u && n_b_stride > 1u) {
+                    dst_sc_base[1] = 0.0f;
+                    if (dst_sum_base != nullptr) dst_sum_base[1] = 0;
+                }
+            } else if (inter_stride > 256u && wid == 1u) {
+                #pragma unroll
+                for (u32 i = 0u; i < 8u; ++i) yr[256u + (lane << 3u) + i] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    for (u32 b = wid; b < n_b; b += N_WARPS) {
+        float v[8];
+        #pragma unroll
+        for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(b << 8u) + (lane << 3u) + i];
+        apply_splitmix_signs8(v, b, lane, rht_seed);
+        fwht256_warp_unscaled(v, lane);
+        #pragma unroll
+        for (u32 i = 0u; i < 8u; ++i) s_buf[b][(lane << 3u) + i] = v[i];
+    }
+    __syncthreads();
+
+    fwht_axis_pass<false, !QUANT_I8, N_THREADS, MAX_NB>(
+        nullptr, s_buf, yr, tid, n_b, rht_norm_from_nblk(n_b));
+
+    if (QUANT_I8) {
+        __syncthreads();
+        for (u32 b = wid; b < n_b; b += N_WARPS) {
+            float v[8];
+            #pragma unroll
+            for (u32 i = 0u; i < 8u; ++i) v[i] = s_buf[b][(lane << 3u) + i];
+            quant_warp_i8_sum(
+                v, 1.0f,
+                dst_i8_base + ((size_t)b << 6u),
+                dst_sc_base + b,
+                dst_sum_base ? (dst_sum_base + b) : nullptr,
+                lane
+            );
+        }
+    }
+}
+
 extern "C" __global__ __launch_bounds__(64, 8)
 void rht_moe_down_prep_q2_512(
     const DeviceExpertSlotDev* __restrict__ d_layer_table,
@@ -539,107 +467,11 @@ void rht_moe_down_prep_q2_512(
     i32*                       __restrict__ h_out_i8,
     float*                     __restrict__ h_out_sc,
     i32*                       __restrict__ h_out_sum,
-    u32 n_slots,
-    u32 inter_stride,
-    u64 rht_seed,
-    u32 rht_mode, // 0=none, 1=rht_256, 2=rht_full
-    u32 num_experts
+    u32 n_slots, u32 inter_stride, u64 rht_seed, u32 rht_mode, u32 num_experts
 ) {
-    const u32 slot = blockIdx.x;
-    if (slot >= n_slots) return;
-
-    __shared__ float s_buf[2][256];
-    const u32 tid = threadIdx.x;
-    const u32 wid = tid >> 5u;
-    const u32 lane = tid & 31u;
-    const u32 n_b_stride = inter_stride >> 8u;
-
-    const i32 eid = d_topk_ids[slot];
-    u32 dk = 0u;
-    if (eid >= 0 && (u32)eid < num_experts) {
-        const DeviceExpertSlotDev info = d_layer_table[eid];
-        if (info.n_active > 0u) {
-            dk = info.down_padded_k;
-        }
-    }
-    if (dk > inter_stride) dk = inter_stride;
-    const u32 n_b = dk >> 8u;
-
-    i32*   dst_i8_base  = h_out_i8  + (size_t)slot * (inter_stride >> 2u);
-    float* dst_sc_base  = h_out_sc  + (size_t)slot * n_b_stride;
-    i32*   dst_sum_base = h_out_sum ? (h_out_sum + (size_t)slot * n_b_stride) : nullptr;
-
-    if (n_b == 0u) {
-        if (tid < n_b_stride) {
-            dst_sc_base[tid] = 0.0f;
-            if (dst_sum_base != nullptr) dst_sum_base[tid] = 0;
-        }
-        return;
-    }
-
-    const float* xr = h_in + (size_t)slot * inter_stride;
-    if (n_b == 1u) {
-        if (wid == 0u) {
-            float v[8];
-            #pragma unroll
-            for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(lane << 3u) + i];
-            float rht_norm = 1.0f;
-            if (rht_mode != 0u && rht_seed != 0ULL) {
-                apply_splitmix_signs8(v, 0u, lane, rht_seed);
-                fwht256_warp_unscaled(v, lane);
-                rht_norm = 0.0625f;
-            }
-            quant_warp_i8_sum(v, rht_norm, dst_i8_base, dst_sc_base, dst_sum_base, lane);
-        } else if (lane == 0u && n_b_stride > 1u) {
-            dst_sc_base[1] = 0.0f;
-            if (dst_sum_base != nullptr) dst_sum_base[1] = 0;
-        }
-        return;
-    }
-
-    // n_b == 2 (dk == 512)
-    float v[8];
-    #pragma unroll
-    for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(wid << 8u) + (lane << 3u) + i];
-
-    if (rht_mode == 2u && rht_seed != 0ULL) {
-        const float norm = 0.04419417382415922f; // 1 / sqrt(512)
-        apply_splitmix_signs8(v, wid, lane, rht_seed);
-        fwht256_warp_unscaled(v, lane);
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) s_buf[wid][(lane << 3u) + i] = v[i];
-        __syncthreads();
-        for (u32 idx = tid; idx < 256u; idx += 64u) {
-            float a = s_buf[0][idx], b = s_buf[1][idx];
-            fwht2_reg(a, b);
-            s_buf[0][idx] = a * norm;
-            s_buf[1][idx] = b * norm;
-        }
-        __syncthreads();
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) v[i] = s_buf[wid][(lane << 3u) + i];
-        quant_warp_i8_sum(
-            v, 1.0f,
-            dst_i8_base + ((size_t)wid << 6u),
-            dst_sc_base + wid,
-            dst_sum_base ? (dst_sum_base + wid) : nullptr,
-            lane
-        );
-    } else {
-        float rht_norm = 1.0f;
-        if (rht_mode != 0u && rht_seed != 0ULL) {
-            apply_splitmix_signs8(v, wid, lane, rht_seed);
-            fwht256_warp_unscaled(v, lane);
-            rht_norm = 0.0625f;
-        }
-        quant_warp_i8_sum(
-            v, rht_norm,
-            dst_i8_base + ((size_t)wid << 6u),
-            dst_sc_base + wid,
-            dst_sum_base ? (dst_sum_base + wid) : nullptr,
-            lane
-        );
-    }
+    rht_moe_down_prep_impl<true, 2u, 64u>(
+        d_layer_table, d_topk_ids, h_in, h_out_i8, h_out_sc, h_out_sum,
+        n_slots, inter_stride, rht_seed, rht_mode, num_experts);
 }
 
 extern "C" __global__ __launch_bounds__(64, 8)
@@ -648,90 +480,13 @@ void rht_moe_down_prep_f32_512(
     const i32*                 __restrict__ d_topk_ids,
     const float*               __restrict__ h_in,
     float*                     __restrict__ h_out,
-    u32 n_slots,
-    u32 inter_stride,
-    u64 rht_seed,
-    u32 rht_mode, // 0=none, 1=rht_256, 2=rht_full
-    u32 num_experts
+    u32 n_slots, u32 inter_stride, u64 rht_seed, u32 rht_mode, u32 num_experts
 ) {
-    const u32 slot = blockIdx.x;
-    if (slot >= n_slots) return;
-
-    __shared__ float s_buf[2][256];
-    const u32 tid = threadIdx.x;
-    const u32 wid = tid >> 5u;
-    const u32 lane = tid & 31u;
-
-    const i32 eid = d_topk_ids[slot];
-    u32 dk = 0u;
-    if (eid >= 0 && (u32)eid < num_experts) {
-        const DeviceExpertSlotDev info = d_layer_table[eid];
-        if (info.n_active > 0u) {
-            dk = info.down_padded_k;
-        }
-    }
-    if (dk > inter_stride) dk = inter_stride;
-    const u32 n_b = dk >> 8u;
-
-    const float* xr = h_in  + (size_t)slot * inter_stride;
-    float*       yr = h_out + (size_t)slot * inter_stride;
-
-    if (n_b == 0u) {
-        for (u32 idx = tid; idx < inter_stride; idx += 64u) yr[idx] = 0.0f;
-        return;
-    }
-
-    if (n_b == 1u) {
-        if (wid == 0u) {
-            float v[8];
-            #pragma unroll
-            for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(lane << 3u) + i];
-            if (rht_mode != 0u && rht_seed != 0ULL) {
-                apply_splitmix_signs8(v, 0u, lane, rht_seed);
-                fwht256_warp_unscaled(v, lane);
-                #pragma unroll
-                for (u32 i = 0u; i < 8u; ++i) v[i] *= 0.0625f;
-            }
-            #pragma unroll
-            for (u32 i = 0u; i < 8u; ++i) yr[(lane << 3u) + i] = v[i];
-        } else if (inter_stride > 256u) {
-            #pragma unroll
-            for (u32 i = 0u; i < 8u; ++i) yr[256u + (lane << 3u) + i] = 0.0f;
-        }
-        return;
-    }
-
-    // n_b == 2 (dk == 512)
-    float v[8];
-    #pragma unroll
-    for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(wid << 8u) + (lane << 3u) + i];
-
-    if (rht_mode == 2u && rht_seed != 0ULL) {
-        const float norm = 0.04419417382415922f;
-        apply_splitmix_signs8(v, wid, lane, rht_seed);
-        fwht256_warp_unscaled(v, lane);
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) s_buf[wid][(lane << 3u) + i] = v[i];
-        __syncthreads();
-        for (u32 idx = tid; idx < 256u; idx += 64u) {
-            float a = s_buf[0][idx], b = s_buf[1][idx];
-            fwht2_reg(a, b);
-            yr[idx]        = a * norm;
-            yr[256u + idx] = b * norm;
-        }
-    } else {
-        if (rht_mode != 0u && rht_seed != 0ULL) {
-            apply_splitmix_signs8(v, wid, lane, rht_seed);
-            fwht256_warp_unscaled(v, lane);
-            #pragma unroll
-            for (u32 i = 0u; i < 8u; ++i) v[i] *= 0.0625f;
-        }
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) yr[(wid << 8u) + (lane << 3u) + i] = v[i];
-    }
+    rht_moe_down_prep_impl<false, 2u, 64u>(
+        d_layer_table, d_topk_ids, h_in, nullptr, h_out, nullptr,
+        n_slots, inter_stride, rht_seed, rht_mode, num_experts);
 }
 
-// General MoE down-prep kernel (256 threads, 16 KB SMEM) supporting inter_stride up to 4096
 extern "C" __global__ __launch_bounds__(256, 2)
 void rht_moe_down_prep_q2_gen(
     const DeviceExpertSlotDev* __restrict__ d_layer_table,
@@ -740,131 +495,11 @@ void rht_moe_down_prep_q2_gen(
     i32*                       __restrict__ h_out_i8,
     float*                     __restrict__ h_out_sc,
     i32*                       __restrict__ h_out_sum,
-    u32 n_slots,
-    u32 inter_stride,
-    u64 rht_seed,
-    u32 rht_mode,
-    u32 num_experts
+    u32 n_slots, u32 inter_stride, u64 rht_seed, u32 rht_mode, u32 num_experts
 ) {
-    const u32 slot = blockIdx.x;
-    if (slot >= n_slots) return;
-
-    __shared__ float s_buf[16][256];
-    const u32 tid = threadIdx.x;
-    const u32 wid = tid >> 5u;
-    const u32 lane = tid & 31u;
-    const u32 n_b_stride = inter_stride >> 8u;
-
-    const i32 eid = d_topk_ids[slot];
-    u32 dk = 0u;
-    if (eid >= 0 && (u32)eid < num_experts) {
-        const DeviceExpertSlotDev info = d_layer_table[eid];
-        if (info.n_active > 0u) dk = info.down_padded_k;
-    }
-    if (dk > inter_stride) dk = inter_stride;
-    const u32 n_b = dk >> 8u;
-
-    const float* xr           = h_in      + (size_t)slot * inter_stride;
-    i32*         dst_i8_base  = h_out_i8  + (size_t)slot * (inter_stride >> 2u);
-    float*       dst_sc_base  = h_out_sc  + (size_t)slot * n_b_stride;
-    i32*         dst_sum_base = h_out_sum ? (h_out_sum + (size_t)slot * n_b_stride) : nullptr;
-
-    if (n_b == 0u) {
-        for (u32 b = tid; b < n_b_stride; b += 256u) {
-            dst_sc_base[b] = 0.0f;
-            if (dst_sum_base != nullptr) dst_sum_base[b] = 0;
-        }
-        return;
-    }
-
-    const bool full_pow2 = (rht_mode == 2u) && (rht_seed != 0ULL) &&
-                           (n_b == 2u || n_b == 4u || n_b == 8u || n_b == 16u);
-    if (!full_pow2) {
-        for (u32 b = wid; b < n_b; b += 8u) {
-            float v[8];
-            #pragma unroll
-            for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(b << 8u) + (lane << 3u) + i];
-            float rht_norm = 1.0f;
-            if (rht_mode != 0u && rht_seed != 0ULL) {
-                apply_splitmix_signs8(v, b, lane, rht_seed);
-                fwht256_warp_unscaled(v, lane);
-                rht_norm = 0.0625f;
-            }
-            quant_warp_i8_sum(
-                v, rht_norm,
-                dst_i8_base + ((size_t)b << 6u),
-                dst_sc_base + b,
-                dst_sum_base ? (dst_sum_base + b) : nullptr,
-                lane
-            );
-        }
-        return;
-    }
-
-    for (u32 b = wid; b < n_b; b += 8u) {
-        float v[8];
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(b << 8u) + (lane << 3u) + i];
-        apply_splitmix_signs8(v, b, lane, rht_seed);
-        fwht256_warp_unscaled(v, lane);
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) s_buf[b][(lane << 3u) + i] = v[i];
-    }
-    __syncthreads();
-
-    if (n_b == 2u) {
-        const float norm = 0.04419417382415922f;
-        float a = s_buf[0][tid], b = s_buf[1][tid];
-        fwht2_reg(a, b);
-        s_buf[0][tid] = a * norm; s_buf[1][tid] = b * norm;
-    } else if (n_b == 4u) {
-        const float norm = 0.03125f;
-        float t0 = s_buf[0][tid], t1 = s_buf[1][tid], t2 = s_buf[2][tid], t3 = s_buf[3][tid];
-        fwht4_reg(t0, t1, t2, t3);
-        s_buf[0][tid] = t0 * norm; s_buf[1][tid] = t1 * norm;
-        s_buf[2][tid] = t2 * norm; s_buf[3][tid] = t3 * norm;
-    } else if (n_b == 8u) {
-        const float norm = 0.02209708691207961f;
-        float t0 = s_buf[0][tid], t1 = s_buf[1][tid], t2 = s_buf[2][tid], t3 = s_buf[3][tid];
-        float t4 = s_buf[4][tid], t5 = s_buf[5][tid], t6 = s_buf[6][tid], t7 = s_buf[7][tid];
-        fwht8_reg(t0, t1, t2, t3, t4, t5, t6, t7);
-        s_buf[0][tid] = t0 * norm; s_buf[1][tid] = t1 * norm;
-        s_buf[2][tid] = t2 * norm; s_buf[3][tid] = t3 * norm;
-        s_buf[4][tid] = t4 * norm; s_buf[5][tid] = t5 * norm;
-        s_buf[6][tid] = t6 * norm; s_buf[7][tid] = t7 * norm;
-    } else {
-        const float norm = 0.015625f;
-        float a0 = s_buf[ 0][tid], a1 = s_buf[ 1][tid], a2 = s_buf[ 2][tid], a3 = s_buf[ 3][tid];
-        float a4 = s_buf[ 4][tid], a5 = s_buf[ 5][tid], a6 = s_buf[ 6][tid], a7 = s_buf[ 7][tid];
-        float b0 = s_buf[ 8][tid], b1 = s_buf[ 9][tid], b2 = s_buf[10][tid], b3 = s_buf[11][tid];
-        float b4 = s_buf[12][tid], b5 = s_buf[13][tid], b6 = s_buf[14][tid], b7 = s_buf[15][tid];
-        fwht8_reg(a0, a1, a2, a3, a4, a5, a6, a7);
-        fwht8_reg(b0, b1, b2, b3, b4, b5, b6, b7);
-        fwht2_reg(a0, b0); fwht2_reg(a1, b1); fwht2_reg(a2, b2); fwht2_reg(a3, b3);
-        fwht2_reg(a4, b4); fwht2_reg(a5, b5); fwht2_reg(a6, b6); fwht2_reg(a7, b7);
-        s_buf[ 0][tid] = a0 * norm; s_buf[ 1][tid] = a1 * norm;
-        s_buf[ 2][tid] = a2 * norm; s_buf[ 3][tid] = a3 * norm;
-        s_buf[ 4][tid] = a4 * norm; s_buf[ 5][tid] = a5 * norm;
-        s_buf[ 6][tid] = a6 * norm; s_buf[ 7][tid] = a7 * norm;
-        s_buf[ 8][tid] = b0 * norm; s_buf[ 9][tid] = b1 * norm;
-        s_buf[10][tid] = b2 * norm; s_buf[11][tid] = b3 * norm;
-        s_buf[12][tid] = b4 * norm; s_buf[13][tid] = b5 * norm;
-        s_buf[14][tid] = b6 * norm; s_buf[15][tid] = b7 * norm;
-    }
-    __syncthreads();
-
-    for (u32 b = wid; b < n_b; b += 8u) {
-        float v[8];
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) v[i] = s_buf[b][(lane << 3u) + i];
-        quant_warp_i8_sum(
-            v, 1.0f,
-            dst_i8_base + ((size_t)b << 6u),
-            dst_sc_base + b,
-            dst_sum_base ? (dst_sum_base + b) : nullptr,
-            lane
-        );
-    }
+    rht_moe_down_prep_impl<true, 16u, 256u>(
+        d_layer_table, d_topk_ids, h_in, h_out_i8, h_out_sc, h_out_sum,
+        n_slots, inter_stride, rht_seed, rht_mode, num_experts);
 }
 
 extern "C" __global__ __launch_bounds__(256, 2)
@@ -873,104 +508,91 @@ void rht_moe_down_prep_f32_gen(
     const i32*                 __restrict__ d_topk_ids,
     const float*               __restrict__ h_in,
     float*                     __restrict__ h_out,
-    u32 n_slots,
-    u32 inter_stride,
-    u64 rht_seed,
-    u32 rht_mode,
+    u32 n_slots, u32 inter_stride, u64 rht_seed, u32 rht_mode, u32 num_experts
+) {
+    rht_moe_down_prep_impl<false, 16u, 256u>(
+        d_layer_table, d_topk_ids, h_in, nullptr, h_out, nullptr,
+        n_slots, inter_stride, rht_seed, rht_mode, num_experts);
+}
+
+// =============================================================================
+// 6. GPU Expert-Slot Grouping Kernel for Grouped MoE Prefill (num_experts <= 511)
+//    Zero host sync, zero runtime alloc, arbitrary `total_slots`.
+//    Buckets invalid eids (< 0 or >= num_experts) at index `num_experts` (-1 in unique_eids).
+// =============================================================================
+extern "C" __global__ __launch_bounds__(256, 2)
+void moe_group_slots_u32(
+    const i32* __restrict__ d_topk_ids,
+    i32*       __restrict__ d_sorted_slots,
+    i32*       __restrict__ d_unique_eids,
+    i32*       __restrict__ d_group_offsets,
+    u32*       __restrict__ d_num_groups,
+    u32 total_slots,
     u32 num_experts
 ) {
-    const u32 slot = blockIdx.x;
-    if (slot >= n_slots) return;
+    if (num_experts > 511u) return;
+    __shared__ u32 s_cnt[512];
+    __shared__ u32 s_off[512];
 
-    __shared__ float s_buf[16][256];
     const u32 tid = threadIdx.x;
-    const u32 wid = tid >> 5u;
-    const u32 lane = tid & 31u;
-
-    const i32 eid = d_topk_ids[slot];
-    u32 dk = 0u;
-    if (eid >= 0 && (u32)eid < num_experts) {
-        const DeviceExpertSlotDev info = d_layer_table[eid];
-        if (info.n_active > 0u) dk = info.down_padded_k;
-    }
-    if (dk > inter_stride) dk = inter_stride;
-    const u32 n_b = dk >> 8u;
-
-    const float* xr = h_in  + (size_t)slot * inter_stride;
-    float*       yr = h_out + (size_t)slot * inter_stride;
-
-    if (n_b == 0u) {
-        for (u32 idx = tid; idx < inter_stride; idx += 256u) yr[idx] = 0.0f;
-        return;
-    }
-
-    const bool full_pow2 = (rht_mode == 2u) && (rht_seed != 0ULL) &&
-                           (n_b == 2u || n_b == 4u || n_b == 8u || n_b == 16u);
-    if (!full_pow2) {
-        for (u32 b = wid; b < n_b; b += 8u) {
-            float v[8];
-            #pragma unroll
-            for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(b << 8u) + (lane << 3u) + i];
-            if (rht_mode != 0u && rht_seed != 0ULL) {
-                apply_splitmix_signs8(v, b, lane, rht_seed);
-                fwht256_warp_unscaled(v, lane);
-                #pragma unroll
-                for (u32 i = 0u; i < 8u; ++i) v[i] *= 0.0625f;
-            }
-            #pragma unroll
-            for (u32 i = 0u; i < 8u; ++i) yr[(b << 8u) + (lane << 3u) + i] = v[i];
-        }
-        return;
-    }
-
-    for (u32 b = wid; b < n_b; b += 8u) {
-        float v[8];
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) v[i] = xr[(b << 8u) + (lane << 3u) + i];
-        apply_splitmix_signs8(v, b, lane, rht_seed);
-        fwht256_warp_unscaled(v, lane);
-        #pragma unroll
-        for (u32 i = 0u; i < 8u; ++i) s_buf[b][(lane << 3u) + i] = v[i];
+    for (u32 e = tid; e <= num_experts; e += 256u) {
+        s_cnt[e] = 0u;
     }
     __syncthreads();
 
-    if (n_b == 2u) {
-        const float norm = 0.04419417382415922f;
-        float a = s_buf[0][tid], b = s_buf[1][tid];
-        fwht2_reg(a, b);
-        yr[tid] = a * norm; yr[256u + tid] = b * norm;
-    } else if (n_b == 4u) {
-        const float norm = 0.03125f;
-        float t0 = s_buf[0][tid], t1 = s_buf[1][tid], t2 = s_buf[2][tid], t3 = s_buf[3][tid];
-        fwht4_reg(t0, t1, t2, t3);
-        yr[0u + tid] = t0 * norm; yr[256u + tid] = t1 * norm;
-        yr[512u + tid] = t2 * norm; yr[768u + tid] = t3 * norm;
-    } else if (n_b == 8u) {
-        const float norm = 0.02209708691207961f;
-        float t0 = s_buf[0][tid], t1 = s_buf[1][tid], t2 = s_buf[2][tid], t3 = s_buf[3][tid];
-        float t4 = s_buf[4][tid], t5 = s_buf[5][tid], t6 = s_buf[6][tid], t7 = s_buf[7][tid];
-        fwht8_reg(t0, t1, t2, t3, t4, t5, t6, t7);
-        yr[   0u + tid] = t0 * norm; yr[ 256u + tid] = t1 * norm;
-        yr[ 512u + tid] = t2 * norm; yr[ 768u + tid] = t3 * norm;
-        yr[1024u + tid] = t4 * norm; yr[1280u + tid] = t5 * norm;
-        yr[1536u + tid] = t6 * norm; yr[1792u + tid] = t7 * norm;
-    } else {
-        const float norm = 0.015625f;
-        float a0 = s_buf[ 0][tid], a1 = s_buf[ 1][tid], a2 = s_buf[ 2][tid], a3 = s_buf[ 3][tid];
-        float a4 = s_buf[ 4][tid], a5 = s_buf[ 5][tid], a6 = s_buf[ 6][tid], a7 = s_buf[ 7][tid];
-        float b0 = s_buf[ 8][tid], b1 = s_buf[ 9][tid], b2 = s_buf[10][tid], b3 = s_buf[11][tid];
-        float b4 = s_buf[12][tid], b5 = s_buf[13][tid], b6 = s_buf[14][tid], b7 = s_buf[15][tid];
-        fwht8_reg(a0, a1, a2, a3, a4, a5, a6, a7);
-        fwht8_reg(b0, b1, b2, b3, b4, b5, b6, b7);
-        fwht2_reg(a0, b0); fwht2_reg(a1, b1); fwht2_reg(a2, b2); fwht2_reg(a3, b3);
-        fwht2_reg(a4, b4); fwht2_reg(a5, b5); fwht2_reg(a6, b6); fwht2_reg(a7, b7);
-        yr[   0u + tid] = a0 * norm; yr[ 256u + tid] = a1 * norm;
-        yr[ 512u + tid] = a2 * norm; yr[ 768u + tid] = a3 * norm;
-        yr[1024u + tid] = a4 * norm; yr[1280u + tid] = a5 * norm;
-        yr[1536u + tid] = a6 * norm; yr[1792u + tid] = a7 * norm;
-        yr[2048u + tid] = b0 * norm; yr[2304u + tid] = b1 * norm;
-        yr[2560u + tid] = b2 * norm; yr[2816u + tid] = b3 * norm;
-        yr[3072u + tid] = b4 * norm; yr[3328u + tid] = b5 * norm;
-        yr[3584u + tid] = b6 * norm; yr[3840u + tid] = b7 * norm;
+    for (u32 s = tid; s < total_slots; s += 256u) {
+        const i32 eid = d_topk_ids[s];
+        const u32 bkt = (eid >= 0 && (u32)eid < num_experts) ? (u32)eid : num_experts;
+        atomicAdd(&s_cnt[bkt], 1u);
     }
+    __syncthreads();
+
+    if (tid == 0u) {
+        u32 g = 0u;
+        u32 off = 0u;
+        for (u32 e = 0u; e <= num_experts; ++e) {
+            const u32 c = s_cnt[e];
+            if (c > 0u) {
+                s_off[e] = off;
+                d_unique_eids[g] = (e < num_experts) ? (i32)e : -1;
+                d_group_offsets[g] = (i32)off;
+                off += c;
+                ++g;
+            }
+        }
+        d_group_offsets[g] = (i32)off;
+        d_num_groups[0] = g;
+    }
+    __syncthreads();
+
+    for (u32 s = tid; s < total_slots; s += 256u) {
+        const i32 eid = d_topk_ids[s];
+        const u32 bkt = (eid >= 0 && (u32)eid < num_experts) ? (u32)eid : num_experts;
+        const u32 pos = atomicAdd(&s_off[bkt], 1u);
+        d_sorted_slots[pos] = (i32)s;
+    }
+}
+
+// =============================================================================
+// Deterministic Canonical Slot Reduction for Grouped MoE Down+Reduce:
+// Sums k = 0..top_k-1 in fixed index order into y_out[b, col] (zero atomicAdd).
+// Grid: (ceil(out_dim / 128), batch_size, 1), Block: (128, 1, 1).
+// =============================================================================
+extern "C" __global__ __launch_bounds__(128, 4)
+void moe_reduce_slots_f32(
+    const float* __restrict__ y_slots,
+    float*       __restrict__ y_out,
+    u32 batch_size,
+    u32 top_k,
+    u32 out_dim
+) {
+    const u32 b   = blockIdx.y;
+    const u32 col = blockIdx.x * 128u + threadIdx.x;
+    if (b >= batch_size || col >= out_dim) return;
+    const float* base = y_slots + (size_t)b * top_k * out_dim + col;
+    float acc = 0.0f;
+    for (u32 k = 0u; k < top_k; ++k) {
+        acc += base[(size_t)k * out_dim];
+    }
+    y_out[(size_t)b * out_dim + col] = acc;
 }

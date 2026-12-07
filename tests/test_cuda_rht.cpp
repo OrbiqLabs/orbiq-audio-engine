@@ -235,6 +235,12 @@ ORBIQ_TEST(CudaRht, ZeroLocalSpillAuditAndZeroDimLaunchRejection) {
     for (const auto& ka : e.reg.all_attributes()) {
         EXPECT_EQ(ka.local_bytes, 0);
     }
+    const auto* grp_attr = e.reg.get_attributes("moe_group_slots_u32");
+    REQUIRE_TRUE(grp_attr != nullptr);
+    EXPECT_EQ(grp_attr->local_bytes, 0);
+    const auto* red_attr = e.reg.get_attributes("moe_reduce_slots_f32");
+    REQUIRE_TRUE(red_attr != nullptr);
+    EXPECT_EQ(red_attr->local_bytes, 0);
 
     // CudaDriver::launch_kernel MUST reject zero grid or block dimensions with ORBIQ_ERR_INVALID_ARG.
     FunctionHandle fn = e.reg.get_func("rht256_f32_kernel");
@@ -733,6 +739,73 @@ ORBIQ_TEST(CudaRht, MoveSemanticsAndZeroVramLeak) {
         EXPECT_TRUE(b1.empty());
         EXPECT_EQ(b1.ptr(), 0ULL);
         EXPECT_FALSE(b2.empty());
+    }
+
+    EXPECT_EQ(e.drv.live_alloc_bytes(), base_live);
+}
+
+ORBIQ_TEST(CudaRht, MoeGroupSlotsGroupingExact) {
+    auto& e = env();
+    const uint64_t base_live = e.drv.live_alloc_bytes();
+
+    {
+        FunctionHandle fn = e.reg.get_func("moe_group_slots_u32");
+        REQUIRE_TRUE(fn != nullptr);
+
+        const uint32_t num_experts = 16u;
+        const std::vector<int32_t> h_ids = {
+            5, 2, -1, 5, 16, 0, 2, 15,
+            5, 200, 0, 7, 5, 2, 15, -9,
+            1, 5, 2, 0, 3, 5, 7, 15,
+            5, 5, 2, 2, 0, 1, 15, 14
+        };
+        const uint32_t total_slots = static_cast<uint32_t>(h_ids.size());
+
+        DeviceBuffer d_ids, d_sorted, d_ueids, d_offs, d_ngrp;
+        REQUIRE_EQ(d_ids.allocate(e.drv, total_slots * sizeof(int32_t)), ORBIQ_OK);
+        REQUIRE_EQ(d_sorted.allocate(e.drv, total_slots * sizeof(int32_t)), ORBIQ_OK);
+        REQUIRE_EQ(d_ueids.allocate(e.drv, total_slots * sizeof(int32_t)), ORBIQ_OK);
+        REQUIRE_EQ(d_offs.allocate(e.drv, (total_slots + 1u) * sizeof(int32_t)), ORBIQ_OK);
+        REQUIRE_EQ(d_ngrp.allocate(e.drv, sizeof(uint32_t)), ORBIQ_OK);
+        REQUIRE_EQ(d_ids.copy_from_host(h_ids.data(), d_ids.size()), ORBIQ_OK);
+
+        DevicePtr p_ids = d_ids.ptr(), p_s = d_sorted.ptr(), p_u = d_ueids.ptr(),
+                  p_o = d_offs.ptr(), p_n = d_ngrp.ptr();
+        uint32_t ts = total_slots, ne = num_experts;
+        void* args[] = {&p_ids, &p_s, &p_u, &p_o, &p_n, &ts, &ne};
+        REQUIRE_EQ(e.drv.launch_kernel(fn, 1u, 1u, 1u, 256u, 1u, 1u, 0u, e.stream.handle(), args), ORBIQ_OK);
+        REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+
+        uint32_t ngrp = 0u;
+        std::vector<int32_t> h_s(total_slots), h_u(total_slots), h_o(total_slots + 1u);
+        REQUIRE_EQ(d_ngrp.copy_to_host(&ngrp, sizeof(uint32_t)), ORBIQ_OK);
+        REQUIRE_EQ(d_sorted.copy_to_host(h_s.data(), h_s.size() * sizeof(int32_t)), ORBIQ_OK);
+        REQUIRE_EQ(d_ueids.copy_to_host(h_u.data(), h_u.size() * sizeof(int32_t)), ORBIQ_OK);
+        REQUIRE_EQ(d_offs.copy_to_host(h_o.data(), h_o.size() * sizeof(int32_t)), ORBIQ_OK);
+
+        EXPECT_GT(ngrp, 0u);
+        EXPECT_LE(ngrp, total_slots);
+        EXPECT_EQ(h_o[0], 0);
+        EXPECT_EQ(h_o[ngrp], static_cast<int32_t>(total_slots));
+
+        std::vector<uint32_t> seen_slots(total_slots, 0u);
+        for (uint32_t g = 0u; g < ngrp; ++g) {
+            const int32_t eid = h_u[g];
+            const int32_t st  = h_o[g];
+            const int32_t en  = h_o[g + 1u];
+            EXPECT_GT(en, st);
+            for (int32_t p = st; p < en; ++p) {
+                const int32_t sl = h_s[p];
+                REQUIRE_TRUE(sl >= 0 && static_cast<uint32_t>(sl) < total_slots);
+                seen_slots[static_cast<uint32_t>(sl)] += 1u;
+                const int32_t orig_eid = h_ids[static_cast<uint32_t>(sl)];
+                const int32_t norm_eid = (orig_eid >= 0 && static_cast<uint32_t>(orig_eid) < num_experts) ? orig_eid : -1;
+                EXPECT_EQ(norm_eid, eid);
+            }
+        }
+        for (uint32_t sl = 0u; sl < total_slots; ++sl) {
+            EXPECT_EQ(seen_slots[sl], 1u);
+        }
     }
 
     EXPECT_EQ(e.drv.live_alloc_bytes(), base_live);

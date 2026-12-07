@@ -322,7 +322,8 @@ public:
     );
 
 private:
-    static constexpr uint32_t kChunkCap = 64u;
+    static constexpr uint32_t kChunkCap         = 64u;
+    static constexpr uint32_t kAttnDecodeSplits = 8u;
 
     orbiq_status_t ensure_scratch(uint32_t tokens, uint32_t conv_dim, uint32_t v_dim,
                                   uint32_t n_v, uint32_t q_dim);
@@ -342,17 +343,21 @@ private:
     FunctionHandle fn_sample_ras_       = nullptr;
 
     // DeltaNet kernels
-    FunctionHandle fn_gdn_conv_step_    = nullptr;
-    FunctionHandle fn_gdn_conv_prefill_ = nullptr;
-    FunctionHandle fn_gdn_step_fused_   = nullptr;
-    FunctionHandle fn_gdn_prep_prefill_ = nullptr;
-    FunctionHandle fn_gdn_chunk64_wy_   = nullptr;
-    FunctionHandle fn_gdn_gnorm_batch_  = nullptr;
+    FunctionHandle fn_gdn_conv_step_       = nullptr;
+    FunctionHandle fn_gdn_conv_prefill_    = nullptr;
+    FunctionHandle fn_gdn_step_fused_      = nullptr;
+    FunctionHandle fn_gdn_prep_prefill_    = nullptr;
+    FunctionHandle fn_gdn_chunk64_wy_      = nullptr;
+    FunctionHandle fn_gdn_chunk64_wy_prep_ = nullptr;
+    FunctionHandle fn_gdn_chunk64_wy_apply_= nullptr;
+    FunctionHandle fn_gdn_gnorm_batch_     = nullptr;
 
     // Attention kernels
-    FunctionHandle fn_attn_prep_append_ = nullptr;
-    FunctionHandle fn_attn_paged_dec_   = nullptr;
-    FunctionHandle fn_attn_flash_pf_    = nullptr;
+    FunctionHandle fn_attn_prep_append_      = nullptr;
+    FunctionHandle fn_attn_paged_dec_        = nullptr;
+    FunctionHandle fn_attn_paged_dec_splitk_ = nullptr;
+    FunctionHandle fn_attn_paged_dec_reduce_ = nullptr;
+    FunctionHandle fn_attn_flash_pf_         = nullptr;
 
     // Reusable bounded scratch slab (zero allocations during steady-state decode/prefill)
     DeviceBuffer workspace_;
@@ -362,14 +367,20 @@ private:
     uint32_t     ws_n_v_      = 0u;
     uint32_t     ws_q_dim_    = 0u;
 
-    DevicePtr d_qkv_conv_ = 0ULL;
-    DevicePtr d_q_hat_    = 0ULL;
-    DevicePtr d_k_hat_    = 0ULL;
-    DevicePtr d_v_hat_    = 0ULL;
-    DevicePtr d_y_tmp_    = 0ULL;
-    DevicePtr d_g_log_    = 0ULL;
-    DevicePtr d_beta_     = 0ULL;
-    DevicePtr d_q_rot_    = 0ULL;
+    DevicePtr d_qkv_conv_  = 0ULL;
+    DevicePtr d_q_hat_     = 0ULL;
+    DevicePtr d_k_hat_     = 0ULL;
+    DevicePtr d_v_hat_     = 0ULL;
+    DevicePtr d_y_tmp_     = 0ULL;
+    DevicePtr d_g_log_     = 0ULL;
+    DevicePtr d_beta_      = 0ULL;
+    DevicePtr d_q_rot_     = 0ULL;
+    DevicePtr d_wy_G_      = 0ULL;
+    DevicePtr d_wy_T_      = 0ULL;
+    DevicePtr d_wy_M_      = 0ULL;
+    DevicePtr d_wy_W_      = 0ULL;
+    DevicePtr d_splitk_o_  = 0ULL;
+    DevicePtr d_splitk_ml_ = 0ULL;
 
     std::function<void()> on_scratch_realloc_;
 };

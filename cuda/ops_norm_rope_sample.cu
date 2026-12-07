@@ -3,42 +3,6 @@
 
 #include "common.cuh"
 
-static __device__ __forceinline__ float ops_fp16_to_f32(u16 h) {
-    float f;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
-    return f;
-}
-
-static __device__ __forceinline__ float ops_warp_reduce_sum(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
-    }
-    return v;
-}
-
-static __device__ __forceinline__ float ops_warp_reduce_max(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v = fmaxf(v, __shfl_xor_sync(0xFFFFFFFFu, v, off));
-    }
-    return v;
-}
-
-static __device__ __forceinline__ u64 ops_splitmix64(u64 x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31);
-}
-
-static __device__ __forceinline__ float ops_read_weight(const void* w_ptr, u32 idx, i32 w_is_f32) {
-    if (w_ptr == nullptr) return 1.0f;
-    return (w_is_f32 != 0)
-        ? reinterpret_cast<const float*>(w_ptr)[idx]
-        : ops_fp16_to_f32(reinterpret_cast<const u16*>(w_ptr)[idx]);
-}
-
 // =============================================================================
 // 1. Zero-Centered (or standard) RMSNorm — supports in-place (out == x)
 // =============================================================================
@@ -67,7 +31,7 @@ void orbiq_zero_centered_rmsnorm_f32(
         const float v = xr[i];
         sq = fmaf(v, v, sq);
     }
-    sq = ops_warp_reduce_sum(sq);
+    sq = warp_reduce_sum_f32(sq);
 
     __shared__ float s_w[4];
     if (lane == 0u) s_w[wid] = sq;
@@ -78,7 +42,7 @@ void orbiq_zero_centered_rmsnorm_f32(
     for (u32 i = tid; i < dim; i += 128u) {
         float w = 1.0f;
         if (w_ptr != nullptr) {
-            w = ops_read_weight(w_ptr, i, w_is_f32);
+            w = read_weight_f32_or_one(w_ptr, i, w_is_f32);
             if (zero_centered != 0) w += 1.0f;
         }
         yr[i] = xr[i] * inv_rms * w;
@@ -129,7 +93,7 @@ void orbiq_axpy_rmsnorm_f32(
         dr[i] = v;
         sq = fmaf(v, v, sq);
     }
-    sq = ops_warp_reduce_sum(sq);
+    sq = warp_reduce_sum_f32(sq);
 
     __shared__ float s_w[4];
     if (lane == 0u) s_w[wid] = sq;
@@ -139,7 +103,7 @@ void orbiq_axpy_rmsnorm_f32(
     for (u32 i = tid; i < dim; i += 128u) {
         float w = 1.0f;
         if (norm_w != nullptr) {
-            w = ops_read_weight(norm_w, i, w_is_f32);
+            w = read_weight_f32_or_one(norm_w, i, w_is_f32);
             if (zero_centered != 0) w += 1.0f;
         }
         nr[i] = dr[i] * inv_rms * w;
@@ -183,9 +147,9 @@ void orbiq_shared_gate_add_f32(
 
     float dot = 0.0f;
     for (u32 i = tid; i < dim; i += 128u) {
-        dot = fmaf(ops_read_weight(gate_w, i, w_is_f32), xr[i], dot);
+        dot = fmaf(read_weight_f32_or_one(gate_w, i, w_is_f32), xr[i], dot);
     }
-    dot = ops_warp_reduce_sum(dot);
+    dot = warp_reduce_sum_f32(dot);
 
     __shared__ float s_w[4];
     if (lane == 0u) s_w[wid] = dot;
@@ -235,14 +199,14 @@ void orbiq_mtp_unfolded_eh_cat_f32(
     float sq_e = 0.0f;
     float sq_h = 0.0f;
     for (u32 i = tid; i < d; i += 128u) {
-        float ev = (erow != nullptr) ? ops_fp16_to_f32(erow[i]) : 0.0f;
+        float ev = (erow != nullptr) ? fp16_to_f32(erow[i]) : 0.0f;
         if (urow != nullptr) ev += urow[i];
         const float hv = hrow[i];
         sq_e = fmaf(ev, ev, sq_e);
         sq_h = fmaf(hv, hv, sq_h);
     }
-    sq_e = ops_warp_reduce_sum(sq_e);
-    sq_h = ops_warp_reduce_sum(sq_h);
+    sq_e = warp_reduce_sum_f32(sq_e);
+    sq_h = warp_reduce_sum_f32(sq_h);
 
     __shared__ float s_e[4];
     __shared__ float s_h[4];
@@ -255,10 +219,10 @@ void orbiq_mtp_unfolded_eh_cat_f32(
     const float inv_h = rsqrtf(((s_h[0] + s_h[1]) + (s_h[2] + s_h[3])) / (float)d + eps);
 
     for (u32 i = tid; i < d; i += 128u) {
-        float ev = (erow != nullptr) ? ops_fp16_to_f32(erow[i]) : 0.0f;
+        float ev = (erow != nullptr) ? fp16_to_f32(erow[i]) : 0.0f;
         if (urow != nullptr) ev += urow[i];
-        float ew = ops_read_weight(enorm_w, i, w_is_f32);
-        float hw = ops_read_weight(hnorm_w, i, w_is_f32);
+        float ew = read_weight_f32_or_one(enorm_w, i, w_is_f32);
+        float hw = read_weight_f32_or_one(hnorm_w, i, w_is_f32);
         if (zero_centered != 0) {
             if (enorm_w != nullptr) ew += 1.0f;
             if (hnorm_w != nullptr) hw += 1.0f;
@@ -266,31 +230,6 @@ void orbiq_mtp_unfolded_eh_cat_f32(
         out_row[i]     = ev * inv_e * ew;
         out_row[d + i] = hrow[i] * inv_h * hw;
     }
-}
-
-static __device__ __forceinline__ void ops_sincos_f64_to_f32(double x, float& sn_out, float& cs_out) {
-    double dn;
-    asm("cvt.rni.f64.f64 %0, %1;" : "=d"(dn) : "d"(x * 0.6366197723675813430755350534900574));
-    const u32 q = (u32)((unsigned long long)(long long)dn) & 3u;
-    double r = fma(-dn, 1.57079632679489655799898173427209258, x);
-    r        = fma(-dn, 6.12323399573676588613032966137500146e-17, r);
-    const float rf = (float)r;
-    const float r2 = rf * rf;
-    float s = fmaf(r2, -2.5052108385441718e-8f, 2.7557319223985893e-6f);
-    s = fmaf(r2, s, -1.9841269841269841e-4f);
-    s = fmaf(r2, s,  8.3333333333333332e-3f);
-    s = fmaf(r2, s, -1.6666666666666666e-1f);
-    s = fmaf(rf * r2, s, rf);
-    float c = fmaf(r2, -2.7557319223985893e-7f, 2.4801587301587302e-5f);
-    c = fmaf(r2, c, -1.3888888888888889e-3f);
-    c = fmaf(r2, c,  4.1666666666666664e-2f);
-    c = fmaf(r2, c, -5.0000000000000000e-1f);
-    c = fmaf(r2, c,  1.0f);
-    float sn = (q & 1u) ? c : s;
-    float cs = (q & 1u) ? -s : c;
-    if (q & 2u) { sn = -sn; cs = -cs; }
-    sn_out = sn;
-    cs_out = cs;
 }
 
 // =============================================================================
@@ -319,7 +258,7 @@ void orbiq_partial_rope_f32(
 
     const float inv_freq = expf(-((float)(2u * i) / (float)rot_dim) * logf(theta));
     float sn = 0.0f, cs = 1.0f;
-    ops_sincos_f64_to_f32((double)pos * (double)inv_freq, sn, cs);
+    sincos_f64_to_f32((double)pos * (double)inv_freq, sn, cs);
 
     float* xh = x_f32 + ((unsigned long long)tok * n_heads + h) * head_dim;
     const u32 i0 = (interleaved != 0) ? (2u * i) : i;
@@ -356,11 +295,11 @@ void orbiq_router_softmax_topk_f32(
         float p0 = row[lane +   0u], p1 = row[lane +  32u], p2 = row[lane +  64u], p3 = row[lane +  96u];
         float p4 = row[lane + 128u], p5 = row[lane + 160u], p6 = row[lane + 192u], p7 = row[lane + 224u];
         float lmax = fmaxf(fmaxf(fmaxf(p0, p1), fmaxf(p2, p3)), fmaxf(fmaxf(p4, p5), fmaxf(p6, p7)));
-        lmax = ops_warp_reduce_max(lmax);
+        lmax = warp_reduce_max_f32(lmax);
 
         p0 = expf(p0 - lmax); p1 = expf(p1 - lmax); p2 = expf(p2 - lmax); p3 = expf(p3 - lmax);
         p4 = expf(p4 - lmax); p5 = expf(p5 - lmax); p6 = expf(p6 - lmax); p7 = expf(p7 - lmax);
-        const float lsum = ops_warp_reduce_sum(((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7)));
+        const float lsum = warp_reduce_sum_f32(((p0 + p1) + (p2 + p3)) + ((p4 + p5) + (p6 + p7)));
         const float inv_s = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
         p0 *= inv_s; p1 *= inv_s; p2 *= inv_s; p3 *= inv_s;
         p4 *= inv_s; p5 *= inv_s; p6 *= inv_s; p7 *= inv_s;
@@ -422,7 +361,7 @@ void orbiq_router_softmax_topk_f32(
             s_p[e] = v;
             lmax = fmaxf(lmax, v);
         }
-        lmax = ops_warp_reduce_max(lmax);
+        lmax = warp_reduce_max_f32(lmax);
 
         float lsum = 0.0f;
         for (u32 e = lane; e < num_experts; e += 32u) {
@@ -430,7 +369,7 @@ void orbiq_router_softmax_topk_f32(
             s_p[e] = pv;
             lsum += pv;
         }
-        lsum = ops_warp_reduce_sum(lsum);
+        lsum = warp_reduce_sum_f32(lsum);
         const float inv_s = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
         for (u32 e = lane; e < num_experts; e += 32u) s_p[e] *= inv_s;
         __syncwarp();
@@ -479,10 +418,10 @@ void orbiq_router_softmax_topk_f32(
     // Fallback for > 512 experts (zero local memory).
     float lmax = -1e38f;
     for (u32 e = lane; e < num_experts; e += 32u) lmax = fmaxf(lmax, row[e]);
-    lmax = ops_warp_reduce_max(lmax);
+    lmax = warp_reduce_max_f32(lmax);
     float lsum = 0.0f;
     for (u32 e = lane; e < num_experts; e += 32u) lsum += expf(row[e] - lmax);
-    lsum = ops_warp_reduce_sum(lsum);
+    lsum = warp_reduce_sum_f32(lsum);
     const float inv_s = (lsum > 0.0f) ? (1.0f / lsum) : 0.0f;
 
     float cap = 1e38f;
@@ -624,7 +563,7 @@ static __device__ __forceinline__ u32 ops_cta_reduce_sum_u32(u32 v, u32 lane, u3
 }
 
 static __device__ __forceinline__ float ops_cta_reduce_sum_f32(float v, u32 lane, u32 wid, float* s_red_v) {
-    v = ops_warp_reduce_sum(v);
+    v = warp_reduce_sum_f32(v);
     if (lane == 0u) s_red_v[wid] = v;
     __syncthreads();
     const float tot = ((s_red_v[0] + s_red_v[1]) + (s_red_v[2] + s_red_v[3]))
@@ -852,7 +791,7 @@ static __device__ __forceinline__ i32 ops_draw_cta256(
                 if (kept <= 1 || !(kept_sum > 0.0f)) {
                     *s_chosen = s_i[0];
                 } else {
-                    const u64 h = ops_splitmix64(draw_seed);
+                    const u64 h = splitmix64_dev(draw_seed);
                     const float u = (float)(((double)(h >> 11u) + 0.5) * (1.0 / 9007199254740992.0)) * kept_sum;
                     float acc = 0.0f;
                     i32 pick = s_i[kept - 1];
@@ -1032,7 +971,7 @@ static __device__ __forceinline__ i32 ops_draw_cta256(
             }
         }
         if (eligible) {
-            const u64 h = ops_splitmix64(draw_seed ^ (u64)(u32)i);
+            const u64 h = splitmix64_dev(draw_seed ^ (u64)(u32)i);
             const float uf = fminf(fmaxf((float)(((double)((h >> 11u) | 1ULL)) * (1.0 / 9007199254740992.0)), 1e-7f), 0.99999994f);
             const float sc = (v - gmax) * inv_t - logf(-logf(uf));
             if (!has_any || sc > best_g || (sc == best_g && i < best_t)) {

@@ -380,6 +380,7 @@ pub fn build(b: *std.Build) void {
     run_ptxgen.addArg("--include-dir");
     run_ptxgen.addDirectoryArg(b.path("cuda"));
     run_ptxgen.addFileInput(b.path("cuda/common.cuh"));
+    run_ptxgen.addFileInput(b.path("cuda/mma.cuh"));
 
     if (nvrtc_dir_opt) |dir| {
         run_ptxgen.addArgs(&.{ "--nvrtc-dir", dir });

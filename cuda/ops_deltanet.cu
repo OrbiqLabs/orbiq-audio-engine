@@ -3,26 +3,6 @@
 
 #include "common.cuh"
 
-static __device__ __forceinline__ float gdn_fp16_to_f32(u16 h) {
-    float f;
-    asm("cvt.f32.f16 %0, %1;" : "=f"(f) : "h"(h));
-    return f;
-}
-
-static __device__ __forceinline__ float gdn_warp_reduce_sum(float v) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
-    }
-    return v;
-}
-
-static __device__ __forceinline__ float gdn_read_w(const void* ptr, u32 idx, i32 is_f32) {
-    return (is_f32 != 0)
-        ? reinterpret_cast<const float*>(ptr)[idx]
-        : gdn_fp16_to_f32(reinterpret_cast<const u16*>(ptr)[idx]);
-}
-
 // =============================================================================
 // 1. Causal Depthwise Conv1d (k = 4) Step (Batched Decode, Optional Slot Table)
 // =============================================================================
@@ -45,10 +25,10 @@ void orbiq_gdn_conv1d_step_f32(
     const u32 slot = (slot_ids_or_null != nullptr) ? (u32)slot_ids_or_null[b] : b;
     float* st = conv_state_io + ((unsigned long long)slot * conv_dim + c) * 3u;
     const u32 w_base = c * 4u;
-    const float w0 = gdn_read_w(conv_w, w_base + 0u, conv_w_is_f32);
-    const float w1 = gdn_read_w(conv_w, w_base + 1u, conv_w_is_f32);
-    const float w2 = gdn_read_w(conv_w, w_base + 2u, conv_w_is_f32);
-    const float w3 = gdn_read_w(conv_w, w_base + 3u, conv_w_is_f32);
+    const float w0 = read_weight_f32(conv_w, w_base + 0u, conv_w_is_f32);
+    const float w1 = read_weight_f32(conv_w, w_base + 1u, conv_w_is_f32);
+    const float w2 = read_weight_f32(conv_w, w_base + 2u, conv_w_is_f32);
+    const float w3 = read_weight_f32(conv_w, w_base + 3u, conv_w_is_f32);
 
     const float s0 = st[0];
     const float s1 = st[1];
@@ -82,10 +62,10 @@ void orbiq_gdn_conv1d_prefill_f32(
 
     float* st = conv_state_io + (unsigned long long)c * 3u;
     const u32 w_base = c * 4u;
-    const float w0 = gdn_read_w(conv_w, w_base + 0u, conv_w_is_f32);
-    const float w1 = gdn_read_w(conv_w, w_base + 1u, conv_w_is_f32);
-    const float w2 = gdn_read_w(conv_w, w_base + 2u, conv_w_is_f32);
-    const float w3 = gdn_read_w(conv_w, w_base + 3u, conv_w_is_f32);
+    const float w0 = read_weight_f32(conv_w, w_base + 0u, conv_w_is_f32);
+    const float w1 = read_weight_f32(conv_w, w_base + 1u, conv_w_is_f32);
+    const float w2 = read_weight_f32(conv_w, w_base + 2u, conv_w_is_f32);
+    const float w3 = read_weight_f32(conv_w, w_base + 3u, conv_w_is_f32);
 
     float s0 = st[0];
     float s1 = st[1];
@@ -105,10 +85,11 @@ void orbiq_gdn_conv1d_prefill_f32(
 }
 
 // =============================================================================
-// 3. Fused Recurrent Gated DeltaNet Step (alpha/beta + prep QKV + FP32 SSM + Gated RMSNorm)
-//    Grid: (n_v, batch), Block: 128 (d_h <= 128, Drama-3 d_h = 128).
+// 3. 1-Pass Fused Recurrent Gated DeltaNet Step
+//    (alpha/beta + prep QKV + 1-pass reg-resident FP32 SSM + Gated RMSNorm)
+//    Grid: (n_v, batch), Block: 512 (4 sub-rows x 128 cols; d_h <= 128).
 // =============================================================================
-extern "C" __global__ __launch_bounds__(128, 4)
+extern "C" __global__ __launch_bounds__(512, 1)
 void orbiq_gdn_step_fused_f32(
     const float* __restrict__ qkv_conv,
     const float* __restrict__ z_in,
@@ -130,29 +111,40 @@ void orbiq_gdn_step_fused_f32(
 ) {
     const u32 hv = blockIdx.x;
     const u32 bi = blockIdx.y;
-    const u32 j  = threadIdx.x;
     if (bi >= batch || hv >= n_v || d_h == 0u || d_h > 128u) return;
 
-    const u32 wid  = j >> 5u;
-    const u32 lane = j & 31u;
+    const u32 tid  = threadIdx.x;
+    const u32 sub  = tid >> 7u;      // 0..3: partition of d_h rows
+    const u32 j    = tid & 127u;     // 0..127: coalesced column index
+    const u32 wid  = tid >> 5u;      // 0..15 (sub==0 uses warps 0..3)
+    const u32 lane = tid & 31u;
     const u32 hk   = hv / (n_v / n_k);
     const u32 conv_dim = (2u * n_k + n_v) * d_h;
     const float* conv_row = qkv_conv + (unsigned long long)bi * conv_dim;
 
     __shared__ float s_q[128];
     __shared__ float s_k[128];
+    __shared__ float s_v[128];
     __shared__ float s_red_q[4];
     __shared__ float s_red_k[4];
+    __shared__ float s_part[4][128];
 
-    const float qv = (j < d_h) ? conv_row[(unsigned long long)hk * d_h + j] : 0.0f;
-    const float kv = (j < d_h) ? conv_row[((unsigned long long)n_k + hk) * d_h + j] : 0.0f;
-    const float vj = (j < d_h) ? conv_row[((unsigned long long)2u * n_k + hv) * d_h + j] : 0.0f;
+    if (sub == 0u) {
+        const float qv = (j < d_h) ? conv_row[(unsigned long long)hk * d_h + j] : 0.0f;
+        const float kv = (j < d_h) ? conv_row[((unsigned long long)n_k + hk) * d_h + j] : 0.0f;
+        const float vj = (j < d_h) ? conv_row[((unsigned long long)2u * n_k + hv) * d_h + j] : 0.0f;
 
-    const float wq = gdn_warp_reduce_sum(qv * qv);
-    const float wk = gdn_warp_reduce_sum(kv * kv);
-    if (lane == 0u) {
-        s_red_q[wid] = wq;
-        s_red_k[wid] = wk;
+        const float wq = warp_reduce_sum_f32(qv * qv);
+        const float wk = warp_reduce_sum_f32(kv * kv);
+        if (lane == 0u) {
+            s_red_q[wid] = wq;
+            s_red_k[wid] = wk;
+        }
+        if (j < d_h) {
+            s_q[j] = qv;
+            s_k[j] = kv;
+            s_v[j] = vj;
+        }
     }
     __syncthreads();
 
@@ -161,14 +153,14 @@ void orbiq_gdn_step_fused_f32(
     const float inv_q = rsqrtf(sq_q + 1e-6f) * rsqrtf((float)d_h);
     const float inv_k = rsqrtf(sq_k + 1e-6f);
 
-    if (j < d_h) {
-        s_q[j] = qv * inv_q;
-        s_k[j] = kv * inv_k;
+    if (sub == 0u && j < d_h) {
+        s_q[j] *= inv_q;
+        s_k[j] *= inv_k;
     }
     __syncthreads();
 
-    const float a_log = gdn_read_w(a_log_ptr, hv, aux_is_f32);
-    const float dt_b  = gdn_read_w(dt_bias_ptr, hv, aux_is_f32);
+    const float a_log = read_weight_f32(a_log_ptr, hv, aux_is_f32);
+    const float dt_b  = read_weight_f32(dt_bias_ptr, hv, aux_is_f32);
     const float av    = a_in[(unsigned long long)bi * n_v + hv] + dt_b;
     const float sp    = (av > 20.0f) ? av : log1pf(expf(av));
     const float alpha = expf(-expf(a_log) * sp);
@@ -177,30 +169,61 @@ void orbiq_gdn_step_fused_f32(
     const u32 slot = (slot_ids_or_null != nullptr) ? (u32)slot_ids_or_null[bi] : bi;
     float* sh = ssm_state_io + (((unsigned long long)slot * n_v + hv) * d_h) * d_h;
 
-    float yj = 0.0f;
+    // 1-pass DRAM read of SSM state: cache 32 elements/thread in registers,
+    // reduce pred across the 4 row partitions in SMEM, update + emit y_part.
+    float st[32];
+    float pred_part = 0.0f;
     if (j < d_h) {
-        float pred = 0.0f;
-        for (u32 c = 0u; c < d_h; ++c) {
-            pred = fmaf(sh[(unsigned long long)c * d_h + j], s_k[c], pred);
+        #pragma unroll
+        for (u32 r = 0u; r < 32u; ++r) {
+            const u32 c = sub + (r << 2u);
+            if (c < d_h) {
+                const float val = sh[(unsigned long long)c * d_h + j];
+                st[r] = val;
+                pred_part = fmaf(val, s_k[c], pred_part);
+            } else {
+                st[r] = 0.0f;
+            }
         }
-        const float delta = beta * (vj - alpha * pred);
-        for (u32 c = 0u; c < d_h; ++c) {
-            const float val = fmaf(alpha, sh[(unsigned long long)c * d_h + j], delta * s_k[c]);
-            sh[(unsigned long long)c * d_h + j] = val;
-            yj = fmaf(val, s_q[c], yj);
+        s_part[sub][j] = pred_part;
+    }
+    __syncthreads();
+
+    float yj_part = 0.0f;
+    if (j < d_h) {
+        const float pred  = (s_part[0][j] + s_part[1][j]) + (s_part[2][j] + s_part[3][j]);
+        const float delta = beta * (s_v[j] - alpha * pred);
+        #pragma unroll
+        for (u32 r = 0u; r < 32u; ++r) {
+            const u32 c = sub + (r << 2u);
+            if (c < d_h) {
+                const float val = fmaf(alpha, st[r], delta * s_k[c]);
+                sh[(unsigned long long)c * d_h + j] = val;
+                yj_part = fmaf(val, s_q[c], yj_part);
+            }
         }
     }
-
-    // Fused Gated RMSNorm (standard non-zero-centered norm_w * SiLU(z))
-    const float wy = gdn_warp_reduce_sum(yj * yj);
-    if (lane == 0u) s_red_q[wid] = wy;
     __syncthreads();
-    const float sq_y = (s_red_q[0] + s_red_q[1]) + (s_red_q[2] + s_red_q[3]);
-    const float inv_rms = rsqrtf(sq_y / (float)d_h + eps);
-
     if (j < d_h) {
+        s_part[sub][j] = yj_part;
+    }
+    __syncthreads();
+
+    // Fused Gated RMSNorm (standard non-zero-centered norm_w * SiLU(z)) on sub == 0
+    const float yj = (sub == 0u && j < d_h)
+        ? ((s_part[0][j] + s_part[1][j]) + (s_part[2][j] + s_part[3][j]))
+        : 0.0f;
+    if (sub == 0u) {
+        const float wy = warp_reduce_sum_f32(yj * yj);
+        if (lane == 0u) s_red_q[wid] = wy;
+    }
+    __syncthreads();
+
+    if (sub == 0u && j < d_h) {
+        const float sq_y = (s_red_q[0] + s_red_q[1]) + (s_red_q[2] + s_red_q[3]);
+        const float inv_rms = rsqrtf(sq_y / (float)d_h + eps);
         const unsigned long long out_off = ((unsigned long long)bi * n_v + hv) * d_h + j;
-        const float w = (norm_w_ptr != nullptr) ? gdn_read_w(norm_w_ptr, j, norm_w_is_f32) : 1.0f;
+        const float w = (norm_w_ptr != nullptr) ? read_weight_f32(norm_w_ptr, j, norm_w_is_f32) : 1.0f;
         const float zv = z_in[out_off];
         const float silu_z = zv / (1.0f + expf(-zv));
         out_f32[out_off] = (yj * inv_rms * w) * silu_z;
@@ -249,8 +272,8 @@ void orbiq_gdn_prep_ab_qkv_prefill_f32(
         sq_q = fmaf(qv, qv, sq_q);
         sq_k = fmaf(kv, kv, sq_k);
     }
-    sq_q = gdn_warp_reduce_sum(sq_q);
-    sq_k = gdn_warp_reduce_sum(sq_k);
+    sq_q = warp_reduce_sum_f32(sq_q);
+    sq_k = warp_reduce_sum_f32(sq_k);
     const float inv_q = rsqrtf(sq_q + 1e-6f) * rsqrtf((float)d_h);
     const float inv_k = rsqrtf(sq_k + 1e-6f);
 
@@ -263,8 +286,8 @@ void orbiq_gdn_prep_ab_qkv_prefill_f32(
 
     if (lane == 0u) {
         const unsigned long long ab_idx = (unsigned long long)t * n_v + hv;
-        const float a_log = gdn_read_w(a_log_ptr, hv, aux_is_f32);
-        const float dt_b  = gdn_read_w(dt_bias_ptr, hv, aux_is_f32);
+        const float a_log = read_weight_f32(a_log_ptr, hv, aux_is_f32);
+        const float dt_b  = read_weight_f32(dt_bias_ptr, hv, aux_is_f32);
         const float av    = a_in[ab_idx] + dt_b;
         const float sp    = (av > 20.0f) ? av : log1pf(expf(av));
         g_log_out[ab_idx] = -expf(a_log) * sp;
@@ -299,11 +322,11 @@ void orbiq_gdn_chunk64_wy_f32(
     const u32 v0  = vb << 5u;
     float* sh = ssm_state_io + ((unsigned long long)h * d_h) * d_h;
 
-    // 41,728 B static shared memory (< 48 KB on sm_75..sm_120).
-    __shared__ float s_TM[64][64];
-    __shared__ float s_U[64][32];
-    __shared__ float s_buf[64][32];
-    __shared__ float s_buf2[64][32];
+    // 42,752 B static shared memory (< 48 KB on sm_75..sm_120; +1 padded against bank conflicts).
+    __shared__ float s_TM[64][65];
+    __shared__ float s_U[64][33];
+    __shared__ float s_buf[64][33];
+    __shared__ float s_buf2[64][33];
     __shared__ float s_G[64];
     __shared__ float s_beta[64];
     __shared__ float s_row[64];
@@ -542,6 +565,344 @@ void orbiq_gdn_chunk64_wy_f32(
 }
 
 // =============================================================================
+// 5b. Split Chunk-64 WY Prefill: Prep Kernel (ONCE per head per chunk)
+//     Computes G[L], T[L][L], W[L][d_h], M[L][L] for chunk [t0, t0+L).
+//     Grid: (n_v, 1, 1), Block: 128, SMEM: 26,112 B (2+ CTAs/SM).
+// =============================================================================
+extern "C" __global__ __launch_bounds__(128, 2)
+void orbiq_gdn_chunk64_wy_prep_f32(
+    const float* __restrict__ q_hat,
+    const float* __restrict__ k_hat,
+    const float* __restrict__ g_log,
+    const float* __restrict__ beta_in,
+    float* __restrict__ wy_G,
+    float* __restrict__ wy_T,
+    float* __restrict__ wy_M,
+    float* __restrict__ wy_W,
+    u32 t0,
+    u32 seq_len,
+    u32 n_v,
+    u32 d_h
+) {
+    const u32 h = blockIdx.x;
+    if (h >= n_v || t0 >= seq_len || (d_h & 15u) != 0u || d_h > 128u) return;
+
+    const u32 tid = threadIdx.x;
+    const u32 L   = ((seq_len - t0) < 64u) ? (seq_len - t0) : 64u;
+    const u32 n_tiles16 = d_h >> 4u;
+
+    // 26,112 B SMEM (< 32 KB -> >= 2 CTAs/SM), +1 bank-conflict padding.
+    __shared__ float s_TM[64][65];
+    __shared__ float s_buf[64][17];
+    __shared__ float s_buf2[64][17];
+    __shared__ float s_G[64];
+    __shared__ float s_beta[64];
+    __shared__ float s_row[64];
+
+    if (tid < L) {
+        s_row[tid]  = g_log[(unsigned long long)(t0 + tid) * n_v + h];
+        s_beta[tid] = beta_in[(unsigned long long)(t0 + tid) * n_v + h];
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float acc = 0.0f;
+        for (u32 t = 0u; t < L; ++t) {
+            acc += s_row[t];
+            s_G[t] = acc;
+        }
+    }
+    __syncthreads();
+    if (tid < L) {
+        wy_G[(unsigned long long)h * 64u + tid] = s_G[tid];
+    }
+
+    // Build I + A in s_TM
+    for (u32 idx = tid; idx < 4096u; idx += 128u) {
+        const u32 t = idx >> 6u;
+        const u32 i = idx & 63u;
+        s_TM[t][i] = (t == i && t < L) ? 1.0f : 0.0f;
+    }
+    __syncthreads();
+
+    for (u32 kb = 0u; kb < n_tiles16; ++kb) {
+        const u32 k0 = kb << 4u;
+        for (u32 idx = tid; idx < L * 16u; idx += 128u) {
+            const u32 t = idx >> 4u;
+            const u32 c = idx & 15u;
+            s_buf[t][c] = k_hat[((unsigned long long)(t0 + t) * n_v + h) * d_h + k0 + c];
+        }
+        __syncthreads();
+        for (u32 idx = tid; idx < L * L; idx += 128u) {
+            const u32 t = idx / L;
+            const u32 i = idx - t * L;
+            if (i < t) {
+                float dot = 0.0f;
+                #pragma unroll 8
+                for (u32 c = 0u; c < 16u; ++c) {
+                    dot = fmaf(s_buf[t][c], s_buf[i][c], dot);
+                }
+                s_TM[t][i] += dot;
+            }
+        }
+        __syncthreads();
+    }
+
+    for (u32 idx = tid; idx < L * L; idx += 128u) {
+        const u32 t = idx / L;
+        const u32 i = idx - t * L;
+        if (i < t) {
+            s_TM[t][i] *= s_beta[t] * expf(s_G[t] - s_G[i]);
+        }
+    }
+    __syncthreads();
+
+    // Invert unit lower-triangular (I + A) -> T in-place in s_TM.
+    for (u32 t = 1u; t < L; ++t) {
+        if (tid < t) s_row[tid] = s_TM[t][tid];
+        __syncthreads();
+        if (tid < t) {
+            float sum = -s_row[tid];
+            for (u32 m = tid + 1u; m < t; ++m) {
+                sum = fmaf(-s_row[m], s_TM[m][tid], sum);
+            }
+            s_TM[t][tid] = sum;
+        }
+        __syncthreads();
+    }
+
+    // Store T -> wy_T[h][t][i] and compute W = T * (diag(beta*exp(G)) * K) -> wy_W[h][t][d]
+    float* T_out = wy_T + (unsigned long long)h * 4096u;
+    for (u32 idx = tid; idx < L * L; idx += 128u) {
+        const u32 t = idx / L;
+        const u32 i = idx - t * L;
+        if (i <= t) {
+            T_out[(unsigned long long)t * 64u + i] = s_TM[t][i];
+        }
+    }
+
+    for (u32 kb = 0u; kb < n_tiles16; ++kb) {
+        const u32 k0 = kb << 4u;
+        for (u32 idx = tid; idx < L * 16u; idx += 128u) {
+            const u32 t = idx >> 4u;
+            const u32 c = idx & 15u;
+            const float sc = s_beta[t] * expf(s_G[t]);
+            s_buf[t][c] = sc * k_hat[((unsigned long long)(t0 + t) * n_v + h) * d_h + k0 + c];
+        }
+        __syncthreads();
+        for (u32 idx = tid; idx < L * 16u; idx += 128u) {
+            const u32 t = idx >> 4u;
+            const u32 c = idx & 15u;
+            float acc = 0.0f;
+            for (u32 i = 0u; i <= t; ++i) {
+                acc = fmaf(s_TM[t][i], s_buf[i][c], acc);
+            }
+            wy_W[((unsigned long long)h * 64u + t) * d_h + k0 + c] = acc;
+        }
+        __syncthreads();
+    }
+
+    // Build M[t][i] = exp(G[t] - G[i]) * (q_t . k_i) for i <= t -> wy_M
+    for (u32 idx = tid; idx < 4096u; idx += 128u) {
+        s_TM[idx >> 6u][idx & 63u] = 0.0f;
+    }
+    __syncthreads();
+
+    for (u32 kb = 0u; kb < n_tiles16; ++kb) {
+        const u32 k0 = kb << 4u;
+        for (u32 idx = tid; idx < L * 16u; idx += 128u) {
+            const u32 t = idx >> 4u;
+            const u32 c = idx & 15u;
+            const unsigned long long base = ((unsigned long long)(t0 + t) * n_v + h) * d_h + k0 + c;
+            s_buf[t][c]  = q_hat[base];
+            s_buf2[t][c] = k_hat[base];
+        }
+        __syncthreads();
+        for (u32 idx = tid; idx < L * L; idx += 128u) {
+            const u32 t = idx / L;
+            const u32 i = idx - t * L;
+            if (i <= t) {
+                float dot = 0.0f;
+                #pragma unroll 8
+                for (u32 c = 0u; c < 16u; ++c) {
+                    dot = fmaf(s_buf[t][c], s_buf2[i][c], dot);
+                }
+                s_TM[t][i] += dot;
+            }
+        }
+        __syncthreads();
+    }
+
+    float* M_out = wy_M + (unsigned long long)h * 4096u;
+    for (u32 idx = tid; idx < L * L; idx += 128u) {
+        const u32 t = idx / L;
+        const u32 i = idx - t * L;
+        if (i <= t) {
+            M_out[(unsigned long long)t * 64u + i] = s_TM[t][i] * expf(s_G[t] - s_G[i]);
+        }
+    }
+}
+
+// =============================================================================
+// 5c. Split Chunk-64 WY Prefill: Apply Kernel (per V-tile of 32)
+//     Consumes precomputed G/T/M/W from prep kernel; ZERO redundant work.
+//     Grid: (n_v, d_h / 32, 1), Block: 128, SMEM: 30,080 B (< 32 KB, 2+ CTAs/SM).
+// =============================================================================
+extern "C" __global__ __launch_bounds__(128, 2)
+void orbiq_gdn_chunk64_wy_apply_f32(
+    float* __restrict__ ssm_state_io,
+    const float* __restrict__ q_hat,
+    const float* __restrict__ k_hat,
+    const float* __restrict__ v_in,
+    const float* __restrict__ beta_in,
+    const float* __restrict__ wy_G,
+    const float* __restrict__ wy_T,
+    const float* __restrict__ wy_M,
+    const float* __restrict__ wy_W,
+    float* __restrict__ y_out,
+    u32 t0,
+    u32 seq_len,
+    u32 n_v,
+    u32 d_h
+) {
+    const u32 h  = blockIdx.x;
+    const u32 vb = blockIdx.y;
+    const u32 n_tiles = d_h >> 5u;
+    if (h >= n_v || vb >= n_tiles || t0 >= seq_len || (d_h & 31u) != 0u || d_h > 128u) return;
+
+    const u32 tid = threadIdx.x;
+    const u32 v0  = vb << 5u;
+    const u32 L   = ((seq_len - t0) < 64u) ? (seq_len - t0) : 64u;
+    float* sh = ssm_state_io + ((unsigned long long)h * d_h) * d_h;
+    const float* T_in = wy_T + (unsigned long long)h * 4096u;
+    const float* M_in = wy_M + (unsigned long long)h * 4096u;
+
+    // 30,080 B static shared memory (< 32 KB on sm_75..sm_120 -> 2+ CTAs/SM), +1 bank padding.
+    __shared__ float s_U[64][33];
+    __shared__ float s_buf[64][33];
+    __shared__ float s_buf2[64][33];
+    __shared__ float s_S[32][33];
+    __shared__ float s_G[64];
+    __shared__ float s_beta[64];
+
+    if (tid < L) {
+        s_G[tid]    = __ldg(wy_G + (unsigned long long)h * 64u + tid);
+        s_beta[tid] = __ldg(beta_in + (unsigned long long)(t0 + tid) * n_v + h);
+    }
+    __syncthreads();
+
+    // U_tilde_tile = T * (diag(beta) * V_tile) -> s_U
+    for (u32 idx = tid; idx < L * 32u; idx += 128u) {
+        const u32 t = idx >> 5u;
+        const u32 v = idx & 31u;
+        s_buf[t][v] = s_beta[t] * v_in[((unsigned long long)(t0 + t) * n_v + h) * d_h + v0 + v];
+    }
+    __syncthreads();
+    for (u32 idx = tid; idx < L * 32u; idx += 128u) {
+        const u32 t = idx >> 5u;
+        const u32 v = idx & 31u;
+        float acc = 0.0f;
+        const float* t_row = T_in + (unsigned long long)t * 64u;
+        for (u32 i = 0u; i <= t; ++i) {
+            acc = fmaf(__ldg(t_row + i), s_buf[i][v], acc);
+        }
+        s_U[t][v] = acc;
+    }
+    __syncthreads();
+
+    // U_tile -= W * S_tile across K-tiles of 32 (using precomputed wy_W)
+    for (u32 kb = 0u; kb < n_tiles; ++kb) {
+        const u32 k0 = kb << 5u;
+        for (u32 idx = tid; idx < L * 32u; idx += 128u) {
+            const u32 t = idx >> 5u;
+            const u32 c = idx & 31u;
+            s_buf2[t][c] = __ldg(wy_W + ((unsigned long long)h * 64u + t) * d_h + k0 + c);
+        }
+        for (u32 idx = tid; idx < 1024u; idx += 128u) {
+            const u32 c = idx >> 5u;
+            const u32 v = idx & 31u;
+            s_buf[c][v] = sh[(unsigned long long)(k0 + c) * d_h + v0 + v];
+        }
+        __syncthreads();
+        for (u32 idx = tid; idx < L * 32u; idx += 128u) {
+            const u32 t = idx >> 5u;
+            const u32 v = idx & 31u;
+            float acc = s_U[t][v];
+            #pragma unroll 8
+            for (u32 c = 0u; c < 32u; ++c) {
+                acc = fmaf(-s_buf2[t][c], s_buf[c][v], acc);
+            }
+            s_U[t][v] = acc;
+        }
+        __syncthreads();
+    }
+
+    // Intra-chunk Y = M_tril * U_tile into s_buf2
+    for (u32 idx = tid; idx < L * 32u; idx += 128u) {
+        const u32 t = idx >> 5u;
+        const u32 v = idx & 31u;
+        float acc = 0.0f;
+        const float* m_row = M_in + (unsigned long long)t * 64u;
+        for (u32 i = 0u; i <= t; ++i) {
+            acc = fmaf(__ldg(m_row + i), s_U[i][v], acc);
+        }
+        s_buf2[t][v] = acc;
+    }
+    __syncthreads();
+
+    // Inter-chunk Q * S + update S
+    const float g_last = s_G[L - 1u];
+    const float decay_chunk = expf(g_last);
+    for (u32 kb = 0u; kb < n_tiles; ++kb) {
+        const u32 k0 = kb << 5u;
+        for (u32 idx = tid; idx < 1024u; idx += 128u) {
+            const u32 c = idx >> 5u;
+            const u32 v = idx & 31u;
+            s_S[c][v] = sh[(unsigned long long)(k0 + c) * d_h + v0 + v];
+        }
+        for (u32 idx = tid; idx < L * 32u; idx += 128u) {
+            const u32 t = idx >> 5u;
+            const u32 c = idx & 31u;
+            s_buf[t][c] = expf(s_G[t]) * q_hat[((unsigned long long)(t0 + t) * n_v + h) * d_h + k0 + c];
+        }
+        __syncthreads();
+        for (u32 idx = tid; idx < L * 32u; idx += 128u) {
+            const u32 t = idx >> 5u;
+            const u32 v = idx & 31u;
+            float acc = s_buf2[t][v];
+            #pragma unroll 8
+            for (u32 c = 0u; c < 32u; ++c) {
+                acc = fmaf(s_buf[t][c], s_S[c][v], acc);
+            }
+            s_buf2[t][v] = acc;
+        }
+        __syncthreads();
+        for (u32 idx = tid; idx < L * 32u; idx += 128u) {
+            const u32 i = idx >> 5u;
+            const u32 c = idx & 31u;
+            s_buf[i][c] = expf(g_last - s_G[i]) * k_hat[((unsigned long long)(t0 + i) * n_v + h) * d_h + k0 + c];
+        }
+        __syncthreads();
+        for (u32 idx = tid; idx < 1024u; idx += 128u) {
+            const u32 c = idx >> 5u;
+            const u32 v = idx & 31u;
+            float acc = decay_chunk * s_S[c][v];
+            for (u32 i = 0u; i < L; ++i) {
+                acc = fmaf(s_buf[i][c], s_U[i][v], acc);
+            }
+            sh[(unsigned long long)(k0 + c) * d_h + v0 + v] = acc;
+        }
+        __syncthreads();
+    }
+
+    // Store chunk output Y_tile
+    for (u32 idx = tid; idx < L * 32u; idx += 128u) {
+        const u32 t = idx >> 5u;
+        const u32 v = idx & 31u;
+        y_out[((unsigned long long)(t0 + t) * n_v + h) * d_h + v0 + v] = s_buf2[t][v];
+    }
+}
+
+// =============================================================================
 // 6. Batched Gated RMSNorm (supports in-place y_out == y_in)
 //    Grid: (n_v, n_tokens), Block: 32.
 // =============================================================================
@@ -569,11 +930,11 @@ void orbiq_gdn_gated_rmsnorm_batch_f32(
         const float v = y_in[off + d];
         sq = fmaf(v, v, sq);
     }
-    sq = gdn_warp_reduce_sum(sq);
+    sq = warp_reduce_sum_f32(sq);
     const float inv_rms = rsqrtf(sq / (float)d_h + eps);
 
     for (u32 d = lane; d < d_h; d += 32u) {
-        const float w = (norm_w_ptr != nullptr) ? gdn_read_w(norm_w_ptr, d, norm_w_is_f32) : 1.0f;
+        const float w = (norm_w_ptr != nullptr) ? read_weight_f32(norm_w_ptr, d, norm_w_is_f32) : 1.0f;
         const float zv = z_in[off + d];
         const float silu_z = zv / (1.0f + expf(-zv));
         y_out[off + d] = (y_in[off + d] * inv_rms * w) * silu_z;

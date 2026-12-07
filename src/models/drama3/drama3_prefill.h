@@ -19,9 +19,12 @@ namespace orbiq::models::drama3 {
 
 // Pre-allocated bounded GPU + pinned-host scratch arena for zero-alloc decode & chunked prefill.
 struct Drama3Workspace {
-    uint32_t max_chunk = 0u;
-    uint32_t H         = 0u;
-    uint32_t K_topk    = 0u;
+    uint32_t max_chunk          = 0u;
+    uint32_t H                  = 0u;
+    uint32_t K_topk             = 0u;
+    uint32_t mtp_emb_cap        = 0u;
+    uint32_t mtp_host_emb_slots = 0u;
+    uint32_t mtp_code_stride    = 0u;
 
     cuda::DeviceBuffer slab;
     cuda::PinnedBuffer h_topk_ids_pinned; // [max_chunk * top_k] int32
@@ -31,9 +34,10 @@ struct Drama3Workspace {
     cuda::PinnedBuffer h_mtp_codes_pinned; // [16] int32
 
     // Host staging buffers (pre-sized once at load)
-    std::vector<float>    h_in_rows;      // [max_chunk * H]
-    std::vector<float>    h_unseen_rows;  // [max_chunk * H]
-    std::vector<uint16_t> h_mtp_emb_rows; // [max(16, max_chunk) * H]
+    std::vector<float>    h_in_rows;         // [max_chunk * H]
+    std::vector<float>    h_unseen_rows;     // [max_chunk * H]
+    std::vector<uint16_t> h_mtp_emb_rows;    // [mtp_host_emb_slots * mtp_emb_cap * H]
+    std::vector<int32_t>  h_mtp_codes_stage; // [(1 + n_res) * mtp_code_stride]
     std::vector<uint32_t> scratch_req_experts;
 
     // Sub-allocated device pointers inside `slab` (256-byte aligned)
@@ -138,6 +142,25 @@ orbiq_status_t dispatch_linear(
     uint32_t                  B,
     cuda::StreamHandle        stream,
     std::string*              err_out = nullptr
+);
+
+struct LinearProjTarget {
+    const Drama3LinearWeight* w     = nullptr;
+    cuda::DevicePtr           y_f32 = 0ULL;
+};
+
+// Dispatches multiple linear projections sharing the SAME input tensor `x_f32` ([B, K]),
+// running shared RHT/quant passes once across compatible targets.
+orbiq_status_t dispatch_shared_linears(
+    cuda::CudaCodecBackend& codec,
+    Drama3Workspace&        ws,
+    cuda::DevicePtr         x_f32,
+    uint32_t                B,
+    uint32_t                K,
+    const LinearProjTarget* targets,
+    uint32_t                count,
+    cuda::StreamHandle      stream,
+    std::string*            err_out = nullptr
 );
 
 // Runs a single backbone decode step (`B = 1`) at `pos` for `slot_idx`.
