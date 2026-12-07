@@ -2264,6 +2264,79 @@ ORBIQ_TEST(CudaOps, SparseSlotIdsAndDummyLaneMaskingParity) {
             EXPECT_EQ(h_rng_out[2], ref_rng2);
             EXPECT_EQ(h_rng_out[0], ref_rng0);
         }
+
+        // ------------------------------------------------------------------
+        // 5. mtp_unfolded_eh_cat: per-lane semantic mask ignores code=0 on non-semantic slots
+        // ------------------------------------------------------------------
+        {
+            constexpr uint32_t kH = 64u;
+            constexpr int32_t  kV = 16;
+            const std::vector<int32_t> h_codes = {5, 0, 7, 0};
+            const std::vector<int32_t> h_sem_slots = {2, -1, 0, -1};
+
+            std::vector<float> h_in(static_cast<size_t>(kB) * kH);
+            std::vector<float> h_unseen(static_cast<size_t>(kB) * kH);
+            std::vector<float> h_ew(kH), h_hw(kH);
+            std::vector<uint16_t> h_emb(static_cast<size_t>(kV) * kH);
+            for (size_t i = 0; i < h_in.size(); ++i) h_in[i] = det_f32(9700ULL, i, 0.5f);
+            for (size_t i = 0; i < h_unseen.size(); ++i) h_unseen[i] = det_f32(9710ULL, i, 0.4f);
+            for (uint32_t d = 0; d < kH; ++d) {
+                h_ew[d] = det_f32(9720ULL, d, 0.15f);
+                h_hw[d] = det_f32(9730ULL, d, 0.15f);
+            }
+            for (size_t i = 0; i < h_emb.size(); ++i) {
+                // Make row 0 explicitly non-zero so accidental lookup of code 0 diverges noticeably!
+                h_emb[i] = f32_to_fp16_cpu((i < kH ? 1.5f : 0.0f) + det_f32(9740ULL, i, 0.6f));
+            }
+
+            DeviceBuffer g_mh, g_mc, g_ms, g_memb, g_mu, g_mew, g_mhw, g_mo_masked, g_mo_sem_true, g_mo_sem_false;
+            REQUIRE_EQ(g_mh.allocate(e.drv, h_in.size() * sizeof(float)), ORBIQ_OK);
+            REQUIRE_EQ(g_mc.allocate(e.drv, h_codes.size() * sizeof(int32_t)), ORBIQ_OK);
+            REQUIRE_EQ(g_ms.allocate(e.drv, h_sem_slots.size() * sizeof(int32_t)), ORBIQ_OK);
+            REQUIRE_EQ(g_memb.allocate(e.drv, h_emb.size() * sizeof(uint16_t)), ORBIQ_OK);
+            REQUIRE_EQ(g_mu.allocate(e.drv, h_unseen.size() * sizeof(float)), ORBIQ_OK);
+            REQUIRE_EQ(g_mew.allocate(e.drv, h_ew.size() * sizeof(float)), ORBIQ_OK);
+            REQUIRE_EQ(g_mhw.allocate(e.drv, h_hw.size() * sizeof(float)), ORBIQ_OK);
+            REQUIRE_EQ(g_mo_masked.allocate(e.drv, static_cast<size_t>(kB) * 2u * kH * sizeof(float)), ORBIQ_OK);
+            REQUIRE_EQ(g_mo_sem_true.allocate(e.drv, static_cast<size_t>(kB) * 2u * kH * sizeof(float)), ORBIQ_OK);
+            REQUIRE_EQ(g_mo_sem_false.allocate(e.drv, static_cast<size_t>(kB) * 2u * kH * sizeof(float)), ORBIQ_OK);
+
+            REQUIRE_EQ(g_mh.copy_from_host(h_in.data(), g_mh.size()), ORBIQ_OK);
+            REQUIRE_EQ(g_mc.copy_from_host(h_codes.data(), g_mc.size()), ORBIQ_OK);
+            REQUIRE_EQ(g_ms.copy_from_host(h_sem_slots.data(), g_ms.size()), ORBIQ_OK);
+            REQUIRE_EQ(g_memb.copy_from_host(h_emb.data(), g_memb.size()), ORBIQ_OK);
+            REQUIRE_EQ(g_mu.copy_from_host(h_unseen.data(), g_mu.size()), ORBIQ_OK);
+            REQUIRE_EQ(g_mew.copy_from_host(h_ew.data(), g_mew.size()), ORBIQ_OK);
+            REQUIRE_EQ(g_mhw.copy_from_host(h_hw.data(), g_mhw.size()), ORBIQ_OK);
+
+            REQUIRE_EQ(e.ops.mtp_unfolded_eh_cat(
+                g_mh.ptr(), g_mc.ptr(), 0, true, g_memb.ptr(), kV, g_mu.ptr(),
+                g_mew.ptr(), g_mhw.ptr(), g_mo_masked.ptr(), kB, kH, 1e-6f, nullptr, true, true, g_ms.ptr()), ORBIQ_OK);
+            REQUIRE_EQ(e.ops.mtp_unfolded_eh_cat(
+                g_mh.ptr(), g_mc.ptr(), 0, true, g_memb.ptr(), kV, g_mu.ptr(),
+                g_mew.ptr(), g_mhw.ptr(), g_mo_sem_true.ptr(), kB, kH, 1e-6f, nullptr, true, true, 0ULL), ORBIQ_OK);
+            REQUIRE_EQ(e.ops.mtp_unfolded_eh_cat(
+                g_mh.ptr(), g_mc.ptr(), 0, false, g_memb.ptr(), kV, g_mu.ptr(),
+                g_mew.ptr(), g_mhw.ptr(), g_mo_sem_false.ptr(), kB, kH, 1e-6f, nullptr, true, true, 0ULL), ORBIQ_OK);
+            REQUIRE_EQ(e.drv.ctx_synchronize(), ORBIQ_OK);
+
+            std::vector<float> h_masked(static_cast<size_t>(kB) * 2u * kH);
+            std::vector<float> h_sem_true(static_cast<size_t>(kB) * 2u * kH);
+            std::vector<float> h_sem_false(static_cast<size_t>(kB) * 2u * kH);
+            REQUIRE_EQ(g_mo_masked.copy_to_host(h_masked.data(), g_mo_masked.size()), ORBIQ_OK);
+            REQUIRE_EQ(g_mo_sem_true.copy_to_host(h_sem_true.data(), g_mo_sem_true.size()), ORBIQ_OK);
+            REQUIRE_EQ(g_mo_sem_false.copy_to_host(h_sem_false.data(), g_mo_sem_false.size()), ORBIQ_OK);
+
+            const size_t row_bytes = static_cast<size_t>(2u * kH) * sizeof(float);
+            // Active semantic lanes (0 and 2) match unmasked is_sem=true bit-for-bit
+            EXPECT_EQ(std::memcmp(&h_masked[0 * 2u * kH], &h_sem_true[0 * 2u * kH], row_bytes), 0);
+            EXPECT_EQ(std::memcmp(&h_masked[2 * 2u * kH], &h_sem_true[2 * 2u * kH], row_bytes), 0);
+            // Masked non-semantic lanes (1 and 3) ignore code=0 and match is_sem=false bit-for-bit
+            EXPECT_EQ(std::memcmp(&h_masked[1 * 2u * kH], &h_sem_false[1 * 2u * kH], row_bytes), 0);
+            EXPECT_EQ(std::memcmp(&h_masked[3 * 2u * kH], &h_sem_false[3 * 2u * kH], row_bytes), 0);
+            // Sanity: confirm code=0 row in sem_true differed from masked
+            EXPECT_NE(std::memcmp(&h_masked[1 * 2u * kH], &h_sem_true[1 * 2u * kH], row_bytes), 0);
+        }
     }
 
     EXPECT_EQ(e.drv.live_alloc_bytes(), base_live);

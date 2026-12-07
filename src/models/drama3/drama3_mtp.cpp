@@ -69,7 +69,7 @@ orbiq_status_t run_mtp_layer_decode_core(
             cur_h, code_dev_ptr, 0, is_sem, emb_ptr, emb_vocab,
             (idx == 0u) ? ws.d_mtp_unseen : 0ULL,
             ml.enorm.ptr, ml.hnorm.ptr, ws.d_mtp_eh_cat,
-            B, H, eps, kstream, zc, ml.enorm.is_f32)) != ORBIQ_OK ||
+            B, H, eps, kstream, zc, ml.enorm.is_f32, d_sample_slot_ids_or_null)) != ORBIQ_OK ||
         (kst = dispatch_linear(ctx.codec, ml.eh_proj, ws.d_mtp_eh_cat, nxt_h, B, kstream, err_out)) != ORBIQ_OK ||
         (kst = ctx.ops.zero_centered_rmsnorm(nxt_h, ml.attn_norm.ptr, ws.d_h_norm, B, H, eps,
                                             kstream, zc, ml.attn_norm.is_f32)) != ORBIQ_OK ||
@@ -586,9 +586,15 @@ orbiq_status_t run_mtp_decode_step_batched(
     if (st != ORBIQ_OK) return st;
 
     const auto& mtp_layers = w.mtp_layers();
-    std::vector<uint32_t> layer_host_slot(mtp_layers.size(), UINT32_MAX);
+    constexpr size_t kMaxMtpLayers = 64u;
+    if (mtp_layers.size() > kMaxMtpLayers) {
+        set_err(err_out, "run_mtp_decode_step_batched: MTP layer count exceeds stack limit");
+        return ORBIQ_ERR_INTERNAL;
+    }
+    uint32_t layer_host_slot[kMaxMtpLayers]{};
     uint32_t host_slots_used = 0u;
     for (uint32_t idx = 0u; idx < mtp_layers.size(); ++idx) {
+        layer_host_slot[idx] = UINT32_MAX;
         const auto& ml = mtp_layers[idx];
         if (!ml.emb_on_host) continue;
         if (host_slots_used >= ws.mtp_host_emb_slots) {

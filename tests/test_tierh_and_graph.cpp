@@ -1126,8 +1126,8 @@ ORBIQ_TEST(TierHAndGraph, MultiBucketCudaGraphRingAndSparseSampleReplay) {
         REQUIRE_EQ(graph_cache.init(driver, &err), ORBIQ_OK);
 
         constexpr uint32_t kSteps = 16u;
-        constexpr uint32_t kMaxB = 4u;
-        constexpr uint32_t kMaxSlots = 4u;
+        constexpr uint32_t kMaxB = 8u;
+        constexpr uint32_t kMaxSlots = 8u;
 
         // Attention config
         AttentionConfig acfg{};
@@ -1142,8 +1142,8 @@ ORBIQ_TEST(TierHAndGraph, MultiBucketCudaGraphRingAndSparseSampleReplay) {
         acfg.rotary_interleaved = false;
         acfg.zero_centered_qknorm = true;
         acfg.qknorm_w_is_f32 = true;
-        acfg.allow_splitk = false;
-        constexpr uint32_t kMaxPagesPerSeq = 4u;
+        acfg.allow_splitk = true;
+        constexpr uint32_t kMaxPagesPerSeq = 8u;
         const uint32_t qg_dim = acfg.n_q * acfg.head_dim * 2u;
         const uint32_t kv_dim = acfg.n_kv * acfg.head_dim;
         const uint32_t attn_out_dim = acfg.n_q * acfg.head_dim;
@@ -1198,10 +1198,12 @@ ORBIQ_TEST(TierHAndGraph, MultiBucketCudaGraphRingAndSparseSampleReplay) {
 
         std::vector<int32_t> h_ring_init(kMaxSlots * kRingCap);
         for (size_t i = 0; i < h_ring_init.size(); ++i) h_ring_init[i] = static_cast<int32_t>((i * 73u + 11u) % kVocab);
-        const std::vector<int32_t> h_hlen_init = {5, 7, 11, 13};
+        const std::vector<int32_t> h_hlen_init = {5, 7, 11, 13, 6, 9, 14, 8};
         const std::vector<uint64_t> h_rng_init = {
             0x1111222233334444ULL, 0x5555666677778888ULL,
-            0x9999AAAABBBBCCCCULL, 0xDDDDEEEEFFFF0001ULL
+            0x9999AAAABBBBCCCCULL, 0xDDDDEEEEFFFF0001ULL,
+            0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL,
+            0xA5A55A5AF00F0FF0ULL, 0x13579BDF2468ACE0ULL
         };
 
         std::vector<float> h_qg_all(kSteps * kMaxB * qg_dim);
@@ -1327,25 +1329,25 @@ ORBIQ_TEST(TierHAndGraph, MultiBucketCudaGraphRingAndSparseSampleReplay) {
 
         struct StepSchedule {
             uint32_t bucket;
-            int32_t slots[4];
+            int32_t slots[8];
         };
         const StepSchedule kPlan[kSteps] = {
-            {1u, {2, -1, -1, -1}},
-            {4u, {2, -1, 0, -1}},
-            {2u, {3, 1, -1, -1}},
-            {4u, {-1, 3, -1, 1}},
-            {1u, {0, -1, -1, -1}},
-            {2u, {0, 2, -1, -1}},
-            {4u, {1, 2, 0, 3}},
-            {4u, {2, -1, 0, -1}},
-            {2u, {1, 3, -1, -1}},
-            {1u, {3, -1, -1, -1}},
-            {4u, {-1, -1, 2, 1}},
-            {2u, {2, 0, -1, -1}},
-            {1u, {1, -1, -1, -1}},
-            {4u, {3, 0, -1, 2}},
-            {2u, {0, 3, -1, -1}},
-            {4u, {2, -1, 0, -1}},
+            {1u, {2, -1, -1, -1, -1, -1, -1, -1}},
+            {4u, {2, -1, 0, -1, -1, -1, -1, -1}},
+            {8u, {2, -1, 5, 0, -1, 7, 1, -1}},
+            {2u, {3, 1, -1, -1, -1, -1, -1, -1}},
+            {4u, {-1, 6, -1, 4, -1, -1, -1, -1}},
+            {1u, {5, -1, -1, -1, -1, -1, -1, -1}},
+            {8u, {4, 6, -1, 3, 7, -1, 2, 0}},
+            {2u, {0, 2, -1, -1, -1, -1, -1, -1}},
+            {4u, {1, 2, 0, 3, -1, -1, -1, -1}},
+            {8u, {7, 5, 6, 4, 3, 2, 1, 0}},
+            {2u, {6, 4, -1, -1, -1, -1, -1, -1}},
+            {1u, {7, -1, -1, -1, -1, -1, -1, -1}},
+            {4u, {-1, -1, 5, 7, -1, -1, -1, -1}},
+            {8u, {-1, 3, 5, -1, 1, 6, -1, 4}},
+            {2u, {0, 7, -1, -1, -1, -1, -1, -1}},
+            {4u, {2, -1, 0, -1, -1, -1, -1, -1}},
         };
 
         RasSampleParams host_ras_default{};
@@ -1362,7 +1364,7 @@ ORBIQ_TEST(TierHAndGraph, MultiBucketCudaGraphRingAndSparseSampleReplay) {
 
         std::vector<GraphStepScalars> h_scalars(kSteps);
         std::vector<std::vector<DeviceSampleParams>> h_step_params(kSteps, std::vector<DeviceSampleParams>(8));
-        int32_t cur_seq[4] = {8, 10, 12, 14};
+        int32_t cur_seq[8] = {18, 20, 24, 26, 22, 28, 30, 32};
         for (uint32_t t = 0; t < kSteps; ++t) {
             const uint32_t B = kPlan[t].bucket;
             h_scalars[t] = GraphStepScalars{};
@@ -1459,7 +1461,7 @@ ORBIQ_TEST(TierHAndGraph, MultiBucketCudaGraphRingAndSparseSampleReplay) {
                 stream.handle()), ORBIQ_OK);
         }
         REQUIRE_EQ(stream.synchronize(), ORBIQ_OK);
-        EXPECT_EQ(graph_cache.stats().cached_count, 3u); // buckets {1, 2, 4} captured once each
+        EXPECT_EQ(graph_cache.stats().cached_count, 4u); // buckets {1, 2, 4, 8} captured once each
 
         // Eager ground-truth replay over the exact same 16-step sequence
         for (uint32_t t = 0; t < kSteps; ++t) {

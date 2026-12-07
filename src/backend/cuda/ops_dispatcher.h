@@ -205,8 +205,9 @@ public:
         uint32_t     dim,
         float        eps,
         StreamHandle stream,
-        bool         zero_centered = true,
-        bool         w_is_f32      = false
+        bool         zero_centered        = true,
+        bool         w_is_f32             = false,
+        DevicePtr    sem_slot_ids_or_null = 0ULL
     ) const;
 
     orbiq_status_t partial_rope(

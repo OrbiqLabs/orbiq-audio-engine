@@ -181,7 +181,8 @@ void orbiq_mtp_unfolded_eh_cat_f32(
     u32 rows,
     u32 d,
     float eps,
-    i32 zero_centered
+    i32 zero_centered,
+    const i32* __restrict__ sem_slot_ids_or_null
 ) {
     const u32 row = blockIdx.x;
     if (row >= rows || d == 0u) return;
@@ -189,8 +190,10 @@ void orbiq_mtp_unfolded_eh_cat_f32(
     const u32 wid  = tid >> 5u;
     const u32 lane = tid & 31u;
 
-    const i32 code = (is_sem != 0) ? (code_ptr_or_null != nullptr ? code_ptr_or_null[row] : direct_code) : -1;
-    const bool valid_code = (is_sem != 0 && emb_table_f16 != nullptr && code >= 0 && code < vocab_size);
+    const bool sem_enabled = (is_sem != 0) &&
+        (sem_slot_ids_or_null == nullptr || sem_slot_ids_or_null[row] >= 0);
+    const i32 code = sem_enabled ? (code_ptr_or_null != nullptr ? code_ptr_or_null[row] : direct_code) : -1;
+    const bool valid_code = (sem_enabled && emb_table_f16 != nullptr && code >= 0 && code < vocab_size);
     const u16* erow = valid_code ? (emb_table_f16 + (unsigned long long)(u32)code * d) : nullptr;
     const float* hrow = h_f32 + (unsigned long long)row * d;
     const float* urow = (unseen_f32_or_null != nullptr) ? (unseen_f32_or_null + (unsigned long long)row * d) : nullptr;

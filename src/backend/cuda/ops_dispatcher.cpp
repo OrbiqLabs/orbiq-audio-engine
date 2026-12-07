@@ -387,17 +387,18 @@ orbiq_status_t CudaOpsDispatcher::mtp_unfolded_eh_cat(
     DevicePtr emb_table_f16, int32_t vocab_size, DevicePtr unseen_f32_or_null,
     DevicePtr enorm_w, DevicePtr hnorm_w, DevicePtr out_2d_f32,
     uint32_t rows, uint32_t dim, float eps, StreamHandle stream,
-    bool zero_centered, bool w_is_f32
+    bool zero_centered, bool w_is_f32, DevicePtr sem_slot_ids_or_null
 ) const {
     if (!ready_ || !h_f32 || !out_2d_f32) return ORBIQ_ERR_INVALID_ARG;
     if (rows == 0u || dim == 0u) return ORBIQ_OK;
     int32_t sem = is_sem ? 1 : 0;
     int32_t f32 = w_is_f32 ? 1 : 0;
     int32_t zc  = zero_centered ? 1 : 0;
-    void* args[15] = {
+    void* args[16] = {
         &h_f32, &code_ptr_or_null, &direct_code, &sem,
         &emb_table_f16, &vocab_size, &unseen_f32_or_null,
-        &enorm_w, &hnorm_w, &f32, &out_2d_f32, &rows, &dim, &eps, &zc
+        &enorm_w, &hnorm_w, &f32, &out_2d_f32, &rows, &dim, &eps, &zc,
+        &sem_slot_ids_or_null
     };
     return driver_->launch_kernel(fn_mtp_eh_cat_, rows, 1u, 1u, 128u, 1u, 1u, 0u, stream, args);
 }
