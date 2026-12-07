@@ -1369,7 +1369,7 @@ ORBIQ_TEST(CudaCodecs, PrefillEdgeSizesAndGroupedMoeParity) {
             fill_det_f32(hx, 0x99887766ULL, 0.4f);
 
             DeviceBuffer d_tbl2, d_tbl4, d_ids, d_w, d_x, d_xi8, d_xsc, d_xsum, d_h, d_hi8, d_hsc, d_hsum;
-            DeviceBuffer d_xrot, d_hrot, d_y_grp, d_y_seq;
+            DeviceBuffer d_xrot, d_hrot, d_hrot_seq, d_h_seq, d_hi8_seq, d_hsc_seq, d_hsum_seq, d_y_grp, d_y_seq;
             REQUIRE_EQ(d_tbl2.allocate(e.drv, tbl_q2.size() * sizeof(DeviceExpertSlot)), ORBIQ_OK);
             REQUIRE_EQ(d_tbl4.allocate(e.drv, tbl_q4.size() * sizeof(DeviceExpertSlot)), ORBIQ_OK);
             REQUIRE_EQ(d_ids.allocate(e.drv, ids.size() * 4u), ORBIQ_OK);
@@ -1379,11 +1379,16 @@ ORBIQ_TEST(CudaCodecs, PrefillEdgeSizesAndGroupedMoeParity) {
             REQUIRE_EQ(d_xsc.allocate(e.drv, max_B * (hidden / 256u) * 4u), ORBIQ_OK);
             REQUIRE_EQ(d_xsum.allocate(e.drv, max_B * (hidden / 256u) * 4u), ORBIQ_OK);
             REQUIRE_EQ(d_h.allocate(e.drv, max_B * top_k * inter_stride * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_h_seq.allocate(e.drv, max_B * top_k * inter_stride * 4u), ORBIQ_OK);
             REQUIRE_EQ(d_hi8.allocate(e.drv, max_B * top_k * inter_stride), ORBIQ_OK);
             REQUIRE_EQ(d_hsc.allocate(e.drv, max_B * top_k * (inter_stride / 256u) * 4u), ORBIQ_OK);
             REQUIRE_EQ(d_hsum.allocate(e.drv, max_B * top_k * (inter_stride / 256u) * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_hi8_seq.allocate(e.drv, max_B * top_k * inter_stride), ORBIQ_OK);
+            REQUIRE_EQ(d_hsc_seq.allocate(e.drv, max_B * top_k * (inter_stride / 256u) * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_hsum_seq.allocate(e.drv, max_B * top_k * (inter_stride / 256u) * 4u), ORBIQ_OK);
             REQUIRE_EQ(d_xrot.allocate(e.drv, max_B * hidden * 4u), ORBIQ_OK);
             REQUIRE_EQ(d_hrot.allocate(e.drv, max_B * top_k * inter_stride * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_hrot_seq.allocate(e.drv, max_B * top_k * inter_stride * 4u), ORBIQ_OK);
             REQUIRE_EQ(d_y_grp.allocate(e.drv, max_B * hidden * 4u), ORBIQ_OK);
             REQUIRE_EQ(d_y_seq.allocate(e.drv, max_B * hidden * 4u), ORBIQ_OK);
 
@@ -1395,48 +1400,63 @@ ORBIQ_TEST(CudaCodecs, PrefillEdgeSizesAndGroupedMoeParity) {
 
             const CodecLutDevice lut_alu_fast = CodecLutDevice::for_alu_f12(gamma_q2, 16u, 5u);
             const CodecLutDevice lut_alu_gen  = CodecLutDevice::for_alu_f12(gamma_q2, 15u, 5u);
-            const uint32_t batch_cases[] = {4u, 8u, 16u, 32u};
+            const uint32_t batch_cases[] = {4u, 8u, 13u, 16u, 32u};
 
             for (uint32_t B : batch_cases) {
                 for (const CodecLutDevice& lut2 : {lut_alu_fast, lut_alu_gen}) {
-                    REQUIRE_EQ(backend.rht256_quant_i8(d_x.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(),
-                                                       B, hidden, s_gu2, m_gu2, e.stream.handle()), ORBIQ_OK);
-                    REQUIRE_EQ(backend.moe_gate_up_swiglu_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), d_ids.ptr(),
-                                                              d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_h.ptr(),
-                                                              B, top_k, inter_stride, hidden, lut2, e.stream.handle(), num_experts), ORBIQ_OK);
-                    REQUIRE_EQ(backend.rht_moe_down_prep_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), d_ids.ptr(),
-                                                             d_h.ptr(), d_hi8.ptr(), d_hsc.ptr(), d_hsum.ptr(),
-                                                             B, top_k, inter_stride, s_dn2, m_dn2, e.stream.handle(), num_experts), ORBIQ_OK);
-                    REQUIRE_EQ(backend.moe_down_reduce_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), d_ids.ptr(), d_w.ptr(),
-                                                           d_hi8.ptr(), d_hsc.ptr(), d_hsum.ptr(), d_y_grp.ptr(),
-                                                           B, top_k, hidden, inter_stride, lut2, e.stream.handle(), num_experts), ORBIQ_OK);
+                    for (bool use_xsum : {true, false}) {
+                        const DevicePtr p_xs_grp = use_xsum ? d_xsum.ptr() : 0ULL;
+                        const DevicePtr p_hs_grp = use_xsum ? d_hsum.ptr() : 0ULL;
+                        d_h.zero();
+                        d_h_seq.zero();
+                        REQUIRE_EQ(backend.rht256_quant_i8(d_x.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(),
+                                                           B, hidden, s_gu2, m_gu2, e.stream.handle()), ORBIQ_OK);
+                        REQUIRE_EQ(backend.moe_gate_up_swiglu_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), d_ids.ptr(),
+                                                                  d_xi8.ptr(), d_xsc.ptr(), p_xs_grp, d_h.ptr(),
+                                                                  B, top_k, inter_stride, hidden, lut2, e.stream.handle(), num_experts), ORBIQ_OK);
+                        REQUIRE_EQ(backend.rht_moe_down_prep_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), d_ids.ptr(),
+                                                                 d_h.ptr(), d_hi8.ptr(), d_hsc.ptr(), d_hsum.ptr(),
+                                                                 B, top_k, inter_stride, s_dn2, m_dn2, e.stream.handle(), num_experts), ORBIQ_OK);
+                        REQUIRE_EQ(backend.moe_down_reduce_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), d_ids.ptr(), d_w.ptr(),
+                                                               d_hi8.ptr(), d_hsc.ptr(), p_hs_grp, d_y_grp.ptr(),
+                                                               B, top_k, hidden, inter_stride, lut2, e.stream.handle(), num_experts), ORBIQ_OK);
 
-                    for (uint32_t t = 0; t < B; ++t) {
-                        const DevicePtr p_ids = d_ids.ptr() + static_cast<size_t>(t) * top_k * 4u;
-                        const DevicePtr p_w   = d_w.ptr()   + static_cast<size_t>(t) * top_k * 4u;
-                        const DevicePtr p_xi  = d_xi8.ptr() + static_cast<size_t>(t) * hidden;
-                        const DevicePtr p_xs  = d_xsc.ptr() + static_cast<size_t>(t) * (hidden / 256u) * 4u;
-                        const DevicePtr p_xm  = d_xsum.ptr() + static_cast<size_t>(t) * (hidden / 256u) * 4u;
-                        const DevicePtr p_h   = d_h.ptr()   + static_cast<size_t>(t) * top_k * inter_stride * 4u;
-                        const DevicePtr p_hi  = d_hi8.ptr() + static_cast<size_t>(t) * top_k * inter_stride;
-                        const DevicePtr p_hs  = d_hsc.ptr() + static_cast<size_t>(t) * top_k * (inter_stride / 256u) * 4u;
-                        const DevicePtr p_hm  = d_hsum.ptr() + static_cast<size_t>(t) * top_k * (inter_stride / 256u) * 4u;
-                        const DevicePtr p_y   = d_y_seq.ptr() + static_cast<size_t>(t) * hidden * 4u;
-                        REQUIRE_EQ(backend.moe_gate_up_swiglu_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), p_ids,
-                                                                  p_xi, p_xs, p_xm, p_h,
-                                                                  1u, top_k, inter_stride, hidden, lut2, e.stream.handle(), num_experts), ORBIQ_OK);
-                        REQUIRE_EQ(backend.moe_down_reduce_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), p_ids, p_w,
-                                                               p_hi, p_hs, p_hm, p_y,
-                                                               1u, top_k, hidden, inter_stride, lut2, e.stream.handle(), num_experts), ORBIQ_OK);
+                        for (uint32_t t = 0; t < B; ++t) {
+                            const DevicePtr p_ids = d_ids.ptr()     + static_cast<size_t>(t) * top_k * 4u;
+                            const DevicePtr p_w   = d_w.ptr()       + static_cast<size_t>(t) * top_k * 4u;
+                            const DevicePtr p_xi  = d_xi8.ptr()     + static_cast<size_t>(t) * hidden;
+                            const DevicePtr p_xs  = d_xsc.ptr()     + static_cast<size_t>(t) * (hidden / 256u) * 4u;
+                            const DevicePtr p_xm  = d_xsum.ptr()    + static_cast<size_t>(t) * (hidden / 256u) * 4u;
+                            const DevicePtr p_h   = d_h_seq.ptr()   + static_cast<size_t>(t) * top_k * inter_stride * 4u;
+                            const DevicePtr p_hi  = d_hi8_seq.ptr() + static_cast<size_t>(t) * top_k * inter_stride;
+                            const DevicePtr p_hs  = d_hsc_seq.ptr() + static_cast<size_t>(t) * top_k * (inter_stride / 256u) * 4u;
+                            const DevicePtr p_hm  = d_hsum_seq.ptr() + static_cast<size_t>(t) * top_k * (inter_stride / 256u) * 4u;
+                            const DevicePtr p_y   = d_y_seq.ptr()   + static_cast<size_t>(t) * hidden * 4u;
+                            REQUIRE_EQ(backend.moe_gate_up_swiglu_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), p_ids,
+                                                                      p_xi, p_xs, p_xm, p_h,
+                                                                      1u, top_k, inter_stride, hidden, lut2, e.stream.handle(), num_experts), ORBIQ_OK);
+                            REQUIRE_EQ(backend.rht_moe_down_prep_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), p_ids,
+                                                                     p_h, p_hi, p_hs, p_hm,
+                                                                     1u, top_k, inter_stride, s_dn2, m_dn2, e.stream.handle(), num_experts), ORBIQ_OK);
+                            REQUIRE_EQ(backend.moe_down_reduce_dev(OMOE_CODEC_Q2_IHT_F12, d_tbl2.ptr(), p_ids, p_w,
+                                                                   p_hi, p_hs, p_hm, p_y,
+                                                                   1u, top_k, hidden, inter_stride, lut2, e.stream.handle(), num_experts), ORBIQ_OK);
+                        }
+                        REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                        std::vector<float> hg(B * top_k * inter_stride), hs(B * top_k * inter_stride);
+                        std::vector<float> yg(B * hidden), ys(B * hidden);
+                        REQUIRE_EQ(d_h.copy_to_host(hg.data(), hg.size() * 4u), ORBIQ_OK);
+                        REQUIRE_EQ(d_h_seq.copy_to_host(hs.data(), hs.size() * 4u), ORBIQ_OK);
+                        REQUIRE_EQ(d_y_grp.copy_to_host(yg.data(), yg.size() * 4u), ORBIQ_OK);
+                        REQUIRE_EQ(d_y_seq.copy_to_host(ys.data(), ys.size() * 4u), ORBIQ_OK);
+                        EXPECT_LE(max_abs_diff(hg, hs), 1e-5f);
+                        EXPECT_LE(max_abs_diff(yg, ys), 1e-5f);
                     }
-                    REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
-                    std::vector<float> yg(B * hidden), ys(B * hidden);
-                    REQUIRE_EQ(d_y_grp.copy_to_host(yg.data(), yg.size() * 4u), ORBIQ_OK);
-                    REQUIRE_EQ(d_y_seq.copy_to_host(ys.data(), ys.size() * 4u), ORBIQ_OK);
-                    EXPECT_LE(max_abs_diff(yg, ys), 1e-5f);
                 }
 
                 // Q4_KWT_L16 Grouped vs B=1 per-token MoE
+                d_h.zero();
+                d_h_seq.zero();
                 REQUIRE_EQ(backend.rht_forward(d_x.ptr(), d_xrot.ptr(), B, hidden, s_gu4, m_gu4, e.stream.handle()), ORBIQ_OK);
                 REQUIRE_EQ(backend.moe_gate_up_swiglu_dev(OMOE_CODEC_Q4_KWT_L16, d_tbl4.ptr(), d_ids.ptr(),
                                                           d_xrot.ptr(), 0ULL, 0ULL, d_h.ptr(),
@@ -1449,23 +1469,30 @@ ORBIQ_TEST(CudaCodecs, PrefillEdgeSizesAndGroupedMoeParity) {
                                                        B, top_k, hidden, inter_stride, lut_q4, e.stream.handle(), num_experts), ORBIQ_OK);
 
                 for (uint32_t t = 0; t < B; ++t) {
-                    const DevicePtr p_ids = d_ids.ptr()  + static_cast<size_t>(t) * top_k * 4u;
-                    const DevicePtr p_w   = d_w.ptr()    + static_cast<size_t>(t) * top_k * 4u;
-                    const DevicePtr p_xr  = d_xrot.ptr() + static_cast<size_t>(t) * hidden * 4u;
-                    const DevicePtr p_h   = d_h.ptr()    + static_cast<size_t>(t) * top_k * inter_stride * 4u;
-                    const DevicePtr p_hr  = d_hrot.ptr() + static_cast<size_t>(t) * top_k * inter_stride * 4u;
-                    const DevicePtr p_y   = d_y_seq.ptr() + static_cast<size_t>(t) * hidden * 4u;
+                    const DevicePtr p_ids = d_ids.ptr()     + static_cast<size_t>(t) * top_k * 4u;
+                    const DevicePtr p_w   = d_w.ptr()       + static_cast<size_t>(t) * top_k * 4u;
+                    const DevicePtr p_xr  = d_xrot.ptr()    + static_cast<size_t>(t) * hidden * 4u;
+                    const DevicePtr p_h   = d_h_seq.ptr()   + static_cast<size_t>(t) * top_k * inter_stride * 4u;
+                    const DevicePtr p_hr  = d_hrot_seq.ptr() + static_cast<size_t>(t) * top_k * inter_stride * 4u;
+                    const DevicePtr p_y   = d_y_seq.ptr()   + static_cast<size_t>(t) * hidden * 4u;
                     REQUIRE_EQ(backend.moe_gate_up_swiglu_dev(OMOE_CODEC_Q4_KWT_L16, d_tbl4.ptr(), p_ids,
                                                               p_xr, 0ULL, 0ULL, p_h,
                                                               1u, top_k, inter_stride, hidden, lut_q4, e.stream.handle(), num_experts), ORBIQ_OK);
+                    REQUIRE_EQ(backend.rht_moe_down_prep_dev(OMOE_CODEC_Q4_KWT_L16, d_tbl4.ptr(), p_ids,
+                                                             p_h, p_hr, 0ULL, 0ULL,
+                                                             1u, top_k, inter_stride, s_dn4, m_dn4, e.stream.handle(), num_experts), ORBIQ_OK);
                     REQUIRE_EQ(backend.moe_down_reduce_dev(OMOE_CODEC_Q4_KWT_L16, d_tbl4.ptr(), p_ids, p_w,
                                                            p_hr, 0ULL, 0ULL, p_y,
                                                            1u, top_k, hidden, inter_stride, lut_q4, e.stream.handle(), num_experts), ORBIQ_OK);
                 }
                 REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                std::vector<float> hg(B * top_k * inter_stride), hs(B * top_k * inter_stride);
                 std::vector<float> yg(B * hidden), ys(B * hidden);
+                REQUIRE_EQ(d_h.copy_to_host(hg.data(), hg.size() * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_h_seq.copy_to_host(hs.data(), hs.size() * 4u), ORBIQ_OK);
                 REQUIRE_EQ(d_y_grp.copy_to_host(yg.data(), yg.size() * 4u), ORBIQ_OK);
                 REQUIRE_EQ(d_y_seq.copy_to_host(ys.data(), ys.size() * 4u), ORBIQ_OK);
+                EXPECT_LE(max_abs_diff(hg, hs), 1e-5f);
                 EXPECT_LE(max_abs_diff(yg, ys), 1e-5f);
             }
         }

@@ -684,6 +684,12 @@ void moe_gu_kwt_q4_l16_grouped_dev(
             s_slots[tid] = sl;
             s_bidx[tid]  = (tid < n_cur) ? ((u32)sl / top_k) : 0u;
         }
+        if (n_cur > 1u && n_cur < 8u) {
+            const u32 pad_slots = 8u - n_cur;
+            for (u32 idx = tid; idx < pad_slots * 256u; idx += 128u) {
+                s_x[n_cur + (idx >> 8u)][idx & 255u] = 0.0f;
+            }
+        }
         __syncthreads();
 
         float fg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -827,6 +833,12 @@ void moe_dn_kwt_q4_l16_grouped_dev(
             const i32 sl = (tid < n_cur) ? d_sorted_slots[p0 + tid] : 0;
             s_slots[tid] = sl;
             s_tw[tid]    = (tid < n_cur) ? d_topk_w[sl] : 0.0f;
+        }
+        if (n_cur > 1u && n_cur < 8u) {
+            const u32 pad_slots = 8u - n_cur;
+            for (u32 idx = tid; idx < pad_slots * 256u; idx += 128u) {
+                s_x[n_cur + (idx >> 8u)][idx & 255u] = 0.0f;
+            }
         }
         __syncthreads();
 

@@ -845,6 +845,16 @@ __device__ __forceinline__ void moe_gu_alu_grouped_impl(
             const i32 sl = (tid < n_cur) ? d_sorted_slots[p0 + tid] : 0;
             s_slots[tid] = sl;
             s_bidx[tid]  = (tid < n_cur) ? ((u32)sl / top_k) : 0u;
+            if (tid >= n_cur) {
+                s_xsc[tid]  = 0.0f;
+                s_xsum[tid] = 0;
+            }
+        }
+        if (n_cur > 1u && n_cur < 8u) {
+            const u32 pad_slots = 8u - n_cur;
+            for (u32 idx = tid; idx < pad_slots * 64u; idx += 128u) {
+                s_x[n_cur + (idx >> 6u)][idx & 63u] = 0;
+            }
         }
         __syncthreads();
 
@@ -995,6 +1005,16 @@ __device__ __forceinline__ void moe_dn_alu_grouped_impl(
             const i32 sl = (tid < n_cur) ? d_sorted_slots[p0 + tid] : 0;
             s_slots[tid] = sl;
             s_tw[tid]    = (tid < n_cur) ? d_topk_w[sl] : 0.0f;
+            if (tid >= n_cur) {
+                s_xsc[tid]  = 0.0f;
+                s_xsum[tid] = 0;
+            }
+        }
+        if (n_cur > 1u && n_cur < 8u) {
+            const u32 pad_slots = 8u - n_cur;
+            for (u32 idx = tid; idx < pad_slots * 64u; idx += 128u) {
+                s_h[n_cur + (idx >> 6u)][idx & 63u] = 0;
+            }
         }
         __syncthreads();
 
