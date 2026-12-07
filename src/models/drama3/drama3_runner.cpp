@@ -16,6 +16,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -1256,17 +1257,23 @@ orbiq_status_t Drama3Runner::synthesize_tts_single_pass(
             if (guard_opt != nullptr) {
                 double sum_sq = 0.0;
                 size_t flat_or_clip = 0u;
+                bool has_non_finite = false;
                 for (size_t s = 0u; s < ns; ++s) {
                     const float x = hpcm[s];
-                    if (std::isfinite(x)) {
+                    if (!std::isfinite(x)) {
+                        has_non_finite = true;
+                    } else {
                         sum_sq += static_cast<double>(x) * static_cast<double>(x);
                     }
-                    if (std::fabs(x) >= 0.999f ||
-                        (s > 0u && std::fabs(x) > 0.01f && std::fabs(x - hpcm[s - 1u]) < 1e-6f)) {
+                    if (!std::isfinite(x) || std::fabs(x) >= 0.999f ||
+                        (s > 0u && std::isfinite(hpcm[s - 1u]) && std::fabs(x) > 0.01f &&
+                         std::fabs(x - hpcm[s - 1u]) < 1e-6f)) {
                         ++flat_or_clip;
                     }
                 }
-                const float chunk_rms = static_cast<float>(std::sqrt(sum_sq / static_cast<double>(ns)));
+                const float chunk_rms = has_non_finite
+                    ? std::numeric_limits<float>::quiet_NaN()
+                    : static_cast<float>(std::sqrt(sum_sq / static_cast<double>(ns)));
                 const float flat_ratio = static_cast<float>(flat_or_clip) / static_cast<float>(ns);
                 const uint32_t nf_dec = static_cast<uint32_t>(ns / audio::DacDecoder::kHopLength);
                 guard_opt->on_acoustic_chunk(chunk_rms, flat_ratio, nf_dec);
@@ -1520,6 +1527,23 @@ orbiq_status_t Drama3Runner::synthesize_tts_single_pass(
                 ret = drain_async_dac(true);
             }
         }
+    }
+    if (ret == ORBIQ_OK && guard_opt != nullptr &&
+        guard_opt->abort_reason() != drama3::GuardAbortReason::None) {
+        const uint32_t trim_to = guard_opt->trim_to_frame();
+        if (out_codes_tx10 != nullptr) {
+            const size_t keep_codes = static_cast<size_t>(trim_to) * n_cb;
+            if (keep_codes < out_codes_tx10->size()) {
+                out_codes_tx10->resize(keep_codes);
+            }
+        }
+        if (out_pcm != nullptr) {
+            const size_t keep_pcm = static_cast<size_t>(trim_to) * audio::DacDecoder::kHopLength;
+            if (keep_pcm < out_pcm->size()) {
+                out_pcm->resize(keep_pcm);
+            }
+        }
+        tel.generated_tokens = std::min<uint64_t>(tel.generated_tokens, trim_to);
     }
 
     // Reclaim KV pages cleanly before returning (guarantees 0 page leak on both success and cancel!)

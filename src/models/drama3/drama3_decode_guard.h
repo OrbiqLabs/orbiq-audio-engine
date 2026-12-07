@@ -96,10 +96,11 @@ private:
 
     DecodeGuardConfig    cfg_{};
     std::vector<int32_t> c0_history_;
-    uint32_t             acoustic_stall_frames_ = 0u;
-    GuardAbortReason     abort_reason_          = GuardAbortReason::None;
-    uint32_t             trim_to_frame_         = 0u;
-    uint32_t             detected_period_       = 0u;
+    uint32_t             acoustic_decoded_frames_ = 0u;
+    uint32_t             acoustic_stall_frames_   = 0u;
+    GuardAbortReason     abort_reason_            = GuardAbortReason::None;
+    uint32_t             trim_to_frame_           = 0u;
+    uint32_t             detected_period_         = 0u;
 };
 
 } // namespace orbiq::models::drama3

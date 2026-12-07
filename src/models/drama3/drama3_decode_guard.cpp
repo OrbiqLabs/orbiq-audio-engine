@@ -7,10 +7,11 @@ namespace orbiq::models::drama3 {
 
 void DecodeGuard::reset() {
     c0_history_.clear();
-    acoustic_stall_frames_ = 0u;
-    abort_reason_          = GuardAbortReason::None;
-    trim_to_frame_         = 0u;
-    detected_period_       = 0u;
+    acoustic_decoded_frames_ = 0u;
+    acoustic_stall_frames_   = 0u;
+    abort_reason_            = GuardAbortReason::None;
+    trim_to_frame_           = 0u;
+    detected_period_         = 0u;
 }
 
 GuardAbortReason DecodeGuard::check_short_stall() noexcept {
@@ -105,16 +106,18 @@ GuardAbortReason DecodeGuard::on_frame(int32_t c0, float chunk_rms) {
     c0_history_.push_back(c0);
 
     if (chunk_rms >= 0.0f) {
+        ++acoustic_decoded_frames_;
         const bool bad_rms = !std::isfinite(chunk_rms) ||
                              chunk_rms < cfg_.silence_rms_threshold ||
                              chunk_rms > cfg_.clipping_rms_threshold;
         if (bad_rms) {
             ++acoustic_stall_frames_;
             if (acoustic_stall_frames_ > cfg_.acoustic_stall_max_frames) {
-                const uint32_t n = static_cast<uint32_t>(c0_history_.size());
                 abort_reason_    = GuardAbortReason::AcousticStall;
                 detected_period_ = 0u;
-                trim_to_frame_   = (n > acoustic_stall_frames_) ? (n - acoustic_stall_frames_) : 0u;
+                trim_to_frame_   = (acoustic_decoded_frames_ > acoustic_stall_frames_)
+                    ? (acoustic_decoded_frames_ - acoustic_stall_frames_)
+                    : 0u;
                 return abort_reason_;
             }
         } else {
@@ -141,6 +144,8 @@ GuardAbortReason DecodeGuard::on_acoustic_chunk(
         return abort_reason_;
     }
 
+    acoustic_decoded_frames_ += num_frames;
+
     const bool bad = !std::isfinite(chunk_rms) ||
                      chunk_rms < cfg_.silence_rms_threshold ||
                      chunk_rms > cfg_.clipping_rms_threshold ||
@@ -148,10 +153,11 @@ GuardAbortReason DecodeGuard::on_acoustic_chunk(
     if (bad) {
         acoustic_stall_frames_ += num_frames;
         if (acoustic_stall_frames_ > cfg_.acoustic_stall_max_frames) {
-            const uint32_t n = static_cast<uint32_t>(c0_history_.size());
             abort_reason_    = GuardAbortReason::AcousticStall;
             detected_period_ = 0u;
-            trim_to_frame_   = (n > acoustic_stall_frames_) ? (n - acoustic_stall_frames_) : 0u;
+            trim_to_frame_   = (acoustic_decoded_frames_ > acoustic_stall_frames_)
+                ? (acoustic_decoded_frames_ - acoustic_stall_frames_)
+                : 0u;
         }
     } else {
         acoustic_stall_frames_ = 0u;

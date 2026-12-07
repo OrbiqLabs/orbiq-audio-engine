@@ -254,6 +254,21 @@ orbiq_status_t LongFormSynthesizer::synthesize(
     std::vector<int32_t> prev_codes;
     bool first_audio_sent = false;
 
+    auto finalize_telemetry = [&]() {
+        const auto t_now = std::chrono::steady_clock::now();
+        agg.audio_samples = stitcher.total_emitted_samples();
+        if (!first_audio_sent) {
+            agg.ttfa_ms = std::chrono::duration<double, std::milli>(t_now - t_all0).count();
+        }
+        agg.tok_per_sec = (agg.decode_ms > 0.0)
+            ? (static_cast<double>(agg.generated_tokens) * 1000.0 / agg.decode_ms)
+            : 0.0;
+        const double audio_ms = static_cast<double>(agg.audio_samples) * 1000.0 /
+                                static_cast<double>(cfg.sample_rate);
+        agg.audio_rtf = (agg.decode_ms > 0.0) ? (audio_ms / agg.decode_ms) : 0.0;
+        if (out_telemetry != nullptr) *out_telemetry = agg;
+    };
+
     for (size_t ci = 0u; ci < chunks.size(); ++ci) {
         const auto& chunk = chunks[ci];
         const ExpectedFrameRange exp =
@@ -297,6 +312,7 @@ orbiq_status_t LongFormSynthesizer::synthesize(
             const orbiq_status_t st =
                 synth_fn(chunk, chunk_refs, rp, chunk_max_frames, guard, cand, err_out);
             if (st == ORBIQ_ERR_CANCELLED) {
+                finalize_telemetry();
                 return ORBIQ_ERR_CANCELLED;
             }
             cand.status = st;
@@ -334,8 +350,7 @@ orbiq_status_t LongFormSynthesizer::synthesize(
             }
 
             if (best.status != ORBIQ_OK) {
-                // Hard failure with no usable prior attempt: still retry if attempts remain? Only for recoverable;
-                // non-OK CUDA/IO errors should stop immediately.
+                finalize_telemetry();
                 return best.status;
             }
 
@@ -352,11 +367,12 @@ orbiq_status_t LongFormSynthesizer::synthesize(
         }
 
         if (!has_best || best.status != ORBIQ_OK) {
+            finalize_telemetry();
             return has_best ? best.status : ORBIQ_ERR_INTERNAL;
         }
 
         // Cleanly trim any repeated/stalled tail before stitching & rolling context
-        if (best.abort_reason != GuardAbortReason::None && best.trim_to_frame < best.frames) {
+        if (best.abort_reason != GuardAbortReason::None) {
             const size_t keep_codes = static_cast<size_t>(best.trim_to_frame) * cfg.num_codebooks;
             if (keep_codes < best.codes_tx10.size()) {
                 best.codes_tx10.resize(keep_codes);
@@ -365,14 +381,16 @@ orbiq_status_t LongFormSynthesizer::synthesize(
             if (keep_pcm < best.pcm.size()) {
                 best.pcm.resize(keep_pcm);
             }
-            best.frames = best.trim_to_frame;
+            best.frames = std::min(best.frames, best.trim_to_frame);
         }
 
         agg.prompt_tokens    += best.telemetry.prompt_tokens;
         agg.generated_tokens += best.frames;
 
-        prev_text  = chunk.text;
-        prev_codes = best.codes_tx10;
+        if (!best.codes_tx10.empty()) {
+            prev_text  = chunk.text;
+            prev_codes = best.codes_tx10;
+        }
         if (out_codes_tx10 != nullptr && !best.codes_tx10.empty()) {
             out_codes_tx10->insert(out_codes_tx10->end(), best.codes_tx10.begin(), best.codes_tx10.end());
         }
@@ -386,23 +404,12 @@ orbiq_status_t LongFormSynthesizer::synthesize(
                 std::chrono::steady_clock::now() - t_all0).count();
         }
         if (st_emit != ORBIQ_OK) {
+            finalize_telemetry();
             return st_emit;
         }
     }
 
-    const auto t_all1 = std::chrono::steady_clock::now();
-    agg.audio_samples = stitcher.total_emitted_samples();
-    if (!first_audio_sent) {
-        agg.ttfa_ms = std::chrono::duration<double, std::milli>(t_all1 - t_all0).count();
-    }
-    agg.tok_per_sec = (agg.decode_ms > 0.0)
-        ? (static_cast<double>(agg.generated_tokens) * 1000.0 / agg.decode_ms)
-        : 0.0;
-    const double audio_ms = static_cast<double>(agg.audio_samples) * 1000.0 /
-                            static_cast<double>(cfg.sample_rate);
-    agg.audio_rtf = (agg.decode_ms > 0.0) ? (audio_ms / agg.decode_ms) : 0.0;
-
-    if (out_telemetry != nullptr) *out_telemetry = agg;
+    finalize_telemetry();
     return ORBIQ_OK;
 }
 

@@ -154,6 +154,52 @@ ORBIQ_TEST(LongFormAndGuards, TextChunkerVietnameseAbbreviationsParagraphsAndSpe
     EXPECT_TRUE(saw_spk0_cont);
     EXPECT_TRUE(saw_spk1_cont);
     EXPECT_EQ(chunks.back().pause_after_ms, 0u);
+
+    // Sentence boundaries must work AFTER dotted non-acronym tokens (`TP.HCM.`, `3.14.`, `v0.1.1.`),
+    // lowercase `"no."`, and ASCII ellipsis `...` (while never splitting mid-ellipsis or on `"No. 5"`).
+    {
+        ChunkerConfig scfg{};
+        scfg.target_min_chars = 25u;
+        scfg.target_max_chars = 65u;
+        scfg.max_chunk_tokens = 0u;
+
+        const std::string sent_cases =
+            "Hôm nay chúng tôi đang công tác tại TP.HCM. Sau đó chúng tôi sẽ ghé thăm Hà Nội vào cuối tuần này.\n\n"
+            "Phiên bản phần mềm mới phát hành là v0.1.1. Giá trị gần đúng của hằng số pi là 3.14. Hãy kiểm tra lại kết quả ngay!\n\n"
+            "Yesterday morning I said no. Then we left Item No. 5 on the wooden table for Dr. Lee.\n\n"
+            "Mọi người hãy cố gắng chờ thêm một chút... Kết quả kiểm thử cuối cùng đã sẵn sàng rồi!";
+
+        const auto sc = TextChunker::chunk(sent_cases, scfg, nullptr);
+        REQUIRE_GE(sc.size(), 9u);
+
+        auto has_exact_chunk_ending = [&](std::string_view suffix) {
+            for (const auto& c : sc) {
+                if (c.text.size() >= suffix.size() &&
+                    c.text.compare(c.text.size() - suffix.size(), suffix.size(), suffix) == 0) {
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        EXPECT_TRUE(has_exact_chunk_ending("TP.HCM."));
+        EXPECT_TRUE(has_exact_chunk_ending("v0.1.1."));
+        EXPECT_TRUE(has_exact_chunk_ending("3.14."));
+        EXPECT_TRUE(has_exact_chunk_ending("I said no."));
+        EXPECT_TRUE(has_exact_chunk_ending("chút..."));
+
+        for (const auto& c : sc) {
+            // Must never split inside `No. 5` or `Dr. Lee` or mid-ellipsis `..`
+            if (c.text.find("No.") != std::string::npos) {
+                EXPECT_TRUE(c.text.find("No. 5") != std::string::npos);
+            }
+            if (c.text.find("Dr.") != std::string::npos) {
+                EXPECT_TRUE(c.text.find("Dr. Lee") != std::string::npos);
+            }
+            EXPECT_FALSE(c.text == ".");
+            EXPECT_FALSE(c.text == "..");
+        }
+    }
 }
 
 ORBIQ_TEST(LongFormAndGuards, TextChunkerUtf8BoundaryAndPromptInjectionSafety) {
@@ -296,6 +342,32 @@ ORBIQ_TEST(LongFormAndGuards, DecodeGuardShortStallsPhraseLoopsZeroFpAndAcoustic
         }
         EXPECT_EQ(r, GuardAbortReason::AcousticStall);
         EXPECT_EQ(guard.trim_to_frame(), 20u);
+    }
+
+    // 5. Async DAC lag: `on_frame` runs 16 frames ahead of `on_acoustic_chunk`; trim_to_frame must use decoded frames!
+    {
+        DecodeGuard guard;
+        uint32_t f_idx = 0u;
+        auto push_frames = [&](uint32_t count) {
+            for (uint32_t i = 0u; i < count; ++i, ++f_idx) {
+                EXPECT_EQ(guard.on_frame(100 + static_cast<int32_t>(f_idx * 13u)), GuardAbortReason::None);
+            }
+        };
+
+        // 16 frames decoded ahead (healthy) + 16 frames ahead in pipeline
+        push_frames(16u);
+        push_frames(16u);
+        EXPECT_EQ(guard.on_acoustic_chunk(0.10f, 0.0f, 16u), GuardAbortReason::None);
+
+        // Next 3 silent chunks (16 + 16 + 16 = 48 silent frames > 32), while on_frame stays 16 frames ahead
+        push_frames(16u);
+        EXPECT_EQ(guard.on_acoustic_chunk(0.0004f, 0.0f, 16u), GuardAbortReason::None);
+        push_frames(16u);
+        EXPECT_EQ(guard.on_acoustic_chunk(0.0004f, 0.0f, 16u), GuardAbortReason::None);
+        push_frames(16u);
+        EXPECT_EQ(guard.on_acoustic_chunk(0.0004f, 0.0f, 16u), GuardAbortReason::AcousticStall);
+        // Exactly the 16 healthy decoded frames remain (not 32)!
+        EXPECT_EQ(guard.trim_to_frame(), 16u);
     }
 }
 
@@ -534,6 +606,8 @@ ORBIQ_TEST(LongFormAndGuards, CrossfadeStitcherRollingRefCancelAndRetryLoop) {
                   ORBIQ_ERR_CANCELLED);
         EXPECT_EQ(cb_calls, 1);
         EXPECT_EQ(executed, 1); // Chunks 1, 2, 3 were never executed!
+        EXPECT_EQ(tel.struct_size, sizeof(orbiq_telemetry_t));
+        EXPECT_GT(tel.audio_samples, 0ULL);
     }
 }
 

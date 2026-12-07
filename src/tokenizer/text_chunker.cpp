@@ -210,16 +210,47 @@ bool is_protected_abbreviation_before_dot(std::string_view s, size_t dot_pos) no
         return true;
     }
 
-    // Multi-dot acronyms/abbreviations without spaces (e.g., `e.g`, `i.e`, `U.S.A`, `TP.HCM`)
+    // Multi-dot acronyms/abbreviations without spaces: only protect single-letter dotted
+    // segments (`e.g.`, `i.e.`, `U.S.A.`, `a.m.`, `p.m.`), so sentence endings after
+    // `TP.HCM.`, `v0.1.1.`, and `3.14.` split cleanly.
     if (word.find('.') != std::string_view::npos) {
-        return true;
+        bool all_single_alpha_segments = true;
+        size_t seg_len = 0u;
+        for (size_t i = 0u; i < word.size(); ++i) {
+            const unsigned char ch = static_cast<unsigned char>(word[i]);
+            if (ch == '.') {
+                if (seg_len != 1u) {
+                    all_single_alpha_segments = false;
+                    break;
+                }
+                seg_len = 0u;
+            } else if (std::isalpha(ch)) {
+                ++seg_len;
+                if (seg_len > 1u) {
+                    all_single_alpha_segments = false;
+                    break;
+                }
+            } else {
+                all_single_alpha_segments = false;
+                break;
+            }
+        }
+        return all_single_alpha_segments && seg_len == 1u;
     }
 
-    static constexpr std::array<std::string_view, 51> kAbbrevs = {
+    // Protect `"No."` only when capitalized or followed by whitespace + digit (never lowercase `"I said no."`)
+    if (ascii_iequals(word, "no")) {
+        if (word[0] == 'N') return true;
+        size_t p = dot_pos + 1u;
+        while (p < s.size() && is_ascii_ws(s[p])) ++p;
+        return (p < s.size() && std::isdigit(static_cast<unsigned char>(s[p])) != 0);
+    }
+
+    static constexpr std::array<std::string_view, 50> kAbbrevs = {
         // English titles & abbreviations
         "mr", "mrs", "ms", "dr", "prof", "sr", "jr", "st", "mt", "rev",
         "gen", "col", "lt", "sgt", "capt", "vs", "etc", "eg", "ie", "fig",
-        "eq", "vol", "no", "approx", "est", "inc", "ltd", "co", "corp",
+        "eq", "vol", "approx", "est", "inc", "ltd", "co", "corp",
         "jan", "feb", "mar", "apr", "aug", "sept", "sep", "oct", "nov", "dec",
         // Vietnamese titles & administrative abbreviations
         "ths", "ts", "gs", "pgs", "bs", "ks", "cn", "tp", "tt", "tx",
@@ -232,9 +263,8 @@ bool is_protected_abbreviation_before_dot(std::string_view s, size_t dot_pos) no
 }
 
 bool is_protected_dot(std::string_view s, size_t dot_pos) noexcept {
-    // 1. Ellipsis (`..` or `...`): never treat dots inside `...` as a sentence break
-    if ((dot_pos > 0u && s[dot_pos - 1u] == '.') ||
-        (dot_pos + 1u < s.size() && s[dot_pos + 1u] == '.')) {
+    // 1. Ellipsis (`...`): never split mid-ellipsis; the final `.` before whitespace acts as Sentence end.
+    if (dot_pos + 1u < s.size() && s[dot_pos + 1u] == '.') {
         return true;
     }
 
@@ -368,16 +398,8 @@ uint32_t count_tokens_for_chunk(
     std::string_view    body
 ) {
     if (tok == nullptr || !tok->is_loaded()) return 0u;
-    if (speaker_prefix.empty()) {
-        return static_cast<uint32_t>(tok->encode(body, false).size());
-    }
-    std::string full;
-    full.reserve(speaker_prefix.size() + 1u + body.size());
-    full.append(speaker_prefix);
-    full.push_back(' ');
-    full.append(body);
-    // Tokenize segments outside speaker tags with allow_special=false (matches Drama3PromptBuilder)
-    return static_cast<uint32_t>(tok->encode(body, false).size() + 1u);
+    const uint32_t body_tokens = static_cast<uint32_t>(tok->encode(body, false).size());
+    return body_tokens + (speaker_prefix.empty() ? 0u : 1u);
 }
 
 bool chunk_fits_budget(
