@@ -96,10 +96,11 @@ private:
     mutable std::condition_variable       state_cv_;
     mutable std::mutex                    meta_mu_;
     std::unique_ptr<models::IModelRunner> runner_;
-    bool                                  runner_active_ = false;
-    bool                                  closing_       = false;
+    bool                                  runner_active_       = false;
+    bool                                  closing_             = false;
+    mutable bool                          exclusive_op_active_ = false;
     models::ModelCapabilities             active_caps_{};
-    uint32_t                              active_inflight_ = 0u;
+    mutable uint32_t                      active_inflight_     = 0u;
     std::vector<std::atomic<bool>*>       active_cancel_flags_;
 
     bool                                  open_cached_ = false;

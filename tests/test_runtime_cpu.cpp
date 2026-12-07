@@ -492,22 +492,37 @@ orbiq::runtime::RefPrefixCacheEntry make_prefix_entry(
 
 class MockConcurrentTtsRunner final : public orbiq::models::IModelRunner {
 public:
-    explicit MockConcurrentTtsRunner(uint32_t max_conc = 4u)
-        : max_concurrent_(max_conc) {}
+    explicit MockConcurrentTtsRunner(
+        uint32_t               max_conc             = 4u,
+        std::atomic<uint32_t>* ext_close_inflight   = nullptr,
+        std::atomic<uint32_t>* ext_dtor_inflight    = nullptr
+    )
+        : max_concurrent_(max_conc),
+          ext_inflight_at_close_(ext_close_inflight),
+          ext_inflight_at_dtor_(ext_dtor_inflight) {}
 
     ~MockConcurrentTtsRunner() override {
-        inflight_at_dtor.store(inflight.load(std::memory_order_acquire), std::memory_order_release);
+        const uint32_t inf = inflight.load(std::memory_order_acquire);
+        inflight_at_dtor.store(inf, std::memory_order_release);
+        if (ext_inflight_at_dtor_) ext_inflight_at_dtor_->store(inf, std::memory_order_release);
     }
 
-    std::atomic<bool>     loaded{true};
-    uint32_t              max_concurrent_ = 4u;
-    std::atomic<uint32_t> inflight{0u};
-    std::atomic<uint32_t> peak_inflight{0u};
-    std::atomic<uint32_t> inflight_at_close{0u};
-    std::atomic<uint32_t> inflight_at_dtor{0u};
-    std::atomic<uint32_t> target_barrier_count{0u};
-    std::atomic<bool>     hold_until_released{false};
-    std::atomic<bool>     released{false};
+    std::atomic<bool>      loaded{true};
+    uint32_t               max_concurrent_ = 4u;
+    std::atomic<uint32_t>* ext_inflight_at_close_ = nullptr;
+    std::atomic<uint32_t>* ext_inflight_at_dtor_  = nullptr;
+    std::atomic<uint32_t>  inflight{0u};
+    std::atomic<uint32_t>  peak_inflight{0u};
+    std::atomic<uint32_t>  inflight_at_close{0u};
+    std::atomic<uint32_t>  inflight_at_dtor{0u};
+    std::atomic<uint32_t>  target_barrier_count{0u};
+    std::atomic<bool>      hold_until_released{false};
+    std::atomic<bool>      released{false};
+    std::atomic<bool>      hold_exclusive{false};
+    std::atomic<bool>      in_exclusive{false};
+    std::atomic<bool>      saw_exclusive_overlap{false};
+    mutable std::atomic<uint32_t> verify_calls{0u};
+    std::atomic<uint32_t>         gen_calls{0u};
 
     std::mutex              gate_mu;
     std::condition_variable gate_cv;
@@ -526,7 +541,9 @@ public:
     }
 
     void close() noexcept override {
-        inflight_at_close.store(inflight.load(std::memory_order_acquire), std::memory_order_release);
+        const uint32_t inf = inflight.load(std::memory_order_acquire);
+        inflight_at_close.store(inf, std::memory_order_release);
+        if (ext_inflight_at_close_) ext_inflight_at_close_->store(inf, std::memory_order_release);
         loaded.store(false, std::memory_order_release);
     }
 
@@ -562,7 +579,21 @@ public:
         return t;
     }
 
-    orbiq_status_t verify_weights(bool, std::string*) const override { return ORBIQ_OK; }
+    orbiq_status_t verify_weights(bool, std::string*) const override {
+        if (inflight.load(std::memory_order_acquire) != 0u) {
+            const_cast<std::atomic<bool>&>(saw_exclusive_overlap).store(true, std::memory_order_release);
+        }
+        const_cast<std::atomic<bool>&>(in_exclusive).store(true, std::memory_order_release);
+        while (hold_exclusive.load(std::memory_order_acquire)) {
+            if (inflight.load(std::memory_order_acquire) != 0u) {
+                const_cast<std::atomic<bool>&>(saw_exclusive_overlap).store(true, std::memory_order_release);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        verify_calls.fetch_add(1u, std::memory_order_relaxed);
+        const_cast<std::atomic<bool>&>(in_exclusive).store(false, std::memory_order_release);
+        return ORBIQ_OK;
+    }
 
     orbiq_status_t synthesize_tts(
         const orbiq::models::TtsRequest& req,
@@ -582,6 +613,9 @@ public:
         orbiq_telemetry_t*               out_telemetry,
         std::string*                     err_out
     ) override {
+        if (in_exclusive.load(std::memory_order_acquire)) {
+            saw_exclusive_overlap.store(true, std::memory_order_release);
+        }
         const uint32_t cur = inflight.fetch_add(1u, std::memory_order_acq_rel) + 1u;
         uint32_t prev_peak = peak_inflight.load(std::memory_order_relaxed);
         while (cur > prev_peak &&
@@ -614,7 +648,8 @@ public:
             }
         }
 
-        if (hold_until_released.load(std::memory_order_acquire)) {
+        if (hold_until_released.load(std::memory_order_acquire) ||
+            req.text_utf8 == "hold_until_cancel") {
             while (!released.load(std::memory_order_acquire)) {
                 if (cancel_flag && cancel_flag->load(std::memory_order_acquire)) {
                     if (err_out) *err_out = "Cancelled";
@@ -652,6 +687,18 @@ public:
         orbiq_telemetry_t*,
         std::string* err_out
     ) override {
+        if (inflight.load(std::memory_order_acquire) != 0u) {
+            saw_exclusive_overlap.store(true, std::memory_order_release);
+        }
+        in_exclusive.store(true, std::memory_order_release);
+        while (hold_exclusive.load(std::memory_order_acquire)) {
+            if (inflight.load(std::memory_order_acquire) != 0u) {
+                saw_exclusive_overlap.store(true, std::memory_order_release);
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        gen_calls.fetch_add(1u, std::memory_order_relaxed);
+        in_exclusive.store(false, std::memory_order_release);
         if (err_out) *err_out = "Unsupported";
         return ORBIQ_ERR_UNSUPPORTED;
     }
@@ -945,13 +992,17 @@ ORBIQ_TEST(RuntimeCpu, EngineImplPerSessionCancelAndCloseDrain) {
         }
     }
 
-    // 2. Closing engine while 4 concurrent calls are active cleanly cancels & drains all 4 before destroying runner!
+    // 2. Closing engine (sole shared_ptr refcount=1) while 4 concurrent calls are active
+    //    cleanly cancels & drains all 4 before destroying runner (zero UAF)!
     {
-        auto mock_up = std::make_unique<MockConcurrentTtsRunner>(4u);
+        std::atomic<uint32_t> ext_close_inf{999u};
+        std::atomic<uint32_t> ext_dtor_inf{999u};
+        auto mock_up = std::make_unique<MockConcurrentTtsRunner>(4u, &ext_close_inf, &ext_dtor_inf);
         auto* mock = mock_up.get();
         mock->hold_until_released.store(true, std::memory_order_release);
         auto impl = std::make_shared<EngineImpl>(std::move(mock_up));
-        orbiq_engine_t* eng = wrap_engine_impl_for_test(impl);
+        std::weak_ptr<EngineImpl> weak_impl = impl;
+        orbiq_engine_t* eng = wrap_engine_impl_for_test(std::move(impl));
         REQUIRE_TRUE(eng != nullptr);
 
         std::vector<std::thread> workers;
@@ -974,11 +1025,147 @@ ORBIQ_TEST(RuntimeCpu, EngineImplPerSessionCancelAndCloseDrain) {
         orbiq_engine_close(eng);
         for (auto& w : workers) w.join();
 
-        EXPECT_FALSE(impl->is_open());
+        EXPECT_TRUE(weak_impl.expired());
+        EXPECT_EQ(ext_close_inf.load(), 0u);
+        EXPECT_EQ(ext_dtor_inf.load(), 0u);
         for (int i = 0; i < 4; ++i) {
             EXPECT_EQ(statuses[i], ORBIQ_ERR_CANCELLED);
         }
     }
+
+    // 3. Two concurrent calls sharing ONE SessionImpl: finishing one must NOT erase the other's cancel flag!
+    {
+        auto mock_up = std::make_unique<MockConcurrentTtsRunner>(4u);
+        auto* mock = mock_up.get();
+        auto engine = std::make_shared<EngineImpl>(std::move(mock_up));
+        SessionImpl shared_sess(engine);
+
+        std::atomic<orbiq_status_t> st_slow{ORBIQ_OK};
+        std::atomic<orbiq_status_t> st_fast{ORBIQ_ERR_INTERNAL};
+
+        std::thread t_slow([&]() {
+            auto cb = [](const float*, size_t, uint32_t, void*) -> int { return 0; };
+            st_slow.store(shared_sess.synthesize_tts(
+                "hold_until_cancel", 17u, nullptr, cb, nullptr, nullptr));
+        });
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        while (mock->inflight.load(std::memory_order_acquire) < 1u &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        REQUIRE_EQ(mock->inflight.load(), 1u);
+
+        std::thread t_fast([&]() {
+            auto cb = [](const float*, size_t, uint32_t, void*) -> int { return 0; };
+            st_fast.store(shared_sess.synthesize_tts("fast", 4u, nullptr, cb, nullptr, nullptr));
+        });
+        t_fast.join();
+        EXPECT_EQ(st_fast.load(), ORBIQ_OK);
+        EXPECT_EQ(mock->inflight.load(), 1u);
+
+        // t_fast finished and removed ONE entry for &cancel_flag_; close() must STILL cancel t_slow!
+        engine->close();
+        t_slow.join();
+        EXPECT_EQ(st_slow.load(), ORBIQ_ERR_CANCELLED);
+    }
+}
+
+ORBIQ_TEST(RuntimeCpu, EngineImplVerifyAndGenerateExcludeConcurrentTts) {
+    using namespace orbiq::api;
+
+    auto mock_up = std::make_unique<MockConcurrentTtsRunner>(4u);
+    auto* mock = mock_up.get();
+    mock->hold_until_released.store(true, std::memory_order_release);
+    EngineImpl engine(std::move(mock_up));
+
+    // 1. Start 2 concurrent TTS calls, then start verify() which must wait for them to drain (inflight == 0)!
+    std::vector<std::thread> tts_threads;
+    std::vector<orbiq_status_t> tts_st(2, ORBIQ_ERR_INTERNAL);
+    for (int i = 0; i < 2; ++i) {
+        tts_threads.emplace_back([&, i]() {
+            auto cb = [](const float*, size_t, uint32_t, void*) -> int { return 0; };
+            tts_st[i] = engine.synthesize_tts("hello", 5u, nullptr, cb, nullptr, nullptr);
+        });
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+    while (mock->inflight.load(std::memory_order_acquire) < 2u &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    REQUIRE_EQ(mock->inflight.load(), 2u);
+
+    mock->hold_exclusive.store(true, std::memory_order_release);
+    std::atomic<orbiq_status_t> verify_st{ORBIQ_ERR_INTERNAL};
+    std::thread verify_thr([&]() {
+        verify_st.store(engine.verify(false));
+    });
+
+    // verify_thr MUST block waiting for active_inflight_ == 0 (cannot enter verify_weights yet!)
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_FALSE(mock->in_exclusive.load());
+
+    // Release the 2 TTS calls -> verify_thr enters verify_weights with inflight == 0!
+    mock->release_all();
+    for (auto& t : tts_threads) t.join();
+
+    while (!mock->in_exclusive.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    EXPECT_TRUE(mock->in_exclusive.load());
+
+    // Launch a new concurrent TTS call while verify() is holding exclusive_op_active_ -> MUST wait!
+    std::atomic<orbiq_status_t> late_tts_st{ORBIQ_ERR_INTERNAL};
+    std::thread late_tts_thr([&]() {
+        auto cb = [](const float*, size_t, uint32_t, void*) -> int { return 0; };
+        late_tts_st.store(engine.synthesize_tts("after_verify", 12u, nullptr, cb, nullptr, nullptr));
+    });
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_EQ(mock->inflight.load(), 0u);
+    EXPECT_FALSE(mock->saw_exclusive_overlap.load());
+
+    mock->hold_exclusive.store(false, std::memory_order_release);
+    verify_thr.join();
+    late_tts_thr.join();
+
+    EXPECT_EQ(verify_st.load(), ORBIQ_OK);
+    EXPECT_EQ(mock->verify_calls.load(), 1u);
+    EXPECT_EQ(late_tts_st.load(), ORBIQ_OK);
+    EXPECT_FALSE(mock->saw_exclusive_overlap.load());
+
+    // 2. Same mutual exclusion check for generate_text() vs concurrent synthesize_tts()
+    mock->hold_exclusive.store(true, std::memory_order_release);
+    std::atomic<orbiq_status_t> gen_st{ORBIQ_OK};
+    std::thread gen_thr([&]() {
+        auto tok_cb = [](int32_t, const char*, size_t, void*) -> int { return 0; };
+        gen_st.store(engine.generate_text("hi", 2u, nullptr, tok_cb, nullptr, nullptr));
+    });
+    while (!mock->in_exclusive.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    EXPECT_TRUE(mock->in_exclusive.load());
+
+    std::atomic<orbiq_status_t> during_gen_tts{ORBIQ_ERR_INTERNAL};
+    std::thread tts_during_gen([&]() {
+        auto cb = [](const float*, size_t, uint32_t, void*) -> int { return 0; };
+        during_gen_tts.store(engine.synthesize_tts("after_gen", 9u, nullptr, cb, nullptr, nullptr));
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_EQ(mock->inflight.load(), 0u);
+    EXPECT_FALSE(mock->saw_exclusive_overlap.load());
+
+    mock->hold_exclusive.store(false, std::memory_order_release);
+    gen_thr.join();
+    tts_during_gen.join();
+
+    EXPECT_EQ(gen_st.load(), ORBIQ_ERR_UNSUPPORTED);
+    EXPECT_EQ(mock->gen_calls.load(), 1u);
+    EXPECT_EQ(during_gen_tts.load(), ORBIQ_OK);
+    EXPECT_FALSE(mock->saw_exclusive_overlap.load());
 }
 
 ORBIQ_TEST_MAIN("test_runtime_cpu")

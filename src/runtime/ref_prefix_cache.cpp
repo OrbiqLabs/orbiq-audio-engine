@@ -125,7 +125,12 @@ void RefPrefixCache::put(const RefPrefixCacheKey& key, RefPrefixCacheEntry entry
     }
 
     lru_list_.push_front(Node{key, std::move(entry), entry_bytes});
-    index_.emplace(lru_list_.front().key, lru_list_.begin());
+    try {
+        index_.emplace(lru_list_.front().key, lru_list_.begin());
+    } catch (...) {
+        lru_list_.pop_front();
+        throw;
+    }
     total_ram_bytes_ += entry_bytes;
     evict_to_limits_locked();
 }

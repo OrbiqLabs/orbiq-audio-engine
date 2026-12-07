@@ -378,6 +378,23 @@ orbiq_status_t EngineImpl::inspect(orbiq_model_info_t* out_info) const {
 
 orbiq_status_t EngineImpl::verify(bool full_sha256, std::string* err_out) const {
     std::lock_guard<std::mutex> lk(exec_mu_);
+    struct ExclusiveOpGuard {
+        const EngineImpl* self;
+        explicit ExclusiveOpGuard(const EngineImpl* s) : self(s) {
+            std::unique_lock<std::mutex> slk(self->state_mu_);
+            self->exclusive_op_active_ = true;
+            self->state_cv_.notify_all();
+            self->state_cv_.wait(slk, [this]() { return self->active_inflight_ == 0u; });
+        }
+        ~ExclusiveOpGuard() {
+            {
+                std::lock_guard<std::mutex> slk(self->state_mu_);
+                self->exclusive_op_active_ = false;
+            }
+            self->state_cv_.notify_all();
+        }
+    } ex_guard{this};
+
     if (!runner_ || !runner_->is_loaded()) {
         const std::string msg = "Engine is not loaded";
         set_thread_last_error(msg);
@@ -462,12 +479,15 @@ orbiq_status_t EngineImpl::synthesize_tts(
             {
                 std::lock_guard<std::mutex> slk(self->state_mu_);
                 auto& vec = self->active_cancel_flags_;
-                vec.erase(std::remove(vec.begin(), vec.end(), cf), vec.end());
+                const auto it = std::find(vec.begin(), vec.end(), cf);
+                if (it != vec.end()) {
+                    vec.erase(it);
+                }
                 if (self->active_inflight_ > 0u) --self->active_inflight_;
             }
             self->state_cv_.notify_all();
         }
-    };
+    } guard{this, eff_cancel, false};
 
     orbiq_telemetry_t tel{};
     tel.struct_size = sizeof(orbiq_telemetry_t);
@@ -486,7 +506,6 @@ orbiq_status_t EngineImpl::synthesize_tts(
 
     if (!use_concurrent) {
         std::lock_guard<std::mutex> lk(exec_mu_);
-        InflightGuard guard{this, eff_cancel, false};
         {
             std::lock_guard<std::mutex> slk(state_mu_);
             if (!runner_active_ || closing_ || !runner_ || !runner_->is_loaded()) {
@@ -512,12 +531,12 @@ orbiq_status_t EngineImpl::synthesize_tts(
     }
 
     if (use_concurrent) {
-        InflightGuard guard{this, eff_cancel, false};
         {
             std::unique_lock<std::mutex> slk(state_mu_);
             state_cv_.wait(slk, [this, eff_cancel]() {
                 if (closing_ || !runner_active_) return true;
                 if (eff_cancel->load(std::memory_order_acquire)) return true;
+                if (exclusive_op_active_) return false;
                 const uint32_t max_conc = std::max<uint32_t>(1u, active_caps_.max_concurrent_requests);
                 return active_inflight_ < max_conc;
             });
@@ -605,6 +624,23 @@ orbiq_status_t EngineImpl::generate_text(
     orbiq_status_t st = ORBIQ_OK;
     {
         std::lock_guard<std::mutex> lk(exec_mu_);
+        struct ExclusiveOpGuard {
+            EngineImpl* self;
+            explicit ExclusiveOpGuard(EngineImpl* s) : self(s) {
+                std::unique_lock<std::mutex> slk(self->state_mu_);
+                self->exclusive_op_active_ = true;
+                self->state_cv_.notify_all();
+                self->state_cv_.wait(slk, [this]() { return self->active_inflight_ == 0u; });
+            }
+            ~ExclusiveOpGuard() {
+                {
+                    std::lock_guard<std::mutex> slk(self->state_mu_);
+                    self->exclusive_op_active_ = false;
+                }
+                self->state_cv_.notify_all();
+            }
+        } ex_guard{this};
+
         if (!runner_ || !runner_->is_loaded()) {
             record_error("Engine is not loaded");
             return ORBIQ_ERR_INVALID_ARG;

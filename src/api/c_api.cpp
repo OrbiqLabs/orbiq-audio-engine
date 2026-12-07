@@ -188,8 +188,9 @@ ORBIQ_API orbiq_status_t orbiq_engine_open(
 ORBIQ_API void orbiq_engine_close(orbiq_engine_t* engine) {
     if (!engine) return;
     try {
-        if (engine->impl) engine->impl->close();
+        auto impl = std::move(engine->impl);
         delete engine;
+        if (impl) impl->close();
     } catch (...) {
         delete engine;
     }
@@ -200,11 +201,12 @@ ORBIQ_API orbiq_status_t orbiq_engine_inspect(
     orbiq_model_info_t*   out_info
 ) {
     return guard_c_abi([&]() -> orbiq_status_t {
-        if (!engine || !engine->impl) {
+        auto impl = engine ? engine->impl : nullptr;
+        if (!impl) {
             orbiq::api::set_thread_last_error("Invalid engine handle");
             return ORBIQ_ERR_INVALID_ARG;
         }
-        return engine->impl->inspect(out_info);
+        return impl->inspect(out_info);
     });
 }
 
@@ -213,12 +215,13 @@ ORBIQ_API orbiq_status_t orbiq_engine_verify(
     int                   verify_all_sha256
 ) {
     return guard_c_abi([&]() -> orbiq_status_t {
-        if (!engine || !engine->impl) {
+        auto impl = engine ? engine->impl : nullptr;
+        if (!impl) {
             orbiq::api::set_thread_last_error("Invalid engine handle");
             return ORBIQ_ERR_INVALID_ARG;
         }
         std::string err;
-        return engine->impl->verify(verify_all_sha256 != 0, &err);
+        return impl->verify(verify_all_sha256 != 0, &err);
     });
 }
 
@@ -232,11 +235,12 @@ ORBIQ_API orbiq_status_t orbiq_engine_synthesize_tts(
     orbiq_telemetry_t*        out_telemetry
 ) {
     return guard_c_abi([&]() -> orbiq_status_t {
-        if (!engine || !engine->impl) {
+        auto impl = engine ? engine->impl : nullptr;
+        if (!impl) {
             orbiq::api::set_thread_last_error("Invalid engine handle");
             return ORBIQ_ERR_INVALID_ARG;
         }
-        return engine->impl->synthesize_tts(
+        return impl->synthesize_tts(
             text_utf8, text_len, params, pcm_cb, user_data, out_telemetry);
     });
 }
@@ -251,11 +255,12 @@ ORBIQ_API orbiq_status_t orbiq_engine_generate(
     orbiq_telemetry_t*        out_telemetry
 ) {
     return guard_c_abi([&]() -> orbiq_status_t {
-        if (!engine || !engine->impl) {
+        auto impl = engine ? engine->impl : nullptr;
+        if (!impl) {
             orbiq::api::set_thread_last_error("Invalid engine handle");
             return ORBIQ_ERR_INVALID_ARG;
         }
-        return engine->impl->generate_text(
+        return impl->generate_text(
             prompt_utf8, prompt_len, params, tok_cb, user_data, out_telemetry);
     });
 }
@@ -265,17 +270,19 @@ ORBIQ_API orbiq_status_t orbiq_engine_last_telemetry(
     orbiq_telemetry_t*    out_telemetry
 ) {
     return guard_c_abi([&]() -> orbiq_status_t {
-        if (!engine || !engine->impl) {
+        auto impl = engine ? engine->impl : nullptr;
+        if (!impl) {
             orbiq::api::set_thread_last_error("Invalid engine handle");
             return ORBIQ_ERR_INVALID_ARG;
         }
-        return engine->impl->last_telemetry(out_telemetry);
+        return impl->last_telemetry(out_telemetry);
     });
 }
 
 ORBIQ_API const char* orbiq_engine_last_error(const orbiq_engine_t* engine) {
-    if (!engine || !engine->impl) return orbiq::api::get_thread_last_error();
-    return engine->impl->last_error();
+    auto impl = engine ? engine->impl : nullptr;
+    if (!impl) return orbiq::api::get_thread_last_error();
+    return impl->last_error();
 }
 
 ORBIQ_API orbiq_status_t orbiq_session_create(
@@ -283,12 +290,13 @@ ORBIQ_API orbiq_status_t orbiq_session_create(
     orbiq_session_t** out_session
 ) {
     return guard_c_abi([&]() -> orbiq_status_t {
-        if (!engine || !engine->impl || !out_session) {
+        auto impl = engine ? engine->impl : nullptr;
+        if (!impl || !out_session) {
             orbiq::api::set_thread_last_error("engine and out_session must not be null");
             return ORBIQ_ERR_INVALID_ARG;
         }
         *out_session = nullptr;
-        auto sess = std::make_unique<orbiq::api::SessionImpl>(engine->impl);
+        auto sess = std::make_unique<orbiq::api::SessionImpl>(std::move(impl));
         *out_session = new orbiq_session{std::move(sess)};
         return ORBIQ_OK;
     });
