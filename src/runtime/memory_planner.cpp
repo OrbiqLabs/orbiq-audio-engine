@@ -254,8 +254,8 @@ uint64_t MemoryPlanner::estimate_dense_unpack_extra_bytes(
     if (fp.dense_q4_bytes == 0ULL) return 0ULL;
     switch (mode) {
         case DenseUnpackMode::U4_b64:
-            // Selective U4_b64 (DeltaNet + MTP) + U6_b256 (self_attn + shared_expert) vs Q4: ~+18% delta (~200 MiB)
-            return (fp.dense_q4_bytes * 18ULL) / 100ULL;
+            // Selective U4_b64 (DeltaNet in_proj + MTP) + U6_b256 (self_attn + shared_expert + gdn_out) vs Q4: ~+23% delta (~249 MiB actual)
+            return (fp.dense_q4_bytes * 23ULL) / 100ULL;
         case DenseUnpackMode::U6_b256:
             // UINT6-asym-b256 (6.125 bpw) vs Q4_KWT_L16 (4.0625 bpw): ~+51..55% delta
             return (fp.dense_q4_bytes * 55ULL) / 100ULL;
@@ -481,7 +481,7 @@ TierPlan MemoryPlanner::plan_from_footprint(
             fp.pinned_core_weights_bytes + fp.dac_decoder_bytes +
             p.kv_gdn_arena_bytes + table_bytes + kTierHSafetyMarginBytes;
 
-        // Prefer U4_b64 dense unpack on Tier H (+18% vs Q4, ~+380 MiB VRAM saved vs full U6_b256)
+        // Prefer U4_b64 dense unpack on Tier H (+23% budget vs Q4, ~+331 MiB VRAM saved vs full U6_b256)
         // when budget still leaves >= 64 expert cache slots.
         const uint64_t min_u4_slots = std::min<uint64_t>(64ULL, total_routed_experts);
         if (fp.dense_q4_bytes > 0ULL &&

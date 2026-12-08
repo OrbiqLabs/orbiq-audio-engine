@@ -1199,7 +1199,7 @@ ORBIQ_TEST(RuntimeCpu, Drama3WeightsGettersAndCpuEmbedDecodeRoundtrip) {
         const uint64_t ex_u6 = MemoryPlanner::estimate_dense_unpack_extra_bytes(fp, DenseUnpackMode::U6_b256);
         EXPECT_GT(ex_u4, 0ULL);
         EXPECT_LT(ex_u4, ex_u6);
-        EXPECT_GE(ex_u6 - ex_u4, 380ULL * MemoryPlanner::kMiB);
+        EXPECT_GE(ex_u6 - ex_u4, 320ULL * MemoryPlanner::kMiB);
     }
 
     // 3. Verify `Drama3Weights::decode_tensor_row_cpu` & `read_mtp_host_emb_row` FP16 roundtrip

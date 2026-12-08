@@ -508,10 +508,13 @@ orbiq_status_t Drama3Weights::upload_linear_weight(
     // Optional load-time GPU unpack: `Q4_KWT_L16` -> `U4_b64` (4.50 bpw), `U6_b256` (6.125 bpw), or `I8_b256` (8.06 bpw).
     // Keep sensitive attention (`self_attn.*`) and dense `shared_expert.*` projections on `U6_b256`
     // while unpacking `linear_attn.*` and MTP layers to `U4_b64` (+380 MiB saved vs all-U6, 40L cos >= 0.9982).
+    // Keep sensitive projections (`self_attn.*`, `shared_expert.*`, `linear_attn.out_proj.*`) on `U6_b256`
+    // while unpacking `linear_attn.in_proj_{qkv,z}` and MTP layers to `U4_b64` (+331.3 MiB saved vs all-U6, 40L cos >= 0.9980).
     if (unpack_target == DenseUnpackMode::U4_b64) {
         const bool keep_u6 =
             (name.find(".self_attn.") != std::string::npos) ||
-            (name.find(".shared_expert.") != std::string::npos);
+            (name.find(".shared_expert.") != std::string::npos) ||
+            (name.find(".linear_attn.out_proj.") != std::string::npos);
         if (keep_u6) {
             unpack_target = DenseUnpackMode::U6_b256;
         }

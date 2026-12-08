@@ -2060,24 +2060,24 @@ __device__ __forceinline__ u32 quant_u4_15(float v, float inv_sc) {
     return (u32)q;
 }
 
-__device__ __forceinline__ float sub8_reduce_max_f32(float x) {
-    x = fmaxf(x, __shfl_xor_sync(0xFFFFFFFFu, x, 4));
-    x = fmaxf(x, __shfl_xor_sync(0xFFFFFFFFu, x, 2));
-    x = fmaxf(x, __shfl_xor_sync(0xFFFFFFFFu, x, 1));
+__device__ __forceinline__ float sub8_reduce_max_f32(float x, u32 sg_mask) {
+    x = fmaxf(x, __shfl_xor_sync(sg_mask, x, 4));
+    x = fmaxf(x, __shfl_xor_sync(sg_mask, x, 2));
+    x = fmaxf(x, __shfl_xor_sync(sg_mask, x, 1));
     return x;
 }
 
-__device__ __forceinline__ float sub8_reduce_min_f32(float x) {
-    x = fminf(x, __shfl_xor_sync(0xFFFFFFFFu, x, 4));
-    x = fminf(x, __shfl_xor_sync(0xFFFFFFFFu, x, 2));
-    x = fminf(x, __shfl_xor_sync(0xFFFFFFFFu, x, 1));
+__device__ __forceinline__ float sub8_reduce_min_f32(float x, u32 sg_mask) {
+    x = fminf(x, __shfl_xor_sync(sg_mask, x, 4));
+    x = fminf(x, __shfl_xor_sync(sg_mask, x, 2));
+    x = fminf(x, __shfl_xor_sync(sg_mask, x, 1));
     return x;
 }
 
-__device__ __forceinline__ float sub8_reduce_sum_f32(float x) {
-    x += __shfl_xor_sync(0xFFFFFFFFu, x, 4);
-    x += __shfl_xor_sync(0xFFFFFFFFu, x, 2);
-    x += __shfl_xor_sync(0xFFFFFFFFu, x, 1);
+__device__ __forceinline__ float sub8_reduce_sum_f32(float x, u32 sg_mask) {
+    x += __shfl_xor_sync(sg_mask, x, 4);
+    x += __shfl_xor_sync(sg_mask, x, 2);
+    x += __shfl_xor_sync(sg_mask, x, 1);
     return x;
 }
 
@@ -2085,6 +2085,7 @@ __device__ __forceinline__ void eval_u4_b64_cand(
     float c_lo, float c_hi,
     float v0, float v1, float v2, float v3,
     float v4, float v5, float v6, float v7,
+    u32 sg_mask, bool fin,
     float& best_err, u16& best_mn_h, u16& best_rg_h
 ) {
     const float rg_raw = c_hi - c_lo;
@@ -2092,7 +2093,7 @@ __device__ __forceinline__ void eval_u4_b64_cand(
     const float mn_q = fp16_to_f32(h_mn);
     const u16 h_rg = (rg_raw > 0.0f) ? f32_to_fp16(rg_raw) : (u16)0u;
     const float rg_q = (rg_raw > 0.0f) ? fp16_to_f32(h_rg) : 0.0f;
-    const bool valid = isfinite(mn_q) && isfinite(rg_q) && (rg_q > 0.0f);
+    const bool valid = fin && isfinite(mn_q) && isfinite(rg_q) && (rg_q > 0.0f);
     const float inv_sc = valid ? (15.0f / rg_q) : 0.0f;
     const float step   = valid ? (rg_q * (1.0f / 15.0f)) : 0.0f;
 
@@ -2106,8 +2107,8 @@ __device__ __forceinline__ void eval_u4_b64_cand(
     U4_ERR_ONE(v4); U4_ERR_ONE(v5); U4_ERR_ONE(v6); U4_ERR_ONE(v7);
     #undef U4_ERR_ONE
 
-    err = sub8_reduce_sum_f32(err);
-    if (err < best_err) {
+    err = sub8_reduce_sum_f32(err, sg_mask);
+    if (fin && err < best_err) {
         best_err  = err;
         best_mn_h = h_mn;
         best_rg_h = valid ? h_rg : (u16)0u;
@@ -2178,20 +2179,19 @@ void unpack_q4_l16_to_u4_b64(
     lmax = fmaxf(lmax, fmaxf(fmaxf(v4, v5), fmaxf(v6, v7)));
     float lmin = fminf(fminf(v0, v1), fminf(v2, v3));
     lmin = fminf(lmin, fminf(fminf(v4, v5), fminf(v6, v7)));
-    const float bmax = sub8_reduce_max_f32(lmax);
-    const float bmin = sub8_reduce_min_f32(lmin);
+    const u32 sg_mask = 0xFFu << (sg << 3u);
+    const float bmax  = sub8_reduce_max_f32(lmax, sg_mask);
+    const float bmin  = sub8_reduce_min_f32(lmin, sg_mask);
 
     const bool fin = isfinite(bmin) && isfinite(bmax);
     float best_err = 1e38f;
     u16 best_mn_h = 0u, best_rg_h = 0u;
-    if (fin) {
-        const float mid  = 0.5f * (bmin + bmax);
-        const float half = 0.5f * (bmax - bmin);
-        eval_u4_b64_cand(bmin, bmax, v0, v1, v2, v3, v4, v5, v6, v7, best_err, best_mn_h, best_rg_h);
-        eval_u4_b64_cand(mid - 0.94f * half, mid + 0.94f * half, v0, v1, v2, v3, v4, v5, v6, v7, best_err, best_mn_h, best_rg_h);
-        eval_u4_b64_cand(mid - 0.88f * half, mid + 0.88f * half, v0, v1, v2, v3, v4, v5, v6, v7, best_err, best_mn_h, best_rg_h);
-        eval_u4_b64_cand(mid - 0.82f * half, mid + 0.82f * half, v0, v1, v2, v3, v4, v5, v6, v7, best_err, best_mn_h, best_rg_h);
-    }
+    const float mid  = fin ? (0.5f * (bmin + bmax)) : 0.0f;
+    const float half = fin ? (0.5f * (bmax - bmin)) : 0.0f;
+    eval_u4_b64_cand(bmin, bmax, v0, v1, v2, v3, v4, v5, v6, v7, sg_mask, fin, best_err, best_mn_h, best_rg_h);
+    eval_u4_b64_cand(mid - 0.94f * half, mid + 0.94f * half, v0, v1, v2, v3, v4, v5, v6, v7, sg_mask, fin, best_err, best_mn_h, best_rg_h);
+    eval_u4_b64_cand(mid - 0.88f * half, mid + 0.88f * half, v0, v1, v2, v3, v4, v5, v6, v7, sg_mask, fin, best_err, best_mn_h, best_rg_h);
+    eval_u4_b64_cand(mid - 0.82f * half, mid + 0.82f * half, v0, v1, v2, v3, v4, v5, v6, v7, sg_mask, fin, best_err, best_mn_h, best_rg_h);
 
     const float mn_q   = fin ? fp16_to_f32(best_mn_h) : 0.0f;
     const float rg_q   = fin ? fp16_to_f32(best_rg_h) : 0.0f;

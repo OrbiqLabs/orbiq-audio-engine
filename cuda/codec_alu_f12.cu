@@ -1372,7 +1372,7 @@ __device__ __forceinline__ void gemv_dense_alu_b1_fused_impl(
             float rht[MAX_NB][256];
             float red[8][16];
         } smem_u;
-        __shared__ i32   s_x[MAX_NB][64];
+        __shared__ alignas(16) i32   s_x[MAX_NB][64];
         __shared__ float s_xsc[MAX_NB];
         __shared__ i32   s_xbias[MAX_NB];
 
@@ -1474,7 +1474,7 @@ __device__ __forceinline__ void gemv_dense_alu_b1_fused_impl(
             float red[32][8];
         } work;
     } smem_u;
-    __shared__ i32   s_x[MAX_NB][64];
+    __shared__ alignas(16) i32   s_x[MAX_NB][64];
     __shared__ float s_xsc[MAX_NB];
     __shared__ i32   s_xbias[MAX_NB];
 
