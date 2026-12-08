@@ -36,6 +36,7 @@ struct Drama3LinearWeight {
     bool valid() const noexcept { return w_tiles != 0ULL && M > 0u && K > 0u; }
     bool is_i8_b256() const noexcept { return unpack_mode == DenseUnpackMode::I8_b256; }
     bool is_u6_b256() const noexcept { return unpack_mode == DenseUnpackMode::U6_b256; }
+    bool is_u4_b64()  const noexcept { return unpack_mode == DenseUnpackMode::U4_b64; }
 };
 
 // GPU-resident 1D auxiliary tensor (RMSNorm weights, conv1d weights, A_log, dt_bias, shared_gate).
@@ -152,6 +153,16 @@ public:
     const Drama3LinearWeight&              semantic_head() const noexcept { return sem_head_; }
     const Drama3LinearWeight&              embed_gpu() const noexcept { return embed_gpu_; }
     bool                                   has_embed_on_gpu() const noexcept { return embed_gpu_.valid(); }
+    cuda::DevicePtr                        d_sem_embed_f16() const noexcept { return d_sem_embed_f16_; }
+    uint32_t                               sem_embed_rows() const noexcept { return sem_embed_rows_; }
+    int32_t                                sem_embed_start_id() const noexcept { return sem_embed_start_id_; }
+    int32_t                                sem_embed_end_id() const noexcept { return sem_embed_end_id_; }
+    int32_t                                sem_embed_eos_id() const noexcept { return sem_embed_eos_id_; }
+    uint32_t                               sem_embed_eos_row() const noexcept { return sem_embed_eos_row_; }
+    cuda::DevicePtr                        d_mtp_cb_embed_f16(uint32_t mtp_layer_idx) const noexcept {
+        return (mtp_layer_idx < mtp_layers_.size()) ? mtp_layers_[mtp_layer_idx].d_emb_f16 : 0ULL;
+    }
+    size_t                                 mtp_cb_embed_bytes() const noexcept { return mtp_cb_embed_bytes_; }
     const std::vector<Drama3BackboneLayer>& layers() const noexcept { return layers_; }
     const std::vector<Drama3MtpLayer>&     mtp_layers() const noexcept { return mtp_layers_; }
     const runtime::ExpertSlotLayout&       expert_slot_layout() const noexcept { return expert_slot_layout_; }
@@ -229,6 +240,7 @@ private:
         const format::OmoeReader& reader,
         const Drama3Config&       cfg,
         cuda::StreamHandle        stream,
+        std::vector<uint16_t>&    out_h_sem_embed_f16,
         std::string*              err_out
     );
 
@@ -239,6 +251,7 @@ private:
     size_t                            core_vram_bytes_     = 0u;
     size_t                            i8_unpacked_count_   = 0u;
     size_t                            i8_extra_vram_bytes_ = 0u;
+    size_t                            mtp_cb_embed_bytes_  = 0u;
 
     cuda::DeviceBuffer                d_lut_q4_;
     const uint16_t*                   h_lut_q4_          = nullptr;
@@ -247,6 +260,13 @@ private:
     const format::OmoeTensorView*     embed_view_        = nullptr;
     const format::OmoeTensorView*     lm_head_view_      = nullptr;
     const format::OmoeTensorView*     codebook_emb_view_ = nullptr;
+
+    cuda::DevicePtr                   d_sem_embed_f16_   = 0ULL;
+    uint32_t                          sem_embed_rows_    = 0u;
+    int32_t                           sem_embed_start_id_ = 0;
+    int32_t                           sem_embed_end_id_   = -1;
+    int32_t                           sem_embed_eos_id_   = -1;
+    uint32_t                          sem_embed_eos_row_  = 0u;
 
     Drama3LinearWeight                embed_gpu_{};
     Drama3AuxVec                      final_norm_{};

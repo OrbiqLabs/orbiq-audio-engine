@@ -1,4 +1,6 @@
 #include "api/engine_impl.h"
+#include "audio/dac_decoder.h"
+#include "models/drama3/drama3_loader.h"
 #include "models/model_runner.h"
 #include "runtime/memory_planner.h"
 #include "runtime/ref_prefix_cache.h"
@@ -54,7 +56,9 @@ ORBIQ_TEST(RuntimeCpu, MemoryPlannerEdgeCasesAndProfiles) {
         EXPECT_EQ(plan.tier, ORBIQ_TIER_H);
         EXPECT_GT(plan.vram_budget_bytes, 8000ULL * MemoryPlanner::kMiB);
         EXPECT_TRUE(plan.fits_budget);
-        EXPECT_EQ(plan.dense_unpack_mode, DenseUnpackMode::U6_b256);
+        EXPECT_EQ(plan.dense_unpack_mode, DenseUnpackMode::U4_b64);
+        EXPECT_EQ(plan.dense_unpack_extra_bytes,
+                  MemoryPlanner::estimate_dense_unpack_extra_bytes(fp, DenseUnpackMode::U4_b64));
     }
 
     // 3. 12 GB Q2 (RTX 3060 WDDM: 11,800 MiB free -> 11,100 MiB budget) auto vs explicit max_batch_size=4:
@@ -1166,6 +1170,71 @@ ORBIQ_TEST(RuntimeCpu, EngineImplVerifyAndGenerateExcludeConcurrentTts) {
     EXPECT_EQ(mock->gen_calls.load(), 1u);
     EXPECT_EQ(during_gen_tts.load(), ORBIQ_OK);
     EXPECT_FALSE(mock->saw_exclusive_overlap.load());
+}
+
+ORBIQ_TEST(RuntimeCpu, Drama3WeightsGettersAndCpuEmbedDecodeRoundtrip) {
+    using namespace orbiq::format;
+    using namespace orbiq::models::drama3;
+    using namespace orbiq::runtime;
+    using namespace orbiq::test;
+
+    // 1. Default-constructed Drama3Weights exposes null/empty GPU decode embedding getters
+    {
+        Drama3Weights w;
+        EXPECT_FALSE(w.is_loaded());
+        EXPECT_EQ(w.d_sem_embed_f16(), 0ULL);
+        EXPECT_EQ(w.sem_embed_rows(), 0u);
+        EXPECT_EQ(w.sem_embed_start_id(), 0);
+        EXPECT_EQ(w.sem_embed_end_id(), -1);
+        EXPECT_EQ(w.sem_embed_eos_id(), -1);
+        EXPECT_EQ(w.sem_embed_eos_row(), 0u);
+        EXPECT_EQ(w.d_mtp_cb_embed_f16(0u), 0ULL);
+        EXPECT_EQ(w.mtp_cb_embed_bytes(), 0u);
+    }
+
+    // 2. Verify `MemoryPlanner::estimate_dense_unpack_extra_bytes` for U4_b64 vs U6_b256
+    {
+        const auto fp = ModelMemoryFootprint::drama3_q2_profile();
+        const uint64_t ex_u4 = MemoryPlanner::estimate_dense_unpack_extra_bytes(fp, DenseUnpackMode::U4_b64);
+        const uint64_t ex_u6 = MemoryPlanner::estimate_dense_unpack_extra_bytes(fp, DenseUnpackMode::U6_b256);
+        EXPECT_GT(ex_u4, 0ULL);
+        EXPECT_LT(ex_u4, ex_u6);
+        EXPECT_GE(ex_u6 - ex_u4, 380ULL * MemoryPlanner::kMiB);
+    }
+
+    // 3. Verify `Drama3Weights::decode_tensor_row_cpu` & `read_mtp_host_emb_row` FP16 roundtrip
+    TempDir tmp("drama3_emb_cpu");
+    SyntheticOmoeBuilder b;
+    b.model_metadata_json = "{\"architecture\":\"FishOmniModel\",\"num_layers\":1,\"hidden_size\":256}";
+    b.add_raw_f16("model.embed_tokens.weight", {8, 256}, "embedding");
+    b.add_raw_f16("audio_decoder_mtp.layers.1.codebook_embedding.weight", {8, 256}, "embedding");
+    const std::string p = tmp.file("emb_check.omoe");
+    REQUIRE_TRUE(b.write_to_file(p));
+
+    std::string err;
+    OmoeReader reader;
+    REQUIRE_EQ(reader.open(p, &err), ORBIQ_OK);
+    const auto* emb_tv = reader.find_tensor("model.embed_tokens.weight");
+    const auto* mtp_tv = reader.find_tensor("audio_decoder_mtp.layers.1.codebook_embedding.weight");
+    REQUIRE_TRUE(emb_tv && mtp_tv);
+
+    std::vector<float> row_f32(256, 0.0f);
+    REQUIRE_TRUE(Drama3Weights::decode_tensor_row_cpu(*emb_tv, nullptr, 3u, row_f32.data()));
+    const uint16_t* raw_emb = reinterpret_cast<const uint16_t*>(emb_tv->payload.data) + 3u * 256u;
+    for (uint32_t d = 0u; d < 256u; ++d) {
+        EXPECT_EQ(orbiq::audio::detail::fp16_to_f32_exact(raw_emb[d]), row_f32[d]);
+    }
+
+    Drama3Weights w;
+    Drama3MtpLayer ml{};
+    ml.emb_view       = mtp_tv;
+    ml.emb_vocab_rows = 8u;
+    std::vector<uint16_t> mtp_f16(256, 0u);
+    REQUIRE_TRUE(w.read_mtp_host_emb_row(ml, 5, 256u, mtp_f16.data()));
+    const uint16_t* raw_mtp = reinterpret_cast<const uint16_t*>(mtp_tv->payload.data) + 5u * 256u;
+    for (uint32_t d = 0u; d < 256u; ++d) {
+        EXPECT_EQ(mtp_f16[d], raw_mtp[d]);
+    }
 }
 
 ORBIQ_TEST_MAIN("test_runtime_cpu")

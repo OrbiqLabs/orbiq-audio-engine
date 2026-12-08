@@ -173,13 +173,20 @@ void Drama3Weights::reset() noexcept {
     core_vram_bytes_     = 0u;
     i8_unpacked_count_   = 0u;
     i8_extra_vram_bytes_ = 0u;
+    mtp_cb_embed_bytes_  = 0u;
     d_lut_q4_.free();
-    h_lut_q4_          = nullptr;
-    q4_lut_            = cuda::CodecLutDevice{};
-    embed_view_        = nullptr;
-    lm_head_view_      = nullptr;
-    codebook_emb_view_ = nullptr;
-    embed_gpu_         = Drama3LinearWeight{};
+    h_lut_q4_            = nullptr;
+    q4_lut_              = cuda::CodecLutDevice{};
+    embed_view_          = nullptr;
+    lm_head_view_        = nullptr;
+    codebook_emb_view_   = nullptr;
+    d_sem_embed_f16_     = 0ULL;
+    sem_embed_rows_      = 0u;
+    sem_embed_start_id_  = 0;
+    sem_embed_end_id_    = -1;
+    sem_embed_eos_id_    = -1;
+    sem_embed_eos_row_   = 0u;
+    embed_gpu_           = Drama3LinearWeight{};
     final_norm_        = Drama3AuxVec{};
     sem_head_          = Drama3LinearWeight{};
     layers_.clear();
@@ -498,20 +505,38 @@ orbiq_status_t Drama3Weights::upload_linear_weight(
     const size_t tiled_s_bytes = static_cast<size_t>(
         compute_tiled_scales_bytes(tv->codec_id, out.M, out.K, tv->scales.size));
 
-    // Optional load-time GPU unpack: `Q4_KWT_L16` -> `UINT6-asym-b256` (6.125 bpw) or `W8A8-b256` (8.06 bpw).
-    // Eliminates random SMEM bank conflicts on Turing `sm_75` for ~3.5-4.5x faster dense GEMV.
+    // Optional load-time GPU unpack: `Q4_KWT_L16` -> `U4_b64` (4.50 bpw), `U6_b256` (6.125 bpw), or `I8_b256` (8.06 bpw).
+    // Keep sensitive attention (`self_attn.*`) and dense `shared_expert.*` projections on `U6_b256`
+    // while unpacking `linear_attn.*` and MTP layers to `U4_b64` (+380 MiB saved vs all-U6, 40L cos >= 0.9982).
+    if (unpack_target == DenseUnpackMode::U4_b64) {
+        const bool keep_u6 =
+            (name.find(".self_attn.") != std::string::npos) ||
+            (name.find(".shared_expert.") != std::string::npos);
+        if (keep_u6) {
+            unpack_target = DenseUnpackMode::U6_b256;
+        }
+    }
     if (allow_i8_unpack && i8_budget_rem != nullptr && unpack_target != DenseUnpackMode::None &&
         tv->codec_id == OMOE_CODEC_Q4_KWT_L16 &&
         out.K >= 256u && (out.K % 256u) == 0u &&
         tv->scales.data && tv->scales.size > 0u) {
         const size_t n_b256 = static_cast<size_t>(out.K >> 8u);
+        const size_t n_g64  = static_cast<size_t>(out.K >> 6u);
+        const size_t mt_cnt = static_cast<size_t>((out.M + 31u) >> 5u);
+        const bool want_u4  = (unpack_target == DenseUnpackMode::U4_b64);
         const bool want_u6  = (unpack_target == DenseUnpackMode::U6_b256);
-        const size_t u_w_bytes = want_u6
-            ? (static_cast<size_t>(out.M) * n_b256 * 192u)
-            : (static_cast<size_t>(out.M) * static_cast<size_t>(out.K));
-        const size_t u_s_bytes = want_u6
-            ? (static_cast<size_t>(out.M) * n_b256 * sizeof(uint32_t))
-            : (static_cast<size_t>(out.M) * n_b256 * sizeof(uint16_t));
+        size_t u_w_bytes = 0u;
+        size_t u_s_bytes = 0u;
+        if (want_u4) {
+            u_w_bytes = mt_cnt * n_g64 * 64u * 16u;
+            u_s_bytes = mt_cnt * n_g64 * 32u * sizeof(uint32_t);
+        } else if (want_u6) {
+            u_w_bytes = static_cast<size_t>(out.M) * n_b256 * 192u;
+            u_s_bytes = static_cast<size_t>(out.M) * n_b256 * sizeof(uint32_t);
+        } else {
+            u_w_bytes = static_cast<size_t>(out.M) * static_cast<size_t>(out.K);
+            u_s_bytes = static_cast<size_t>(out.M) * n_b256 * sizeof(uint16_t);
+        }
         const size_t q4_total = tiled_w_bytes + tiled_s_bytes;
         const size_t u_total  = u_w_bytes + u_s_bytes;
         const size_t extra    = (u_total > q4_total) ? (u_total - q4_total) : 0u;
@@ -541,13 +566,19 @@ orbiq_status_t Drama3Weights::upload_linear_weight(
                 : driver_->memcpy_htod(staging_raw.ptr() + s_off, tv->scales.data, tv->scales.size);
             if (st != ORBIQ_OK) return st;
 
-            st = want_u6
-                ? codec_backend.unpack_q4_to_u6_b256(
-                    staging_raw.ptr(), staging_raw.ptr() + s_off, out.lut,
-                    out.w_tiles, out.scales, out.M, out.K, stream)
-                : codec_backend.unpack_q4_to_i8_b256(
+            if (want_u4) {
+                st = codec_backend.unpack_q4_to_u4_b64(
                     staging_raw.ptr(), staging_raw.ptr() + s_off, out.lut,
                     out.w_tiles, out.scales, out.M, out.K, stream);
+            } else if (want_u6) {
+                st = codec_backend.unpack_q4_to_u6_b256(
+                    staging_raw.ptr(), staging_raw.ptr() + s_off, out.lut,
+                    out.w_tiles, out.scales, out.M, out.K, stream);
+            } else {
+                st = codec_backend.unpack_q4_to_i8_b256(
+                    staging_raw.ptr(), staging_raw.ptr() + s_off, out.lut,
+                    out.w_tiles, out.scales, out.M, out.K, stream);
+            }
             if (st != ORBIQ_OK) {
                 set_err(err_out, "Drama3Weights: dense unpack failed for " + name + ": " + codec_backend.last_error());
                 return st;
@@ -623,6 +654,7 @@ orbiq_status_t Drama3Weights::build_semantic_head(
     const format::OmoeReader& reader,
     const Drama3Config&       cfg,
     cuda::StreamHandle        stream,
+    std::vector<uint16_t>&    out_h_sem_embed_f16,
     std::string*              err_out
 ) {
     lm_head_view_ = find_any(reader, "lm_head.weight", "model.language_model.lm_head.weight");
@@ -667,12 +699,68 @@ orbiq_status_t Drama3Weights::build_semantic_head(
         set_err(err_out, "Drama3Weights: VRAM OOM for semantic LM head");
         return ORBIQ_ERR_OOM;
     }
-    const orbiq_status_t st = driver_->memcpy_htod(sem_head_.w_tiles, h_sem_f16.data(), bytes);
+    orbiq_status_t st = driver_->memcpy_htod(sem_head_.w_tiles, h_sem_f16.data(), bytes);
     if (st != ORBIQ_OK) {
         set_err(err_out, "Drama3Weights: H2D failed for semantic LM head");
         return st;
     }
-    if (stream) (void)driver_->stream_synchronize(stream);
+
+    // Upload GPU-resident semantic + EOS decode embeddings (`[semantic_start_id..semantic_end_id, eos_token_id]`, ~16 MiB)
+    out_h_sem_embed_f16.clear();
+    const uint64_t emb_vocab = (embed_view_ && embed_view_->shape.size() >= 2u &&
+                                static_cast<uint64_t>(embed_view_->shape[1]) == H)
+        ? static_cast<uint64_t>(embed_view_->shape[0])
+        : 0ULL;
+    const int32_t eos_id = cfg.eos_token_id;
+    if (cfg.semantic_start_id >= 0 && cfg.semantic_end_id >= cfg.semantic_start_id && eos_id >= 0 &&
+        static_cast<uint64_t>(cfg.semantic_end_id) < emb_vocab &&
+        static_cast<uint64_t>(eos_id) < emb_vocab) {
+        const uint32_t sem_count = static_cast<uint32_t>(cfg.semantic_end_id - cfg.semantic_start_id + 1);
+        const uint32_t tot_rows  = sem_count + 1u;
+        const size_t emb_bytes   = static_cast<size_t>(tot_rows) * H * sizeof(uint16_t);
+        out_h_sem_embed_f16.resize(static_cast<size_t>(tot_rows) * H);
+
+        if (embed_view_ == lm_head_view_ && sem_rows == tot_rows) {
+            std::memcpy(out_h_sem_embed_f16.data(), h_sem_f16.data() + H,
+                        static_cast<size_t>(sem_count) * H * sizeof(uint16_t));
+            std::memcpy(out_h_sem_embed_f16.data() + static_cast<size_t>(sem_count) * H,
+                        h_sem_f16.data(), static_cast<size_t>(H) * sizeof(uint16_t));
+        } else {
+            for (uint32_t r = 0u; r < sem_count; ++r) {
+                const uint32_t tid = static_cast<uint32_t>(cfg.semantic_start_id + static_cast<int32_t>(r));
+                if (!decode_tensor_row_cpu(*embed_view_, h_lut_q4_, tid, row_f32.data())) {
+                    set_err(err_out, "Drama3Weights: failed decoding semantic embed row " + std::to_string(tid));
+                    return ORBIQ_ERR_CORRUPT_FORMAT;
+                }
+                uint16_t* dst = out_h_sem_embed_f16.data() + static_cast<size_t>(r) * H;
+                for (uint32_t d = 0u; d < H; ++d) dst[d] = f32_to_fp16_rne(row_f32[d]);
+            }
+            if (!decode_tensor_row_cpu(*embed_view_, h_lut_q4_, static_cast<uint32_t>(eos_id), row_f32.data())) {
+                set_err(err_out, "Drama3Weights: failed decoding EOS embed row " + std::to_string(eos_id));
+                return ORBIQ_ERR_CORRUPT_FORMAT;
+            }
+            uint16_t* dst_eos = out_h_sem_embed_f16.data() + static_cast<size_t>(sem_count) * H;
+            for (uint32_t d = 0u; d < H; ++d) dst_eos[d] = f32_to_fp16_rne(row_f32[d]);
+        }
+
+        d_sem_embed_f16_ = alloc_slab(emb_bytes);
+        if (!d_sem_embed_f16_) {
+            set_err(err_out, "Drama3Weights: VRAM OOM for GPU decode semantic embeddings");
+            return ORBIQ_ERR_OOM;
+        }
+        st = stream
+            ? driver_->memcpy_htod_async(d_sem_embed_f16_, out_h_sem_embed_f16.data(), emb_bytes, stream)
+            : driver_->memcpy_htod(d_sem_embed_f16_, out_h_sem_embed_f16.data(), emb_bytes);
+        if (st != ORBIQ_OK) {
+            set_err(err_out, "Drama3Weights: H2D failed for GPU decode semantic embeddings");
+            return st;
+        }
+        sem_embed_rows_     = tot_rows;
+        sem_embed_start_id_ = cfg.semantic_start_id;
+        sem_embed_end_id_   = cfg.semantic_end_id;
+        sem_embed_eos_id_   = eos_id;
+        sem_embed_eos_row_  = sem_count;
+    }
     return ORBIQ_OK;
 }
 
@@ -740,12 +828,13 @@ orbiq_status_t Drama3Weights::load(
         if (st != ORBIQ_OK) { reset(); return st; }
     }
 
-    // 3. Final norm & semantic LM head slice (`4097 x H` FP16 = 16 MiB)
+    // 3. Final norm, semantic LM head slice (`4097 x H` FP16 = 16 MiB), and GPU semantic decode embeddings
+    std::vector<uint16_t> h_sem_embed_f16;
     orbiq_status_t st = upload_aux_vec(
         reader, "model.language_model.norm.weight", "model.norm.weight", true, false, final_norm_, stream, err_out);
     if (st != ORBIQ_OK) { reset(); return st; }
 
-    st = build_semantic_head(reader, cfg, stream, err_out);
+    st = build_semantic_head(reader, cfg, stream, h_sem_embed_f16, err_out);
     if (st != ORBIQ_OK) { reset(); return st; }
 
     // 4. Load all 40 backbone layers (Gated DeltaNet / Full Attention + Shared Expert + Router)
@@ -880,31 +969,37 @@ orbiq_status_t Drama3Weights::load(
             ml.emb_vocab_rows = static_cast<uint32_t>(ml.emb_view->shape[0]);
 
             // Keep 4096-row semantic embeddings (shared 0..3 & res 0) on host mmap (saves 80 MiB VRAM);
-            // keep 1024-row residual codebook embeddings (res 1..8) resident in VRAM (32 MiB total) for 0-sync GPU MTP!
+            // keep <= 32 MiB of residual codebook embeddings (res 1..8) resident in VRAM for 0-sync GPU MTP!
+            constexpr size_t kMtpCbEmbedBudgetBytes = 32ULL * 1024ULL * 1024ULL;
             if (ml.is_shared || ml.local_idx == 0u) {
                 ml.emb_on_host = true;
             } else {
-                ml.emb_on_host    = false;
                 const uint32_t rows = std::min<uint32_t>(rv, ml.emb_vocab_rows);
                 ml.emb_vocab_rows = rows;
                 const size_t bytes = static_cast<size_t>(rows) * H * sizeof(uint16_t);
-                ml.d_emb_f16 = alloc_slab(bytes);
-                if (!ml.d_emb_f16) {
-                    set_err(err_out, "Drama3Weights: VRAM OOM for MTP residual embedding");
-                    reset();
-                    return ORBIQ_ERR_OOM;
-                }
-                if (ml.emb_view->payload_dtype == OMOE_DTYPE_FLOAT16) {
-                    st = stream
-                        ? driver.memcpy_htod_async(ml.d_emb_f16, ml.emb_view->payload.data, bytes, stream)
-                        : driver.memcpy_htod(ml.d_emb_f16, ml.emb_view->payload.data, bytes);
+                if (mtp_cb_embed_bytes_ + bytes <= kMtpCbEmbedBudgetBytes) {
+                    ml.emb_on_host = false;
+                    ml.d_emb_f16 = alloc_slab(bytes);
+                    if (!ml.d_emb_f16) {
+                        set_err(err_out, "Drama3Weights: VRAM OOM for MTP residual embedding");
+                        reset();
+                        return ORBIQ_ERR_OOM;
+                    }
+                    if (ml.emb_view->payload_dtype == OMOE_DTYPE_FLOAT16) {
+                        st = stream
+                            ? driver.memcpy_htod_async(ml.d_emb_f16, ml.emb_view->payload.data, bytes, stream)
+                            : driver.memcpy_htod(ml.d_emb_f16, ml.emb_view->payload.data, bytes);
+                    } else {
+                        std::vector<uint16_t> tmp(static_cast<size_t>(rows) * H);
+                        const float* src = reinterpret_cast<const float*>(ml.emb_view->payload.data);
+                        for (size_t i = 0u; i < tmp.size(); ++i) tmp[i] = f32_to_fp16_rne(src[i]);
+                        st = driver.memcpy_htod(ml.d_emb_f16, tmp.data(), bytes);
+                    }
+                    if (st != ORBIQ_OK) { reset(); return st; }
+                    mtp_cb_embed_bytes_ += bytes;
                 } else {
-                    std::vector<uint16_t> tmp(static_cast<size_t>(rows) * H);
-                    const float* src = reinterpret_cast<const float*>(ml.emb_view->payload.data);
-                    for (size_t i = 0u; i < tmp.size(); ++i) tmp[i] = f32_to_fp16_rne(src[i]);
-                    st = driver.memcpy_htod(ml.d_emb_f16, tmp.data(), bytes);
+                    ml.emb_on_host = true;
                 }
-                if (st != ORBIQ_OK) { reset(); return st; }
             }
 
             if ((st = upload_aux_vec(reader, pfx + "enorm.weight", "", true, false, ml.enorm, stream, err_out)) != ORBIQ_OK ||
@@ -924,7 +1019,7 @@ orbiq_status_t Drama3Weights::load(
                 return st;
             }
 
-            // Upload truncated [residual_vocab_size=1024, H] FP16 acoustic head (4 MiB/layer vs 16 MiB full)
+            // Upload truncated [residual_vocab_size=1024, H] acoustic head quantized to I8_b256 DP4A (halves VRAM!)
             if (!ml.is_shared) {
                 const std::string hkey = "audio_decoder_mtp.heads." + std::to_string(ml.local_idx) + ".weight";
                 const auto* htv = reader.find_tensor(hkey);
@@ -935,33 +1030,85 @@ orbiq_status_t Drama3Weights::load(
                 }
                 const uint32_t h_rows = std::min<uint32_t>(rv, static_cast<uint32_t>(htv->shape[0]));
                 const size_t h_bytes = static_cast<size_t>(h_rows) * H * sizeof(uint16_t);
+                ml.head_res = Drama3LinearWeight{};
                 ml.head_res.codec_id = OMOE_CODEC_RAW;
+                ml.head_res.rht_mode = OMOE_RHT_NONE;
+                ml.head_res.rht_seed = 0ULL;
                 ml.head_res.M        = h_rows;
                 ml.head_res.K        = H;
-                ml.head_res.w_tiles  = alloc_slab(h_bytes);
-                if (!ml.head_res.w_tiles) {
-                    set_err(err_out, "Drama3Weights: VRAM OOM for MTP head " + hkey);
-                    reset();
-                    return ORBIQ_ERR_OOM;
-                }
-                if (htv->codec_id == OMOE_CODEC_RAW && htv->payload_dtype == OMOE_DTYPE_FLOAT16) {
-                    st = stream
-                        ? driver.memcpy_htod_async(ml.head_res.w_tiles, htv->payload.data, h_bytes, stream)
-                        : driver.memcpy_htod(ml.head_res.w_tiles, htv->payload.data, h_bytes);
-                } else {
-                    std::vector<float> rf(H);
-                    std::vector<uint16_t> hf(static_cast<size_t>(h_rows) * H);
-                    for (uint32_t r = 0u; r < h_rows; ++r) {
-                        if (!decode_tensor_row_cpu(*htv, h_lut_q4_, r, rf.data())) {
-                            set_err(err_out, "Drama3Weights: failed decoding MTP head " + hkey);
+
+                if (H >= 256u && (H % 256u) == 0u) {
+                    const size_t n_b256   = static_cast<size_t>(H >> 8u);
+                    const size_t i8_bytes = static_cast<size_t>(h_rows) * H;
+                    const size_t sc_bytes = static_cast<size_t>(h_rows) * n_b256 * sizeof(uint16_t);
+                    if (staging_raw.size() < h_bytes) {
+                        if (stream) (void)driver.stream_synchronize(stream);
+                        const orbiq_status_t ast = staging_raw.allocate(driver, align_up_256(h_bytes));
+                        if (ast != ORBIQ_OK) {
+                            set_err(err_out, "Drama3Weights: staging VRAM OOM for MTP head " + hkey);
                             reset();
-                            return ORBIQ_ERR_CORRUPT_FORMAT;
+                            return ast;
                         }
-                        for (uint32_t d = 0u; d < H; ++d) hf[static_cast<size_t>(r) * H + d] = f32_to_fp16_rne(rf[d]);
                     }
-                    st = driver.memcpy_htod(ml.head_res.w_tiles, hf.data(), h_bytes);
+                    ml.head_res.w_tiles = alloc_slab(i8_bytes);
+                    ml.head_res.scales  = alloc_slab(sc_bytes);
+                    if (!ml.head_res.w_tiles || !ml.head_res.scales) {
+                        set_err(err_out, "Drama3Weights: VRAM OOM for I8 MTP head " + hkey);
+                        reset();
+                        return ORBIQ_ERR_OOM;
+                    }
+                    if (htv->codec_id == OMOE_CODEC_RAW && htv->payload_dtype == OMOE_DTYPE_FLOAT16) {
+                        st = stream
+                            ? driver.memcpy_htod_async(staging_raw.ptr(), htv->payload.data, h_bytes, stream)
+                            : driver.memcpy_htod(staging_raw.ptr(), htv->payload.data, h_bytes);
+                    } else {
+                        std::vector<float> rf(H);
+                        std::vector<uint16_t> hf(static_cast<size_t>(h_rows) * H);
+                        for (uint32_t r = 0u; r < h_rows; ++r) {
+                            if (!decode_tensor_row_cpu(*htv, h_lut_q4_, r, rf.data())) {
+                                set_err(err_out, "Drama3Weights: failed decoding MTP head " + hkey);
+                                reset();
+                                return ORBIQ_ERR_CORRUPT_FORMAT;
+                            }
+                            for (uint32_t d = 0u; d < H; ++d) hf[static_cast<size_t>(r) * H + d] = f32_to_fp16_rne(rf[d]);
+                        }
+                        st = driver.memcpy_htod(staging_raw.ptr(), hf.data(), h_bytes);
+                    }
+                    if (st != ORBIQ_OK) { reset(); return st; }
+                    st = codec_backend.pack_f16_to_i8_b256(
+                        staging_raw.ptr(), ml.head_res.w_tiles, ml.head_res.scales, h_rows, H, stream);
+                    if (st != ORBIQ_OK) {
+                        set_err(err_out, "Drama3Weights: pack_f16_to_i8_b256 failed for " + hkey + ": " + codec_backend.last_error());
+                        reset();
+                        return st;
+                    }
+                    ml.head_res.unpack_mode = DenseUnpackMode::I8_b256;
+                } else {
+                    ml.head_res.w_tiles = alloc_slab(h_bytes);
+                    if (!ml.head_res.w_tiles) {
+                        set_err(err_out, "Drama3Weights: VRAM OOM for MTP head " + hkey);
+                        reset();
+                        return ORBIQ_ERR_OOM;
+                    }
+                    if (htv->codec_id == OMOE_CODEC_RAW && htv->payload_dtype == OMOE_DTYPE_FLOAT16) {
+                        st = stream
+                            ? driver.memcpy_htod_async(ml.head_res.w_tiles, htv->payload.data, h_bytes, stream)
+                            : driver.memcpy_htod(ml.head_res.w_tiles, htv->payload.data, h_bytes);
+                    } else {
+                        std::vector<float> rf(H);
+                        std::vector<uint16_t> hf(static_cast<size_t>(h_rows) * H);
+                        for (uint32_t r = 0u; r < h_rows; ++r) {
+                            if (!decode_tensor_row_cpu(*htv, h_lut_q4_, r, rf.data())) {
+                                set_err(err_out, "Drama3Weights: failed decoding MTP head " + hkey);
+                                reset();
+                                return ORBIQ_ERR_CORRUPT_FORMAT;
+                            }
+                            for (uint32_t d = 0u; d < H; ++d) hf[static_cast<size_t>(r) * H + d] = f32_to_fp16_rne(rf[d]);
+                        }
+                        st = driver.memcpy_htod(ml.head_res.w_tiles, hf.data(), h_bytes);
+                    }
+                    if (st != ORBIQ_OK) { reset(); return st; }
                 }
-                if (st != ORBIQ_OK) { reset(); return st; }
             }
         }
     }
