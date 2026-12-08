@@ -17,10 +17,10 @@ uint64_t KvGdnPool::estimate_vram_bytes(const KvGdnPoolConfig& cfg) noexcept {
         2ULL * cfg.num_kv_heads * cfg.page_size * cfg.kv_head_dim * sizeof(uint16_t);
     const uint64_t kv_bytes = static_cast<uint64_t>(cfg.num_kv_layers) * total_pages * page_bytes;
 
-    // FP32 DeltaNet recurrent state: [max_batch_size, n_v, dh, dh] f32
+    // FP16 DeltaNet recurrent state: [max_batch_size, n_v, dh, dh] u16
     const uint64_t ssm_slot =
         static_cast<uint64_t>(cfg.deltanet_v_heads) * cfg.deltanet_head_dim *
-        cfg.deltanet_head_dim * sizeof(float);
+        cfg.deltanet_head_dim * sizeof(uint16_t);
     const uint64_t ssm_bytes =
         static_cast<uint64_t>(cfg.num_deltanet_layers) * cfg.max_batch_size * ssm_slot;
 
@@ -61,7 +61,7 @@ orbiq_status_t KvGdnPool::init(
 
     gdn_ssm_slot_bytes_ =
         static_cast<uint64_t>(cfg.deltanet_v_heads) * cfg.deltanet_head_dim *
-        cfg.deltanet_head_dim * sizeof(float);
+        cfg.deltanet_head_dim * sizeof(uint16_t);
     gdn_ssm_layer_bytes_ = static_cast<uint64_t>(cfg.max_batch_size) * gdn_ssm_slot_bytes_;
 
     gdn_conv_slot_bytes_ =

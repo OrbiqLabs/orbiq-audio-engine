@@ -92,41 +92,51 @@ orbiq_status_t upload_dac_fp32(
 struct DacPostLayerWeights {
     cuda::DevicePtr attn_norm_w = 0ULL;
     cuda::DevicePtr wqkv_w      = 0ULL;
+    cuda::DevicePtr wqkv_scale  = 0ULL;
     cuda::DevicePtr wo_w        = 0ULL;
+    cuda::DevicePtr wo_scale    = 0ULL;
     cuda::DevicePtr attn_gamma  = 0ULL;
     cuda::DevicePtr ffn_norm_w  = 0ULL;
     cuda::DevicePtr w13_w       = 0ULL;
+    cuda::DevicePtr w13_scale   = 0ULL;
     cuda::DevicePtr w2_w        = 0ULL;
+    cuda::DevicePtr w2_scale    = 0ULL;
     cuda::DevicePtr ffn_gamma   = 0ULL;
 };
 
 struct DacUpsampleWeights {
-    cuda::DevicePtr up_w     = 0ULL;
-    cuda::DevicePtr up_bias  = 0ULL;
-    cuda::DevicePtr dw_w     = 0ULL;
-    cuda::DevicePtr dw_bias  = 0ULL;
-    cuda::DevicePtr ln_w     = 0ULL;
-    cuda::DevicePtr ln_bias  = 0ULL;
-    cuda::DevicePtr pw1_w    = 0ULL;
-    cuda::DevicePtr pw1_bias = 0ULL;
-    cuda::DevicePtr pw2_w    = 0ULL;
-    cuda::DevicePtr pw2_bias = 0ULL;
-    cuda::DevicePtr gamma    = 0ULL;
+    cuda::DevicePtr up_w      = 0ULL;
+    cuda::DevicePtr up_scale  = 0ULL;
+    cuda::DevicePtr up_bias   = 0ULL;
+    cuda::DevicePtr dw_w      = 0ULL;
+    cuda::DevicePtr dw_bias   = 0ULL;
+    cuda::DevicePtr ln_w      = 0ULL;
+    cuda::DevicePtr ln_bias   = 0ULL;
+    cuda::DevicePtr pw1_w     = 0ULL;
+    cuda::DevicePtr pw1_scale = 0ULL;
+    cuda::DevicePtr pw1_bias  = 0ULL;
+    cuda::DevicePtr pw2_w     = 0ULL;
+    cuda::DevicePtr pw2_scale = 0ULL;
+    cuda::DevicePtr pw2_bias  = 0ULL;
+    cuda::DevicePtr gamma     = 0ULL;
 };
 
 struct DacResUnitWeights {
-    cuda::DevicePtr alpha1     = 0ULL;
-    cuda::DevicePtr conv1_w    = 0ULL;
-    cuda::DevicePtr conv1_bias = 0ULL;
-    cuda::DevicePtr alpha2     = 0ULL;
-    cuda::DevicePtr conv2_w    = 0ULL;
-    cuda::DevicePtr conv2_bias = 0ULL;
-    uint32_t        dilation   = 1u;
+    cuda::DevicePtr alpha1      = 0ULL;
+    cuda::DevicePtr conv1_w     = 0ULL;
+    cuda::DevicePtr conv1_scale = 0ULL;
+    cuda::DevicePtr conv1_bias  = 0ULL;
+    cuda::DevicePtr alpha2      = 0ULL;
+    cuda::DevicePtr conv2_w     = 0ULL;
+    cuda::DevicePtr conv2_scale = 0ULL;
+    cuda::DevicePtr conv2_bias  = 0ULL;
+    uint32_t        dilation    = 1u;
 };
 
 struct DacDecoderBlockWeights {
     cuda::DevicePtr   alpha_tc     = 0ULL;
     cuda::DevicePtr   tc_w         = 0ULL;
+    cuda::DevicePtr   tc_scale     = 0ULL;
     cuda::DevicePtr   tc_bias      = 0ULL;
     uint32_t          in_channels  = 0u;
     uint32_t          out_channels = 0u;
@@ -177,7 +187,7 @@ private:
     bool                    initialized_ = false;
 };
 
-// Strictly causal stateful 44.1 kHz Modded-DAC Decoder (decoder-only FP16 weights < 550 MiB).
+// Strictly causal stateful 44.1 kHz Modded-DAC Decoder (INT8 per-channel weights + 16-frame slab).
 // Zero overlap/crossfade needed: streaming in arbitrary frame chunks matches offline bit-closely.
 class DacDecoder {
 public:
@@ -240,7 +250,7 @@ private:
     );
 
     orbiq_status_t launch_gemm(
-        cuda::DevicePtr a_dev, cuda::DevicePtr b_dev,
+        cuda::DevicePtr a_dev, cuda::DevicePtr b_i8_dev, cuda::DevicePtr b_scale_dev,
         cuda::DevicePtr bias_dev, cuda::DevicePtr gamma_dev,
         cuda::DevicePtr res_dev, cuda::DevicePtr c_dev,
         uint32_t M, uint32_t N, uint32_t K, uint32_t lda, uint32_t bias_mod,
@@ -248,7 +258,7 @@ private:
     ) const;
 
     orbiq_status_t launch_conv_k7(
-        cuda::DevicePtr a_padded_dev, cuda::DevicePtr w_ckc_dev,
+        cuda::DevicePtr a_padded_dev, cuda::DevicePtr w_ckc_i8_dev, cuda::DevicePtr w_scale_dev,
         cuda::DevicePtr bias_dev, cuda::DevicePtr c_dev,
         uint32_t T, uint32_t C_in, uint32_t C_out, uint32_t dilation,
         cuda::StreamHandle stream
@@ -287,6 +297,7 @@ private:
     DacPostLayerWeights    post_layers_[8]{};
     DacUpsampleWeights     upsample_[2]{};
     cuda::DevicePtr        d_dec0_w_       = 0ULL;
+    cuda::DevicePtr        d_dec0_scale_   = 0ULL;
     cuda::DevicePtr        d_dec0_bias_    = 0ULL;
     DacDecoderBlockWeights dec_blocks_[4]{};
     cuda::DevicePtr        d_dec5_alpha_   = 0ULL;

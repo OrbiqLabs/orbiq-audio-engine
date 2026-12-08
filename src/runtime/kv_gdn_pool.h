@@ -12,11 +12,11 @@
 
 namespace orbiq::runtime {
 
-// Configuration for paged FP16 KV cache (10 full-attn layers) + per-slot FP32 DeltaNet
-// recurrent state and causal conv1d ring buffers (30 linear-attention layers).
+// Configuration for paged FP16 KV cache (10 full-attn layers) + per-slot FP16 DeltaNet
+// recurrent state and FP32 causal conv1d ring buffers (30 linear-attention layers).
 // Exact memory layout matches `cuda/ops_attention.cu` and `cuda/ops_deltanet.cu`:
 //   - `kv_pages[layer]`: [num_pages, 2 (K=0,V=1), n_kv, page_size, head_dim] FP16 (u16)
-//   - `gdn_ssm[layer]`:  [max_batch_size, n_v, gdn_head_dim, gdn_head_dim] FP32
+//   - `gdn_ssm[layer]`:  [max_batch_size, n_v, gdn_head_dim, gdn_head_dim] FP16 (u16)
 //   - `gdn_conv[layer]`: [max_batch_size, gdn_conv_dim, conv_hist=3] FP32
 struct KvGdnPoolConfig {
     uint32_t max_batch_size      = 1u;

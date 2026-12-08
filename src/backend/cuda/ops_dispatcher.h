@@ -255,6 +255,8 @@ public:
     ) const;
 
     // 4. Gated DeltaNet (Recurrent Decode Step + Chunk-64 WY Prefill)
+    // `ssm_state` is stored as FP16 (uint16_t) `[slots, n_v, head_dim, head_dim]`
+    // with all recurrence math executed in FP32 registers.
     orbiq_status_t deltanet_step(
         DevicePtr             qkv,
         DevicePtr             z,

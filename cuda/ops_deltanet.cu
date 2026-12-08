@@ -3,6 +3,14 @@
 
 #include "common.cuh"
 
+// Finite FP16 conversion clamped to [-65504, 65504] with NaN -> 0.0f guard.
+__device__ __forceinline__ u16 f32_to_fp16_finite(float f) {
+    if (!(f >= -65504.0f && f <= 65504.0f)) {
+        f = (f > 65504.0f) ? 65504.0f : ((f < -65504.0f) ? -65504.0f : 0.0f);
+    }
+    return f32_to_fp16(f);
+}
+
 // =============================================================================
 // 1. Causal Depthwise Conv1d (k = 4) Step (Batched Decode, Optional Slot Table)
 // =============================================================================
@@ -105,7 +113,7 @@ void orbiq_gdn_step_fused_f32(
     i32 aux_is_f32,
     const void* __restrict__ norm_w_ptr,
     i32 norm_w_is_f32,
-    float* __restrict__ ssm_state_io,
+    u16* __restrict__ ssm_state_io,
     const i32* __restrict__ slot_ids_or_null,
     float* __restrict__ out_f32,
     u32 batch,
@@ -180,10 +188,10 @@ void orbiq_gdn_step_fused_f32(
     const float alpha = expf(-expf(a_log) * sp);
     const float beta  = 1.0f / (1.0f + expf(-b_in[(unsigned long long)bi * n_v + hv]));
 
-    float* sh = ssm_state_io + (((unsigned long long)slot * n_v + hv) * d_h) * d_h;
+    u16* sh = ssm_state_io + (((unsigned long long)slot * n_v + hv) * d_h) * d_h;
 
-    // 1-pass DRAM read of SSM state: cache 32 elements/thread in registers,
-    // reduce pred across the 4 row partitions in SMEM, update + emit y_part.
+    // 1-pass DRAM read of FP16 SSM state: cache 32 elements/thread in FP32 registers,
+    // reduce pred across the 4 row partitions in SMEM, update + emit y_part, store FP16.
     float st[32];
     float pred_part = 0.0f;
     if (j < d_h) {
@@ -191,7 +199,7 @@ void orbiq_gdn_step_fused_f32(
         for (u32 r = 0u; r < 32u; ++r) {
             const u32 c = sub + (r << 2u);
             if (c < d_h) {
-                const float val = sh[(unsigned long long)c * d_h + j];
+                const float val = fp16_to_f32(sh[(unsigned long long)c * d_h + j]);
                 st[r] = val;
                 pred_part = fmaf(val, s_k[c], pred_part);
             } else {
@@ -211,7 +219,7 @@ void orbiq_gdn_step_fused_f32(
             const u32 c = sub + (r << 2u);
             if (c < d_h) {
                 const float val = fmaf(alpha, st[r], delta * s_k[c]);
-                sh[(unsigned long long)c * d_h + j] = val;
+                sh[(unsigned long long)c * d_h + j] = f32_to_fp16_finite(val);
                 yj_part = fmaf(val, s_q[c], yj_part);
             }
         }
@@ -315,7 +323,7 @@ void orbiq_gdn_prep_ab_qkv_prefill_f32(
 // =============================================================================
 extern "C" __global__ __launch_bounds__(128, 1)
 void orbiq_gdn_chunk64_wy_f32(
-    float* __restrict__ ssm_state_io,
+    u16* __restrict__ ssm_state_io,
     const float* __restrict__ q_hat,
     const float* __restrict__ k_hat,
     const float* __restrict__ v_in,
@@ -333,7 +341,7 @@ void orbiq_gdn_chunk64_wy_f32(
 
     const u32 tid = threadIdx.x;
     const u32 v0  = vb << 5u;
-    float* sh = ssm_state_io + ((unsigned long long)h * d_h) * d_h;
+    u16* sh = ssm_state_io + ((unsigned long long)h * d_h) * d_h;
 
     // 42,752 B static shared memory (< 48 KB on sm_75..sm_120; +1 padded against bank conflicts).
     __shared__ float s_TM[64][65];
@@ -457,7 +465,7 @@ void orbiq_gdn_chunk64_wy_f32(
             for (u32 idx = tid; idx < 1024u; idx += 128u) {
                 const u32 c = idx >> 5u;
                 const u32 v = idx & 31u;
-                s_buf[c][v] = sh[(unsigned long long)(k0 + c) * d_h + v0 + v];
+                s_buf[c][v] = fp16_to_f32(sh[(unsigned long long)(k0 + c) * d_h + v0 + v]);
             }
             __syncthreads();
             for (u32 idx = tid; idx < L * 32u; idx += 128u) {
@@ -530,7 +538,7 @@ void orbiq_gdn_chunk64_wy_f32(
             for (u32 idx = tid; idx < 1024u; idx += 128u) {
                 const u32 c = idx >> 5u;
                 const u32 v = idx & 31u;
-                s_TM[c][v] = sh[(unsigned long long)(k0 + c) * d_h + v0 + v];
+                s_TM[c][v] = fp16_to_f32(sh[(unsigned long long)(k0 + c) * d_h + v0 + v]);
             }
             for (u32 idx = tid; idx < L * 32u; idx += 128u) {
                 const u32 t = idx >> 5u;
@@ -562,7 +570,7 @@ void orbiq_gdn_chunk64_wy_f32(
                 for (u32 i = 0u; i < L; ++i) {
                     acc = fmaf(s_buf[i][c], s_U[i][v], acc);
                 }
-                sh[(unsigned long long)(k0 + c) * d_h + v0 + v] = acc;
+                sh[(unsigned long long)(k0 + c) * d_h + v0 + v] = f32_to_fp16_finite(acc);
             }
             __syncthreads();
         }
@@ -762,7 +770,7 @@ void orbiq_gdn_chunk64_wy_prep_f32(
 // =============================================================================
 extern "C" __global__ __launch_bounds__(128, 2)
 void orbiq_gdn_chunk64_wy_apply_f32(
-    float* __restrict__ ssm_state_io,
+    u16* __restrict__ ssm_state_io,
     const float* __restrict__ q_hat,
     const float* __restrict__ k_hat,
     const float* __restrict__ v_in,
@@ -785,7 +793,7 @@ void orbiq_gdn_chunk64_wy_apply_f32(
     const u32 tid = threadIdx.x;
     const u32 v0  = vb << 5u;
     const u32 L   = ((seq_len - t0) < 64u) ? (seq_len - t0) : 64u;
-    float* sh = ssm_state_io + ((unsigned long long)h * d_h) * d_h;
+    u16* sh = ssm_state_io + ((unsigned long long)h * d_h) * d_h;
     const float* T_in = wy_T + (unsigned long long)h * 4096u;
     const float* M_in = wy_M + (unsigned long long)h * 4096u;
 
@@ -833,7 +841,7 @@ void orbiq_gdn_chunk64_wy_apply_f32(
         for (u32 idx = tid; idx < 1024u; idx += 128u) {
             const u32 c = idx >> 5u;
             const u32 v = idx & 31u;
-            s_buf[c][v] = sh[(unsigned long long)(k0 + c) * d_h + v0 + v];
+            s_buf[c][v] = fp16_to_f32(sh[(unsigned long long)(k0 + c) * d_h + v0 + v]);
         }
         __syncthreads();
         for (u32 idx = tid; idx < L * 32u; idx += 128u) {
@@ -870,7 +878,7 @@ void orbiq_gdn_chunk64_wy_apply_f32(
         for (u32 idx = tid; idx < 1024u; idx += 128u) {
             const u32 c = idx >> 5u;
             const u32 v = idx & 31u;
-            s_S[c][v] = sh[(unsigned long long)(k0 + c) * d_h + v0 + v];
+            s_S[c][v] = fp16_to_f32(sh[(unsigned long long)(k0 + c) * d_h + v0 + v]);
         }
         for (u32 idx = tid; idx < L * 32u; idx += 128u) {
             const u32 t = idx >> 5u;
@@ -902,7 +910,7 @@ void orbiq_gdn_chunk64_wy_apply_f32(
             for (u32 i = 0u; i < L; ++i) {
                 acc = fmaf(s_buf[i][c], s_U[i][v], acc);
             }
-            sh[(unsigned long long)(k0 + c) * d_h + v0 + v] = acc;
+            sh[(unsigned long long)(k0 + c) * d_h + v0 + v] = f32_to_fp16_finite(acc);
         }
         __syncthreads();
     }

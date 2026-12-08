@@ -367,10 +367,11 @@ void orbiq_dac_gelu_f32(
 // =============================================================================
 
 // Note: residual and C may alias in-place (no __restrict__).
-template <int BM, int BN>
+template <int BM, int BN, bool IS_I8>
 static __device__ __forceinline__ void dac_gemm_impl(
     const float* __restrict__ A,
-    const u16* __restrict__ B,
+    const void* __restrict__ B_raw,
+    const float* __restrict__ B_scale,
     const float* __restrict__ bias,
     const u16* __restrict__ gamma,
     const float* residual,
@@ -401,8 +402,12 @@ static __device__ __forceinline__ void dac_gemm_impl(
         acc[i][0] = 0.0f; acc[i][1] = 0.0f; acc[i][2] = 0.0f; acc[i][3] = 0.0f;
     }
 
+    const u16* B_f16 = reinterpret_cast<const u16*>(B_raw);
+    const i8*  B_i8  = reinterpret_cast<const i8*>(B_raw);
     const bool a_al = ((lda & 3u) == 0u) && (((unsigned long long)A & 15u) == 0u);
-    const bool b_al = ((K & 7u) == 0u) && (((unsigned long long)B & 15u) == 0u);
+    const bool b_al = IS_I8
+        ? (((K & 7u) == 0u) && (((unsigned long long)B_raw & 7u) == 0u))
+        : (((K & 7u) == 0u) && (((unsigned long long)B_raw & 15u) == 0u));
 
     auto load_tile = [&](u32 st, u32 koff) {
         constexpr u32 AF4 = (u32)BM * 8u;
@@ -427,12 +432,32 @@ static __device__ __forceinline__ void dac_gemm_impl(
         for (u32 idx = tid; idx < BU4; idx += NT) {
             const u32 r = idx >> 2u, c8 = (idx & 3u) << 3u, gn = bn + r, gk = koff + c8;
             if (b_al && gn < N && gk + 8u <= K) {
-                *reinterpret_cast<uint4*>(&sB[st][r][c8]) =
-                    __ldg(reinterpret_cast<const uint4*>(B + (unsigned long long)gn * K + gk));
+                if (IS_I8) {
+                    const uint2 qv = __ldg(reinterpret_cast<const uint2*>(
+                        B_i8 + (unsigned long long)gn * K + gk));
+                    u32 h01, h23, h45, h67;
+                    i8x4_to_h2_pair(qv.x, h01, h23);
+                    i8x4_to_h2_pair(qv.y, h45, h67);
+                    uint4 hv;
+                    hv.x = h01; hv.y = h23; hv.z = h45; hv.w = h67;
+                    *reinterpret_cast<uint4*>(&sB[st][r][c8]) = hv;
+                } else {
+                    *reinterpret_cast<uint4*>(&sB[st][r][c8]) =
+                        __ldg(reinterpret_cast<const uint4*>(B_f16 + (unsigned long long)gn * K + gk));
+                }
             } else {
                 #pragma unroll
                 for (u32 c = 0u; c < 8u; ++c) {
-                    sB[st][r][c8 + c] = (gn < N && gk + c < K) ? B[(unsigned long long)gn * K + gk + c] : (u16)0;
+                    if (IS_I8) {
+                        const i8 w = (gn < N && gk + c < K)
+                            ? B_i8[(unsigned long long)gn * K + gk + c]
+                            : (i8)0;
+                        sB[st][r][c8 + c] = f32_to_fp16((float)w);
+                    } else {
+                        sB[st][r][c8 + c] = (gn < N && gk + c < K)
+                            ? B_f16[(unsigned long long)gn * K + gk + c]
+                            : (u16)0;
+                    }
                 }
             }
         }
@@ -472,6 +497,8 @@ static __device__ __forceinline__ void dac_gemm_impl(
     for (u32 i = 0u; i < WN; ++i) {
         const u32 c0 = bn + warp_n + i * 8u + (tid_g << 1u), c1 = c0 + 1u;
         if (c0 >= N) continue;
+        const float s0 = (IS_I8 && B_scale != nullptr) ? __ldg(B_scale + c0) : 1.0f;
+        const float s1 = (IS_I8 && B_scale != nullptr && c1 < N) ? __ldg(B_scale + c1) : 1.0f;
         float b0 = 0.0f, b1 = 0.0f;
         if (bias != nullptr) {
             const u32 bc0 = c0 % bias_mod;
@@ -481,7 +508,8 @@ static __device__ __forceinline__ void dac_gemm_impl(
         const float g0 = (gamma != nullptr) ? fp16_to_f32(__ldg(gamma + c0)) : 1.0f;
         const float g1 = (gamma != nullptr && c1 < N) ? fp16_to_f32(__ldg(gamma + c1)) : 1.0f;
         if (r0 < M) {
-            float v0 = (acc[i][0] + b0) * g0, v1 = (acc[i][1] + b1) * g1;
+            float v0 = fmaf(acc[i][0], s0, b0) * g0;
+            float v1 = fmaf(acc[i][1], s1, b1) * g1;
             if (residual != nullptr) {
                 v0 += residual[(unsigned long long)r0 * N + c0];
                 if (c1 < N) v1 += residual[(unsigned long long)r0 * N + c1];
@@ -490,7 +518,8 @@ static __device__ __forceinline__ void dac_gemm_impl(
             if (c1 < N) C[(unsigned long long)r0 * N + c1] = v1;
         }
         if (r1 < M) {
-            float v2 = (acc[i][2] + b0) * g0, v3 = (acc[i][3] + b1) * g1;
+            float v2 = fmaf(acc[i][2], s0, b0) * g0;
+            float v3 = fmaf(acc[i][3], s1, b1) * g1;
             if (residual != nullptr) {
                 v2 += residual[(unsigned long long)r1 * N + c0];
                 if (c1 < N) v3 += residual[(unsigned long long)r1 * N + c1];
@@ -506,7 +535,7 @@ void orbiq_dac_gemm_bm16_bn64(
     const float* A, const u16* B, const float* bias, const u16* gamma,
     const float* res, float* C, u32 M, u32 N, u32 K, u32 lda, u32 bias_mod
 ) {
-    dac_gemm_impl<16, 64>(A, B, bias, gamma, res, C, M, N, K, lda, bias_mod);
+    dac_gemm_impl<16, 64, false>(A, B, nullptr, bias, gamma, res, C, M, N, K, lda, bias_mod);
 }
 
 extern "C" __global__ __launch_bounds__(256, 2)
@@ -514,7 +543,7 @@ void orbiq_dac_gemm_bm64_bn64(
     const float* A, const u16* B, const float* bias, const u16* gamma,
     const float* res, float* C, u32 M, u32 N, u32 K, u32 lda, u32 bias_mod
 ) {
-    dac_gemm_impl<64, 64>(A, B, bias, gamma, res, C, M, N, K, lda, bias_mod);
+    dac_gemm_impl<64, 64, false>(A, B, nullptr, bias, gamma, res, C, M, N, K, lda, bias_mod);
 }
 
 extern "C" __global__ __launch_bounds__(128, 2)
@@ -522,13 +551,38 @@ void orbiq_dac_gemm_bm64_bn32(
     const float* A, const u16* B, const float* bias, const u16* gamma,
     const float* res, float* C, u32 M, u32 N, u32 K, u32 lda, u32 bias_mod
 ) {
-    dac_gemm_impl<64, 32>(A, B, bias, gamma, res, C, M, N, K, lda, bias_mod);
+    dac_gemm_impl<64, 32, false>(A, B, nullptr, bias, gamma, res, C, M, N, K, lda, bias_mod);
 }
 
-template <int BM, int BN>
+extern "C" __global__ __launch_bounds__(128, 2)
+void orbiq_dac_gemm_i8_bm16_bn64(
+    const float* A, const i8* B, const float* B_scale, const float* bias, const u16* gamma,
+    const float* res, float* C, u32 M, u32 N, u32 K, u32 lda, u32 bias_mod
+) {
+    dac_gemm_impl<16, 64, true>(A, B, B_scale, bias, gamma, res, C, M, N, K, lda, bias_mod);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void orbiq_dac_gemm_i8_bm64_bn64(
+    const float* A, const i8* B, const float* B_scale, const float* bias, const u16* gamma,
+    const float* res, float* C, u32 M, u32 N, u32 K, u32 lda, u32 bias_mod
+) {
+    dac_gemm_impl<64, 64, true>(A, B, B_scale, bias, gamma, res, C, M, N, K, lda, bias_mod);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void orbiq_dac_gemm_i8_bm64_bn32(
+    const float* A, const i8* B, const float* B_scale, const float* bias, const u16* gamma,
+    const float* res, float* C, u32 M, u32 N, u32 K, u32 lda, u32 bias_mod
+) {
+    dac_gemm_impl<64, 32, true>(A, B, B_scale, bias, gamma, res, C, M, N, K, lda, bias_mod);
+}
+
+template <int BM, int BN, bool IS_I8>
 static __device__ __forceinline__ void dac_conv1d_k7_impl(
     const float* __restrict__ A_padded,
-    const u16* __restrict__ W_ckc,
+    const void* __restrict__ W_ckc_raw,
+    const float* __restrict__ W_scale,
     const float* __restrict__ bias,
     float* __restrict__ C_out_buf,
     u32 T, u32 C_in, u32 C_out, u32 dilation
@@ -555,9 +609,13 @@ static __device__ __forceinline__ void dac_conv1d_k7_impl(
         acc[i][0] = 0.0f; acc[i][1] = 0.0f; acc[i][2] = 0.0f; acc[i][3] = 0.0f;
     }
 
+    const u16* W_f16 = reinterpret_cast<const u16*>(W_ckc_raw);
+    const i8*  W_i8  = reinterpret_cast<const i8*>(W_ckc_raw);
     const u32 kc_tiles = C_in / BK, total_tiles = 7u * kc_tiles, W_stride = 7u * C_in;
     const bool a_al = ((C_in & 3u) == 0u) && (((unsigned long long)A_padded & 15u) == 0u);
-    const bool b_al = ((C_in & 7u) == 0u) && (((unsigned long long)W_ckc & 15u) == 0u);
+    const bool b_al = IS_I8
+        ? (((C_in & 7u) == 0u) && (((unsigned long long)W_ckc_raw & 7u) == 0u))
+        : (((C_in & 7u) == 0u) && (((unsigned long long)W_ckc_raw & 15u) == 0u));
 
     auto load_ct = [&](u32 st, u32 ti) {
         const u32 j = ti / kc_tiles, kc = (ti % kc_tiles) * BK, tap = j * dilation;
@@ -582,15 +640,29 @@ static __device__ __forceinline__ void dac_conv1d_k7_impl(
         #pragma unroll
         for (u32 idx = tid; idx < BU4; idx += NT) {
             const u32 r = idx >> 2u, c8 = (idx & 3u) << 3u, gn = bn + r, gk = kc + c8;
+            const unsigned long long w_off = (unsigned long long)gn * W_stride + (unsigned long long)j * C_in + gk;
             if (b_al && gn < C_out) {
-                *reinterpret_cast<uint4*>(&sB[st][r][c8]) = __ldg(reinterpret_cast<const uint4*>(
-                    W_ckc + (unsigned long long)gn * W_stride + (unsigned long long)j * C_in + gk));
+                if (IS_I8) {
+                    const uint2 qv = __ldg(reinterpret_cast<const uint2*>(W_i8 + w_off));
+                    u32 h01, h23, h45, h67;
+                    i8x4_to_h2_pair(qv.x, h01, h23);
+                    i8x4_to_h2_pair(qv.y, h45, h67);
+                    uint4 hv;
+                    hv.x = h01; hv.y = h23; hv.z = h45; hv.w = h67;
+                    *reinterpret_cast<uint4*>(&sB[st][r][c8]) = hv;
+                } else {
+                    *reinterpret_cast<uint4*>(&sB[st][r][c8]) =
+                        __ldg(reinterpret_cast<const uint4*>(W_f16 + w_off));
+                }
             } else {
                 #pragma unroll
                 for (u32 c = 0u; c < 8u; ++c) {
-                    sB[st][r][c8 + c] = (gn < C_out)
-                        ? W_ckc[(unsigned long long)gn * W_stride + (unsigned long long)j * C_in + gk + c]
-                        : (u16)0;
+                    if (IS_I8) {
+                        const i8 w = (gn < C_out) ? W_i8[w_off + c] : (i8)0;
+                        sB[st][r][c8 + c] = f32_to_fp16((float)w);
+                    } else {
+                        sB[st][r][c8 + c] = (gn < C_out) ? W_f16[w_off + c] : (u16)0;
+                    }
                 }
             }
         }
@@ -628,15 +700,17 @@ static __device__ __forceinline__ void dac_conv1d_k7_impl(
     for (u32 i = 0u; i < WN; ++i) {
         const u32 c0 = bn + warp_n + i * 8u + (tid_g << 1u), c1 = c0 + 1u;
         if (c0 >= C_out) continue;
+        const float s0 = (IS_I8 && W_scale != nullptr) ? __ldg(W_scale + c0) : 1.0f;
+        const float s1 = (IS_I8 && W_scale != nullptr && c1 < C_out) ? __ldg(W_scale + c1) : 1.0f;
         const float b0 = (bias != nullptr) ? __ldg(bias + c0) : 0.0f;
         const float b1 = (bias != nullptr && c1 < C_out) ? __ldg(bias + c1) : 0.0f;
         if (r0 < T) {
-            C_out_buf[(unsigned long long)r0 * C_out + c0] = acc[i][0] + b0;
-            if (c1 < C_out) C_out_buf[(unsigned long long)r0 * C_out + c1] = acc[i][1] + b1;
+            C_out_buf[(unsigned long long)r0 * C_out + c0] = fmaf(acc[i][0], s0, b0);
+            if (c1 < C_out) C_out_buf[(unsigned long long)r0 * C_out + c1] = fmaf(acc[i][1], s1, b1);
         }
         if (r1 < T) {
-            C_out_buf[(unsigned long long)r1 * C_out + c0] = acc[i][2] + b0;
-            if (c1 < C_out) C_out_buf[(unsigned long long)r1 * C_out + c1] = acc[i][3] + b1;
+            C_out_buf[(unsigned long long)r1 * C_out + c0] = fmaf(acc[i][2], s0, b0);
+            if (c1 < C_out) C_out_buf[(unsigned long long)r1 * C_out + c1] = fmaf(acc[i][3], s1, b1);
         }
     }
 }
@@ -645,21 +719,42 @@ extern "C" __global__ __launch_bounds__(128, 2)
 void orbiq_dac_conv1d_k7_bm16_bn64(
     const float* A, const u16* W, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
 ) {
-    dac_conv1d_k7_impl<16, 64>(A, W, b, C, T, Ci, Co, d);
+    dac_conv1d_k7_impl<16, 64, false>(A, W, nullptr, b, C, T, Ci, Co, d);
 }
 
 extern "C" __global__ __launch_bounds__(256, 2)
 void orbiq_dac_conv1d_k7_bm64_bn64(
     const float* A, const u16* W, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
 ) {
-    dac_conv1d_k7_impl<64, 64>(A, W, b, C, T, Ci, Co, d);
+    dac_conv1d_k7_impl<64, 64, false>(A, W, nullptr, b, C, T, Ci, Co, d);
 }
 
 extern "C" __global__ __launch_bounds__(128, 2)
 void orbiq_dac_conv1d_k7_bm64_bn32(
     const float* A, const u16* W, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
 ) {
-    dac_conv1d_k7_impl<64, 32>(A, W, b, C, T, Ci, Co, d);
+    dac_conv1d_k7_impl<64, 32, false>(A, W, nullptr, b, C, T, Ci, Co, d);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void orbiq_dac_conv1d_k7_i8_bm16_bn64(
+    const float* A, const i8* W, const float* W_scale, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
+) {
+    dac_conv1d_k7_impl<16, 64, true>(A, W, W_scale, b, C, T, Ci, Co, d);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2)
+void orbiq_dac_conv1d_k7_i8_bm64_bn64(
+    const float* A, const i8* W, const float* W_scale, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
+) {
+    dac_conv1d_k7_impl<64, 64, true>(A, W, W_scale, b, C, T, Ci, Co, d);
+}
+
+extern "C" __global__ __launch_bounds__(128, 2)
+void orbiq_dac_conv1d_k7_i8_bm64_bn32(
+    const float* A, const i8* W, const float* W_scale, const float* b, float* C, u32 T, u32 Ci, u32 Co, u32 d
+) {
+    dac_conv1d_k7_impl<64, 32, true>(A, W, W_scale, b, C, T, Ci, Co, d);
 }
 
 extern "C" __global__ __launch_bounds__(128, 2)

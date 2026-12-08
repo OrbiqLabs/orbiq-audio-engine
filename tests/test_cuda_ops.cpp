@@ -34,20 +34,36 @@ uint16_t f32_to_fp16_cpu(float f) noexcept {
     uint32_t bits = 0u;
     std::memcpy(&bits, &f, 4u);
     const uint32_t sign = (bits >> 16u) & 0x8000u;
-    const int32_t  exp  = static_cast<int32_t>((bits >> 23u) & 0xFFu) - 127;
+    const uint32_t exp  = (bits >> 23u) & 0xFFu;
     const uint32_t mant = bits & 0x007FFFFFu;
-    if (exp > 15) return static_cast<uint16_t>(sign | 0x7C00u);
-    if (exp < -14) {
-        if (exp < -24) return static_cast<uint16_t>(sign);
-        const uint32_t m = mant | 0x00800000u;
-        const uint32_t shift = static_cast<uint32_t>(-14 - exp + 13);
-        const uint32_t round_bit = 1u << (shift - 1u);
-        uint32_t sub = (m + round_bit) >> shift;
+    if (exp == 255u) {
+        return (mant != 0u) ? static_cast<uint16_t>(sign | 0x7E00u)
+                            : static_cast<uint16_t>(sign | 0x7C00u);
+    }
+    const int32_t unbiased = static_cast<int32_t>(exp) - 127;
+    if (unbiased > 15) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (unbiased < -24) return static_cast<uint16_t>(sign);
+    if (unbiased < -14) {
+        const uint32_t full  = mant | 0x00800000u;
+        const uint32_t shift = static_cast<uint32_t>(-14 - unbiased + 13);
+        const uint32_t half  = 1u << (shift - 1u);
+        const uint32_t rem   = full & ((1u << shift) - 1u);
+        uint32_t sub = full >> shift;
+        if (rem > half || (rem == half && (sub & 1u) != 0u)) ++sub;
         return static_cast<uint16_t>(sign | sub);
     }
-    const uint32_t h_exp  = static_cast<uint32_t>(exp + 15) << 10u;
-    const uint32_t h_mant = (mant + 0x00001000u) >> 13u;
-    return static_cast<uint16_t>(sign | (h_exp + h_mant));
+    uint32_t h_exp  = static_cast<uint32_t>(unbiased + 15) << 10u;
+    uint32_t h_mant = mant >> 13u;
+    const uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h_mant & 1u) != 0u)) {
+        ++h_mant;
+        if (h_mant == 0x0400u) {
+            h_mant = 0u;
+            h_exp += 0x0400u;
+            if (h_exp >= 0x7C00u) return static_cast<uint16_t>(sign | 0x7C00u);
+        }
+    }
+    return static_cast<uint16_t>(sign | h_exp | h_mant);
 }
 
 float fp16_to_f32_cpu(uint16_t h) noexcept {
@@ -83,6 +99,28 @@ double max_abs_diff(const std::vector<float>& a, const std::vector<float>& b) {
         m = std::max(m, std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i])));
     }
     return m;
+}
+
+double cosine_sim(const std::vector<float>& a, const std::vector<float>& b) {
+    const size_t n = std::min(a.size(), b.size());
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0u; i < n; ++i) {
+        const double x = static_cast<double>(a[i]);
+        const double y = static_cast<double>(b[i]);
+        dot += x * y;
+        na  += x * x;
+        nb  += y * y;
+    }
+    if (na <= 0.0 || nb <= 0.0) return 0.0;
+    return dot / (std::sqrt(na) * std::sqrt(nb));
+}
+
+float round_fp16_finite_cpu(double v) noexcept {
+    double c = v;
+    if (!(c >= -65504.0 && c <= 65504.0)) {
+        c = (c > 65504.0) ? 65504.0 : ((c < -65504.0) ? -65504.0 : 0.0);
+    }
+    return fp16_to_f32_cpu(f32_to_fp16_cpu(static_cast<float>(c)));
 }
 
 struct GpuOpsEnv {
@@ -966,6 +1004,23 @@ ORBIQ_TEST(CudaOps, GpuSamplerMathematicalEdgeCases) {
     }
 }
 
+void naive_deltanet_ref(
+    const std::vector<float>& qkv_in,
+    const std::vector<float>& z_in,
+    const std::vector<float>& a_in,
+    const std::vector<float>& b_in,
+    const std::vector<float>& conv_w,
+    const std::vector<float>& a_log,
+    const std::vector<float>& dt_bias,
+    const std::vector<float>& norm_w,
+    uint32_t T,
+    const DeltaNetConfig& cfg,
+    std::vector<float>& conv_state_io,
+    std::vector<float>& ssm_state_io,
+    std::vector<float>& out_ref,
+    int ssm_fp16_mode = 0
+);
+
 ORBIQ_TEST(CudaOps, DeltaNetChunkedAndBatchedAllSlotsVerified) {
     auto& e = env();
     DeltaNetConfig cfg{};
@@ -987,7 +1042,8 @@ ORBIQ_TEST(CudaOps, DeltaNetChunkedAndBatchedAllSlotsVerified) {
     std::vector<float> h_dt(cfg.n_v);
     std::vector<float> h_nw(cfg.head_dim);
     std::vector<float> h_cstate0(static_cast<size_t>(conv_dim) * 3u);
-    std::vector<float> h_sstate0(static_cast<size_t>(cfg.n_v) * cfg.head_dim * cfg.head_dim);
+    std::vector<uint16_t> h_sstate0_f16(static_cast<size_t>(cfg.n_v) * cfg.head_dim * cfg.head_dim);
+    std::vector<float> h_sstate0(h_sstate0_f16.size());
 
     for (size_t i = 0; i < h_qkv.size(); ++i)    h_qkv[i]    = det_f32(0x1001ULL, i, 0.8f);
     for (size_t i = 0; i < h_z.size(); ++i)      h_z[i]      = det_f32(0x1002ULL, i, 1.2f);
@@ -998,7 +1054,10 @@ ORBIQ_TEST(CudaOps, DeltaNetChunkedAndBatchedAllSlotsVerified) {
     for (size_t i = 0; i < h_dt.size(); ++i)     h_dt[i]     = det_f32(0x1007ULL, i, 0.3f) - 0.5f;
     for (size_t i = 0; i < h_nw.size(); ++i)     h_nw[i]     = 1.0f + det_f32(0x1008ULL, i, 0.2f);
     for (size_t i = 0; i < h_cstate0.size(); ++i) h_cstate0[i] = det_f32(0x1009ULL, i, 0.5f);
-    for (size_t i = 0; i < h_sstate0.size(); ++i) h_sstate0[i] = det_f32(0x100AULL, i, 0.08f);
+    for (size_t i = 0; i < h_sstate0_f16.size(); ++i) {
+        h_sstate0_f16[i] = f32_to_fp16_cpu(det_f32(0x100AULL, i, 0.08f));
+        h_sstate0[i]     = fp16_to_f32_cpu(h_sstate0_f16[i]);
+    }
 
     DeviceBuffer d_qkv, d_z, d_a, d_b, d_cw, d_alog, d_dt, d_nw;
     DeviceBuffer d_cs_seq, d_ss_seq, d_out_seq;
@@ -1013,12 +1072,12 @@ ORBIQ_TEST(CudaOps, DeltaNetChunkedAndBatchedAllSlotsVerified) {
     REQUIRE_EQ(d_dt.allocate(e.drv, h_dt.size() * 4u), ORBIQ_OK);         REQUIRE_EQ(d_dt.copy_from_host(h_dt.data(), d_dt.size()), ORBIQ_OK);
     REQUIRE_EQ(d_nw.allocate(e.drv, h_nw.size() * 4u), ORBIQ_OK);         REQUIRE_EQ(d_nw.copy_from_host(h_nw.data(), d_nw.size()), ORBIQ_OK);
 
-    REQUIRE_EQ(d_cs_seq.allocate(e.drv, h_cstate0.size() * 4u), ORBIQ_OK); REQUIRE_EQ(d_cs_seq.copy_from_host(h_cstate0.data(), d_cs_seq.size()), ORBIQ_OK);
-    REQUIRE_EQ(d_ss_seq.allocate(e.drv, h_sstate0.size() * 4u), ORBIQ_OK); REQUIRE_EQ(d_ss_seq.copy_from_host(h_sstate0.data(), d_ss_seq.size()), ORBIQ_OK);
+    REQUIRE_EQ(d_cs_seq.allocate(e.drv, h_cstate0.size() * 4u), ORBIQ_OK);      REQUIRE_EQ(d_cs_seq.copy_from_host(h_cstate0.data(), d_cs_seq.size()), ORBIQ_OK);
+    REQUIRE_EQ(d_ss_seq.allocate(e.drv, h_sstate0_f16.size() * 2u), ORBIQ_OK);  REQUIRE_EQ(d_ss_seq.copy_from_host(h_sstate0_f16.data(), d_ss_seq.size()), ORBIQ_OK);
     REQUIRE_EQ(d_out_seq.allocate(e.drv, static_cast<size_t>(T) * v_dim * 4u), ORBIQ_OK);
 
-    REQUIRE_EQ(d_cs_chk.allocate(e.drv, h_cstate0.size() * 4u), ORBIQ_OK); REQUIRE_EQ(d_cs_chk.copy_from_host(h_cstate0.data(), d_cs_chk.size()), ORBIQ_OK);
-    REQUIRE_EQ(d_ss_chk.allocate(e.drv, h_sstate0.size() * 4u), ORBIQ_OK); REQUIRE_EQ(d_ss_chk.copy_from_host(h_sstate0.data(), d_ss_chk.size()), ORBIQ_OK);
+    REQUIRE_EQ(d_cs_chk.allocate(e.drv, h_cstate0.size() * 4u), ORBIQ_OK);      REQUIRE_EQ(d_cs_chk.copy_from_host(h_cstate0.data(), d_cs_chk.size()), ORBIQ_OK);
+    REQUIRE_EQ(d_ss_chk.allocate(e.drv, h_sstate0_f16.size() * 2u), ORBIQ_OK);  REQUIRE_EQ(d_ss_chk.copy_from_host(h_sstate0_f16.data(), d_ss_chk.size()), ORBIQ_OK);
     REQUIRE_EQ(d_out_chk.allocate(e.drv, static_cast<size_t>(T) * v_dim * 4u), ORBIQ_OK);
 
     for (uint32_t t = 0; t < T; ++t) {
@@ -1039,18 +1098,45 @@ ORBIQ_TEST(CudaOps, DeltaNetChunkedAndBatchedAllSlotsVerified) {
     REQUIRE_EQ(e.drv.ctx_synchronize(), ORBIQ_OK);
 
     std::vector<float> out_seq(static_cast<size_t>(T) * v_dim), out_chk(out_seq.size());
-    std::vector<float> ss_seq(h_sstate0.size()), ss_chk(h_sstate0.size());
+    std::vector<uint16_t> ss_seq_u16(h_sstate0_f16.size()), ss_chk_u16(h_sstate0_f16.size());
+    std::vector<float> ss_seq(h_sstate0_f16.size()), ss_chk(h_sstate0_f16.size());
     std::vector<float> cs_seq(h_cstate0.size()), cs_chk(h_cstate0.size());
     REQUIRE_EQ(d_out_seq.copy_to_host(out_seq.data(), d_out_seq.size()), ORBIQ_OK);
     REQUIRE_EQ(d_out_chk.copy_to_host(out_chk.data(), d_out_chk.size()), ORBIQ_OK);
-    REQUIRE_EQ(d_ss_seq.copy_to_host(ss_seq.data(), d_ss_seq.size()), ORBIQ_OK);
-    REQUIRE_EQ(d_ss_chk.copy_to_host(ss_chk.data(), d_ss_chk.size()), ORBIQ_OK);
+    REQUIRE_EQ(d_ss_seq.copy_to_host(ss_seq_u16.data(), d_ss_seq.size()), ORBIQ_OK);
+    REQUIRE_EQ(d_ss_chk.copy_to_host(ss_chk_u16.data(), d_ss_chk.size()), ORBIQ_OK);
     REQUIRE_EQ(d_cs_seq.copy_to_host(cs_seq.data(), d_cs_seq.size()), ORBIQ_OK);
     REQUIRE_EQ(d_cs_chk.copy_to_host(cs_chk.data(), d_cs_chk.size()), ORBIQ_OK);
+    for (size_t i = 0; i < ss_seq_u16.size(); ++i) {
+        ss_seq[i] = fp16_to_f32_cpu(ss_seq_u16[i]);
+        ss_chk[i] = fp16_to_f32_cpu(ss_chk_u16[i]);
+    }
 
-    EXPECT_LE(max_abs_diff(out_chk, out_seq), 1e-4);
-    EXPECT_LE(max_abs_diff(ss_chk, ss_seq), 1e-4);
+    const double err_out_chk_seq = max_abs_diff(out_chk, out_seq);
+    const double err_ss_chk_seq  = max_abs_diff(ss_chk, ss_seq);
+    const double cos_out_chk_seq = cosine_sim(out_chk, out_seq);
+    const double cos_ss_chk_seq  = cosine_sim(ss_chk, ss_seq);
+    std::printf("[DeltaNet FP16 T=%u chk vs seq] out_cos=%.6f out_max=%.6f ss_cos=%.6f ss_max=%.6f\n",
+                T, cos_out_chk_seq, err_out_chk_seq, cos_ss_chk_seq, err_ss_chk_seq);
+    EXPECT_GE(cos_out_chk_seq, 0.9999);
+    EXPECT_GE(cos_ss_chk_seq, 0.9999);
+    EXPECT_LE(err_out_chk_seq, 5e-3);
+    EXPECT_LE(err_ss_chk_seq, 5e-3);
     EXPECT_LE(max_abs_diff(cs_chk, cs_seq), 1e-5);
+
+    // Non-zero initial state FP16-mode parity vs mode-matched CPU FP64 reference
+    {
+        std::vector<float> rc1 = h_cstate0, rs1 = h_sstate0, ro1;
+        std::vector<float> rc2 = h_cstate0, rs2 = h_sstate0, ro2;
+        naive_deltanet_ref(h_qkv, h_z, h_a, h_b, h_cw, h_alog, h_dt, h_nw, T, cfg, rc1, rs1, ro1, 1);
+        naive_deltanet_ref(h_qkv, h_z, h_a, h_b, h_cw, h_alog, h_dt, h_nw, T, cfg, rc2, rs2, ro2, 2);
+        EXPECT_GE(cosine_sim(out_seq, ro1), 0.9999);
+        EXPECT_GE(cosine_sim(out_chk, ro2), 0.9999);
+        EXPECT_LE(max_abs_diff(out_seq, ro1), 3e-3);
+        EXPECT_LE(max_abs_diff(ss_seq,  rs1), 1e-4);
+        EXPECT_LE(max_abs_diff(out_chk, ro2), 1e-3);
+        EXPECT_LE(max_abs_diff(ss_chk,  rs2), 1e-4);
+    }
 
     // Batched decode (B=3 with distinct initial states & non-contiguous slot_ids {2, 0, 1}):
     // Verify ALL 3 batch outputs AND ALL 3 updated conv_state & ssm_state slots!
@@ -1058,23 +1144,25 @@ ORBIQ_TEST(CudaOps, DeltaNetChunkedAndBatchedAllSlotsVerified) {
         const uint32_t B = 3u;
         const int32_t slots[3] = {2, 0, 1};
         std::vector<std::vector<float>> init_cs(B, std::vector<float>(h_cstate0.size()));
-        std::vector<std::vector<float>> init_ss(B, std::vector<float>(h_sstate0.size()));
+        std::vector<std::vector<uint16_t>> init_ss(B, std::vector<uint16_t>(h_sstate0_f16.size()));
         for (uint32_t s = 0; s < B; ++s) {
             for (size_t i = 0; i < h_cstate0.size(); ++i) init_cs[s][i] = det_f32(0x7000ULL + s, i, 0.5f);
-            for (size_t i = 0; i < h_sstate0.size(); ++i) init_ss[s][i] = det_f32(0x8000ULL + s, i, 0.08f);
+            for (size_t i = 0; i < h_sstate0_f16.size(); ++i) {
+                init_ss[s][i] = f32_to_fp16_cpu(det_f32(0x8000ULL + s, i, 0.08f));
+            }
         }
 
         DeviceBuffer d_slots, d_cs_b, d_ss_b, d_out_b;
         REQUIRE_EQ(d_slots.allocate(e.drv, sizeof(slots)), ORBIQ_OK);
         REQUIRE_EQ(d_slots.copy_from_host(slots, sizeof(slots)), ORBIQ_OK);
         REQUIRE_EQ(d_cs_b.allocate(e.drv, static_cast<size_t>(B) * h_cstate0.size() * 4u), ORBIQ_OK);
-        REQUIRE_EQ(d_ss_b.allocate(e.drv, static_cast<size_t>(B) * h_sstate0.size() * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_ss_b.allocate(e.drv, static_cast<size_t>(B) * h_sstate0_f16.size() * 2u), ORBIQ_OK);
         REQUIRE_EQ(d_out_b.allocate(e.drv, static_cast<size_t>(B) * v_dim * 4u), ORBIQ_OK);
         for (uint32_t s = 0; s < B; ++s) {
             REQUIRE_EQ(e.drv.memcpy_htod(d_cs_b.ptr() + static_cast<size_t>(s) * h_cstate0.size() * 4u,
                                          init_cs[s].data(), h_cstate0.size() * 4u), ORBIQ_OK);
-            REQUIRE_EQ(e.drv.memcpy_htod(d_ss_b.ptr() + static_cast<size_t>(s) * h_sstate0.size() * 4u,
-                                         init_ss[s].data(), h_sstate0.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(e.drv.memcpy_htod(d_ss_b.ptr() + static_cast<size_t>(s) * h_sstate0_f16.size() * 2u,
+                                         init_ss[s].data(), h_sstate0_f16.size() * 2u), ORBIQ_OK);
         }
 
         REQUIRE_EQ(e.ops.deltanet_step(d_qkv.ptr(), d_z.ptr(), d_a.ptr(), d_b.ptr(),
@@ -1084,7 +1172,7 @@ ORBIQ_TEST(CudaOps, DeltaNetChunkedAndBatchedAllSlotsVerified) {
 
         std::vector<float> out_b(static_cast<size_t>(B) * v_dim);
         std::vector<float> cs_b(static_cast<size_t>(B) * h_cstate0.size());
-        std::vector<float> ss_b(static_cast<size_t>(B) * h_sstate0.size());
+        std::vector<uint16_t> ss_b(static_cast<size_t>(B) * h_sstate0_f16.size());
         REQUIRE_EQ(d_out_b.copy_to_host(out_b.data(), d_out_b.size()), ORBIQ_OK);
         REQUIRE_EQ(d_cs_b.copy_to_host(cs_b.data(), d_cs_b.size()), ORBIQ_OK);
         REQUIRE_EQ(d_ss_b.copy_to_host(ss_b.data(), d_ss_b.size()), ORBIQ_OK);
@@ -1092,7 +1180,7 @@ ORBIQ_TEST(CudaOps, DeltaNetChunkedAndBatchedAllSlotsVerified) {
         // Compare every batch item b=0,1,2 against an independent single-step reference on its target slot `slots[b]`!
         DeviceBuffer d_cs_ref, d_ss_ref, d_out_ref;
         REQUIRE_EQ(d_cs_ref.allocate(e.drv, h_cstate0.size() * 4u), ORBIQ_OK);
-        REQUIRE_EQ(d_ss_ref.allocate(e.drv, h_sstate0.size() * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_ss_ref.allocate(e.drv, h_sstate0_f16.size() * 2u), ORBIQ_OK);
         REQUIRE_EQ(d_out_ref.allocate(e.drv, v_dim * 4u), ORBIQ_OK);
 
         for (uint32_t bi = 0; bi < B; ++bi) {
@@ -1108,20 +1196,21 @@ ORBIQ_TEST(CudaOps, DeltaNetChunkedAndBatchedAllSlotsVerified) {
                 d_ss_ref.ptr(), d_out_ref.ptr(), 1u, nullptr, cfg), ORBIQ_OK);
             REQUIRE_EQ(e.drv.ctx_synchronize(), ORBIQ_OK);
 
-            std::vector<float> ref_o(v_dim), ref_c(h_cstate0.size()), ref_s(h_sstate0.size());
+            std::vector<float> ref_o(v_dim), ref_c(h_cstate0.size());
+            std::vector<uint16_t> ref_s_u16(h_sstate0_f16.size());
             REQUIRE_EQ(d_out_ref.copy_to_host(ref_o.data(), d_out_ref.size()), ORBIQ_OK);
             REQUIRE_EQ(d_cs_ref.copy_to_host(ref_c.data(), d_cs_ref.size()), ORBIQ_OK);
-            REQUIRE_EQ(d_ss_ref.copy_to_host(ref_s.data(), d_ss_ref.size()), ORBIQ_OK);
+            REQUIRE_EQ(d_ss_ref.copy_to_host(ref_s_u16.data(), d_ss_ref.size()), ORBIQ_OK);
 
             std::vector<float> got_o(out_b.begin() + static_cast<size_t>(bi) * v_dim,
                                      out_b.begin() + static_cast<size_t>(bi + 1u) * v_dim);
             std::vector<float> got_c(cs_b.begin() + static_cast<size_t>(sl) * h_cstate0.size(),
                                      cs_b.begin() + static_cast<size_t>(sl + 1u) * h_cstate0.size());
-            std::vector<float> got_s(ss_b.begin() + static_cast<size_t>(sl) * h_sstate0.size(),
-                                     ss_b.begin() + static_cast<size_t>(sl + 1u) * h_sstate0.size());
             EXPECT_LE(max_abs_diff(got_o, ref_o), 1e-5);
             EXPECT_LE(max_abs_diff(got_c, ref_c), 1e-5);
-            EXPECT_LE(max_abs_diff(got_s, ref_s), 1e-5);
+            EXPECT_EQ(std::memcmp(
+                &ss_b[static_cast<size_t>(sl) * h_sstate0_f16.size()],
+                ref_s_u16.data(), h_sstate0_f16.size() * sizeof(uint16_t)), 0);
         }
     }
 }
@@ -1424,7 +1513,8 @@ void naive_deltanet_ref(
     const DeltaNetConfig& cfg,
     std::vector<float>& conv_state_io,
     std::vector<float>& ssm_state_io,
-    std::vector<float>& out_ref
+    std::vector<float>& out_ref,
+    int ssm_fp16_mode
 ) {
     const uint32_t nk = cfg.n_k, nv = cfg.n_v, D = cfg.head_dim;
     const uint32_t conv_dim = (2u * nk + nv) * D;
@@ -1478,7 +1568,9 @@ void naive_deltanet_ref(
                 double yj = 0.0;
                 for (uint32_t c = 0; c < D; ++c) {
                     const double val = alpha * S[static_cast<size_t>(c) * D + j] + delta * (kp[c] * inv_k);
-                    S[static_cast<size_t>(c) * D + j] = val;
+                    S[static_cast<size_t>(c) * D + j] = (ssm_fp16_mode == 1)
+                        ? static_cast<double>(round_fp16_finite_cpu(val))
+                        : val;
                     yj += val * (qp[c] * inv_q);
                 }
                 yv[j] = yj;
@@ -1491,6 +1583,11 @@ void naive_deltanet_ref(
                 const double zv = static_cast<double>(z_in[ooff + j]);
                 const double silu_z = zv / (1.0 + std::exp(-zv));
                 out_ref[ooff + j] = static_cast<float>(yv[j] * inv_rms * norm_w[j] * silu_z);
+            }
+        }
+        if (ssm_fp16_mode == 2 && (((t + 1u) % 64u) == 0u || (t + 1u) == T)) {
+            for (size_t i = 0; i < ss.size(); ++i) {
+                ss[i] = static_cast<double>(round_fp16_finite_cpu(ss[i]));
             }
         }
     }
@@ -1715,8 +1812,8 @@ ORBIQ_TEST(CudaOps, SplitKGqaAndDeltaNetEdgeLengthsZeroLeak) {
         REQUIRE_EQ(dnw.allocate(e.drv, hnw.size() * 4u), ORBIQ_OK);   REQUIRE_EQ(dnw.copy_from_host(hnw.data(), dnw.size()), ORBIQ_OK);
         REQUIRE_EQ(dcs1.allocate(e.drv, static_cast<size_t>(conv_dim) * 3u * 4u), ORBIQ_OK);
         REQUIRE_EQ(dcs2.allocate(e.drv, static_cast<size_t>(conv_dim) * 3u * 4u), ORBIQ_OK);
-        REQUIRE_EQ(dss1.allocate(e.drv, static_cast<size_t>(dcfg.n_v) * dcfg.head_dim * dcfg.head_dim * 4u), ORBIQ_OK);
-        REQUIRE_EQ(dss2.allocate(e.drv, static_cast<size_t>(dcfg.n_v) * dcfg.head_dim * dcfg.head_dim * 4u), ORBIQ_OK);
+        REQUIRE_EQ(dss1.allocate(e.drv, static_cast<size_t>(dcfg.n_v) * dcfg.head_dim * dcfg.head_dim * 2u), ORBIQ_OK);
+        REQUIRE_EQ(dss2.allocate(e.drv, static_cast<size_t>(dcfg.n_v) * dcfg.head_dim * dcfg.head_dim * 2u), ORBIQ_OK);
         REQUIRE_EQ(do1.allocate(e.drv, static_cast<size_t>(max_T) * v_dim * 4u), ORBIQ_OK);
         REQUIRE_EQ(do2.allocate(e.drv, static_cast<size_t>(max_T) * v_dim * 4u), ORBIQ_OK);
 
@@ -1739,27 +1836,62 @@ ORBIQ_TEST(CudaOps, SplitKGqaAndDeltaNetEdgeLengthsZeroLeak) {
             REQUIRE_EQ(e.drv.ctx_synchronize(), ORBIQ_OK);
 
             std::vector<float> o1(static_cast<size_t>(T) * v_dim), o2(static_cast<size_t>(T) * v_dim);
-            std::vector<float> s1(dcfg.n_v * dcfg.head_dim * dcfg.head_dim), s2(s1.size());
+            std::vector<uint16_t> s1_u16(dcfg.n_v * dcfg.head_dim * dcfg.head_dim), s2_u16(s1_u16.size());
+            std::vector<float> s1(s1_u16.size()), s2(s1_u16.size());
             std::vector<float> c1(static_cast<size_t>(conv_dim) * 3u), c2(c1.size());
             REQUIRE_EQ(e.drv.memcpy_dtoh(o1.data(), do1.ptr(), o1.size() * 4u), ORBIQ_OK);
             REQUIRE_EQ(e.drv.memcpy_dtoh(o2.data(), do2.ptr(), o2.size() * 4u), ORBIQ_OK);
-            REQUIRE_EQ(dss1.copy_to_host(s1.data(), s1.size() * 4u), ORBIQ_OK);
-            REQUIRE_EQ(dss2.copy_to_host(s2.data(), s2.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(dss1.copy_to_host(s1_u16.data(), s1_u16.size() * 2u), ORBIQ_OK);
+            REQUIRE_EQ(dss2.copy_to_host(s2_u16.data(), s2_u16.size() * 2u), ORBIQ_OK);
             REQUIRE_EQ(dcs1.copy_to_host(c1.data(), c1.size() * 4u), ORBIQ_OK);
             REQUIRE_EQ(dcs2.copy_to_host(c2.data(), c2.size() * 4u), ORBIQ_OK);
-            EXPECT_LE(max_abs_diff(o1, o2), 1e-4);
-            EXPECT_LE(max_abs_diff(s1, s2), 1e-4);
+            for (size_t i = 0; i < s1_u16.size(); ++i) {
+                s1[i] = fp16_to_f32_cpu(s1_u16[i]);
+                s2[i] = fp16_to_f32_cpu(s2_u16[i]);
+            }
+            EXPECT_GE(cosine_sim(o1, o2), 0.9999);
+            EXPECT_GE(cosine_sim(s1, s2), 0.9999);
+            EXPECT_LE(max_abs_diff(o1, o2), 5e-3);
+            EXPECT_LE(max_abs_diff(s1, s2), 5e-3);
             EXPECT_LE(max_abs_diff(c1, c2), 1e-5);
 
-            if (T == 17u || T == 65u) {
-                std::vector<float> ref_c(c1.size(), 0.0f), ref_s(s1.size(), 0.0f), ref_o;
-                naive_deltanet_ref(hqkv, hz, ha, hb, hcw, hal, hdt, hnw, T, dcfg, ref_c, ref_s, ref_o);
-                EXPECT_LE(max_abs_diff(o1, ref_o), 1e-4);
-                EXPECT_LE(max_abs_diff(o2, ref_o), 1e-4);
-                EXPECT_LE(max_abs_diff(s1, ref_s), 1e-4);
-                EXPECT_LE(max_abs_diff(s2, ref_s), 1e-4);
-                EXPECT_LE(max_abs_diff(c1, ref_c), 1e-5);
-                EXPECT_LE(max_abs_diff(c2, ref_c), 1e-5);
+            if (T == 17u || T == 65u || T == 128u) {
+                std::vector<float> ref_c0(c1.size(), 0.0f), ref_s0(s1.size(), 0.0f), ref_o0;
+                std::vector<float> ref_c1(c1.size(), 0.0f), ref_s1(s1.size(), 0.0f), ref_o1;
+                std::vector<float> ref_c2(c1.size(), 0.0f), ref_s2(s1.size(), 0.0f), ref_o2;
+                naive_deltanet_ref(hqkv, hz, ha, hb, hcw, hal, hdt, hnw, T, dcfg, ref_c0, ref_s0, ref_o0, 0);
+                naive_deltanet_ref(hqkv, hz, ha, hb, hcw, hal, hdt, hnw, T, dcfg, ref_c1, ref_s1, ref_o1, 1);
+                naive_deltanet_ref(hqkv, hz, ha, hb, hcw, hal, hdt, hnw, T, dcfg, ref_c2, ref_s2, ref_o2, 2);
+
+                // Exact parity vs mode-matched FP16-state FP64 reference
+                EXPECT_GE(cosine_sim(o1, ref_o1), 0.9999);
+                EXPECT_GE(cosine_sim(o2, ref_o2), 0.9999);
+                EXPECT_LE(max_abs_diff(o1, ref_o1), 1e-3);
+                EXPECT_LE(max_abs_diff(s1, ref_s1), 1e-4);
+                EXPECT_LE(max_abs_diff(o2, ref_o2), 1e-4);
+                EXPECT_LE(max_abs_diff(s2, ref_s2), 1e-4);
+                EXPECT_LE(max_abs_diff(c1, ref_c0), 1e-5);
+                EXPECT_LE(max_abs_diff(c2, ref_c0), 1e-5);
+
+                // Tight parity vs unquantized pure FP64 reference
+                const double cos_o1 = cosine_sim(o1, ref_o0);
+                const double cos_o2 = cosine_sim(o2, ref_o0);
+                const double cos_s1 = cosine_sim(s1, ref_s0);
+                const double cos_s2 = cosine_sim(s2, ref_s0);
+                const double max_o1 = max_abs_diff(o1, ref_o0);
+                const double max_o2 = max_abs_diff(o2, ref_o0);
+                const double max_s1 = max_abs_diff(s1, ref_s0);
+                const double max_s2 = max_abs_diff(s2, ref_s0);
+                std::printf("[DeltaNet FP16 T=%u vs FP64] o1_cos=%.6f o1_max=%.6f o2_cos=%.6f o2_max=%.6f s1_max=%.6f s2_max=%.6f\n",
+                            T, cos_o1, max_o1, cos_o2, max_o2, max_s1, max_s2);
+                EXPECT_GE(cos_o1, 0.9999);
+                EXPECT_GE(cos_o2, 0.9999);
+                EXPECT_GE(cos_s1, 0.9999);
+                EXPECT_GE(cos_s2, 0.9999);
+                EXPECT_LE(max_o1, 5e-3);
+                EXPECT_LE(max_o2, 5e-3);
+                EXPECT_LE(max_s1, 5e-3);
+                EXPECT_LE(max_s2, 5e-3);
             }
         }
     }
@@ -2007,9 +2139,9 @@ ORBIQ_TEST(CudaOps, SparseSlotIdsAndDummyLaneMaskingParity) {
             for (uint32_t d = 0; d < dcfg.head_dim; ++d) h_norm_w[d] = 0.9f + det_f32(8800ULL, d, 0.1f);
 
             std::vector<float> h_conv_init(static_cast<size_t>(kMaxSlots) * conv_slot_elems);
-            std::vector<float> h_ssm_init(static_cast<size_t>(kMaxSlots) * ssm_slot_elems);
+            std::vector<uint16_t> h_ssm_init(static_cast<size_t>(kMaxSlots) * ssm_slot_elems);
             for (size_t i = 0; i < h_conv_init.size(); ++i) h_conv_init[i] = det_f32(8900ULL, i, 0.2f);
-            for (size_t i = 0; i < h_ssm_init.size(); ++i) h_ssm_init[i] = det_f32(9000ULL, i, 0.2f);
+            for (size_t i = 0; i < h_ssm_init.size(); ++i) h_ssm_init[i] = f32_to_fp16_cpu(det_f32(9000ULL, i, 0.2f));
 
             DeviceBuffer g_qkv, g_z, g_a, g_bin, g_cw, g_A, g_dt, g_nw;
             DeviceBuffer g_conv_b, g_ssm_b, g_out_b;
@@ -2024,13 +2156,13 @@ ORBIQ_TEST(CudaOps, SparseSlotIdsAndDummyLaneMaskingParity) {
             REQUIRE_EQ(g_dt.allocate(e.drv, h_dt_bias.size() * sizeof(float)), ORBIQ_OK);
             REQUIRE_EQ(g_nw.allocate(e.drv, h_norm_w.size() * sizeof(float)), ORBIQ_OK);
             REQUIRE_EQ(g_conv_b.allocate(e.drv, h_conv_init.size() * sizeof(float)), ORBIQ_OK);
-            REQUIRE_EQ(g_ssm_b.allocate(e.drv, h_ssm_init.size() * sizeof(float)), ORBIQ_OK);
+            REQUIRE_EQ(g_ssm_b.allocate(e.drv, h_ssm_init.size() * sizeof(uint16_t)), ORBIQ_OK);
             REQUIRE_EQ(g_out_b.allocate(e.drv, static_cast<size_t>(kB) * v_dim * sizeof(float)), ORBIQ_OK);
             REQUIRE_EQ(g_conv_r2.allocate(e.drv, conv_slot_elems * sizeof(float)), ORBIQ_OK);
-            REQUIRE_EQ(g_ssm_r2.allocate(e.drv, ssm_slot_elems * sizeof(float)), ORBIQ_OK);
+            REQUIRE_EQ(g_ssm_r2.allocate(e.drv, ssm_slot_elems * sizeof(uint16_t)), ORBIQ_OK);
             REQUIRE_EQ(g_out_r2.allocate(e.drv, static_cast<size_t>(v_dim) * sizeof(float)), ORBIQ_OK);
             REQUIRE_EQ(g_conv_r0.allocate(e.drv, conv_slot_elems * sizeof(float)), ORBIQ_OK);
-            REQUIRE_EQ(g_ssm_r0.allocate(e.drv, ssm_slot_elems * sizeof(float)), ORBIQ_OK);
+            REQUIRE_EQ(g_ssm_r0.allocate(e.drv, ssm_slot_elems * sizeof(uint16_t)), ORBIQ_OK);
             REQUIRE_EQ(g_out_r0.allocate(e.drv, static_cast<size_t>(v_dim) * sizeof(float)), ORBIQ_OK);
 
             REQUIRE_EQ(g_qkv.copy_from_host(h_qkv.data(), g_qkv.size()), ORBIQ_OK);
@@ -2046,9 +2178,9 @@ ORBIQ_TEST(CudaOps, SparseSlotIdsAndDummyLaneMaskingParity) {
             REQUIRE_EQ(e.drv.memset_d32(g_out_b.ptr(), 0x3F800000u, kB * v_dim), ORBIQ_OK);
 
             REQUIRE_EQ(g_conv_r2.copy_from_host(&h_conv_init[2 * conv_slot_elems], conv_slot_elems * sizeof(float)), ORBIQ_OK);
-            REQUIRE_EQ(g_ssm_r2.copy_from_host(&h_ssm_init[2 * ssm_slot_elems], ssm_slot_elems * sizeof(float)), ORBIQ_OK);
+            REQUIRE_EQ(g_ssm_r2.copy_from_host(&h_ssm_init[2 * ssm_slot_elems], ssm_slot_elems * sizeof(uint16_t)), ORBIQ_OK);
             REQUIRE_EQ(g_conv_r0.copy_from_host(&h_conv_init[0 * conv_slot_elems], conv_slot_elems * sizeof(float)), ORBIQ_OK);
-            REQUIRE_EQ(g_ssm_r0.copy_from_host(&h_ssm_init[0 * ssm_slot_elems], ssm_slot_elems * sizeof(float)), ORBIQ_OK);
+            REQUIRE_EQ(g_ssm_r0.copy_from_host(&h_ssm_init[0 * ssm_slot_elems], ssm_slot_elems * sizeof(uint16_t)), ORBIQ_OK);
 
             REQUIRE_EQ(e.ops.deltanet_step(
                 g_qkv.ptr(), g_z.ptr(), g_a.ptr(), g_bin.ptr(), g_cw.ptr(), g_conv_b.ptr(),
@@ -2069,7 +2201,7 @@ ORBIQ_TEST(CudaOps, SparseSlotIdsAndDummyLaneMaskingParity) {
 
             std::vector<float> h_out_b(kB * v_dim), h_out_r2(v_dim), h_out_r0(v_dim);
             std::vector<float> h_conv_b(h_conv_init.size()), h_conv_r2(conv_slot_elems), h_conv_r0(conv_slot_elems);
-            std::vector<float> h_ssm_b(h_ssm_init.size()), h_ssm_r2(ssm_slot_elems), h_ssm_r0(ssm_slot_elems);
+            std::vector<uint16_t> h_ssm_b(h_ssm_init.size()), h_ssm_r2(ssm_slot_elems), h_ssm_r0(ssm_slot_elems);
             REQUIRE_EQ(g_out_b.copy_to_host(h_out_b.data(), g_out_b.size()), ORBIQ_OK);
             REQUIRE_EQ(g_out_r2.copy_to_host(h_out_r2.data(), g_out_r2.size()), ORBIQ_OK);
             REQUIRE_EQ(g_out_r0.copy_to_host(h_out_r0.data(), g_out_r0.size()), ORBIQ_OK);
@@ -2092,10 +2224,10 @@ ORBIQ_TEST(CudaOps, SparseSlotIdsAndDummyLaneMaskingParity) {
             EXPECT_EQ(std::memcmp(&h_conv_b[0 * conv_slot_elems], h_conv_r0.data(), conv_slot_elems * sizeof(float)), 0);
             EXPECT_EQ(std::memcmp(&h_conv_b[1 * conv_slot_elems], &h_conv_init[1 * conv_slot_elems], conv_slot_elems * sizeof(float)), 0);
             EXPECT_EQ(std::memcmp(&h_conv_b[3 * conv_slot_elems], &h_conv_init[3 * conv_slot_elems], conv_slot_elems * sizeof(float)), 0);
-            EXPECT_EQ(std::memcmp(&h_ssm_b[2 * ssm_slot_elems], h_ssm_r2.data(), ssm_slot_elems * sizeof(float)), 0);
-            EXPECT_EQ(std::memcmp(&h_ssm_b[0 * ssm_slot_elems], h_ssm_r0.data(), ssm_slot_elems * sizeof(float)), 0);
-            EXPECT_EQ(std::memcmp(&h_ssm_b[1 * ssm_slot_elems], &h_ssm_init[1 * ssm_slot_elems], ssm_slot_elems * sizeof(float)), 0);
-            EXPECT_EQ(std::memcmp(&h_ssm_b[3 * ssm_slot_elems], &h_ssm_init[3 * ssm_slot_elems], ssm_slot_elems * sizeof(float)), 0);
+            EXPECT_EQ(std::memcmp(&h_ssm_b[2 * ssm_slot_elems], h_ssm_r2.data(), ssm_slot_elems * sizeof(uint16_t)), 0);
+            EXPECT_EQ(std::memcmp(&h_ssm_b[0 * ssm_slot_elems], h_ssm_r0.data(), ssm_slot_elems * sizeof(uint16_t)), 0);
+            EXPECT_EQ(std::memcmp(&h_ssm_b[1 * ssm_slot_elems], &h_ssm_init[1 * ssm_slot_elems], ssm_slot_elems * sizeof(uint16_t)), 0);
+            EXPECT_EQ(std::memcmp(&h_ssm_b[3 * ssm_slot_elems], &h_ssm_init[3 * ssm_slot_elems], ssm_slot_elems * sizeof(uint16_t)), 0);
         }
 
         // ------------------------------------------------------------------
@@ -2336,6 +2468,105 @@ ORBIQ_TEST(CudaOps, SparseSlotIdsAndDummyLaneMaskingParity) {
             EXPECT_EQ(std::memcmp(&h_masked[3 * 2u * kH], &h_sem_false[3 * 2u * kH], row_bytes), 0);
             // Sanity: confirm code=0 row in sem_true differed from masked
             EXPECT_NE(std::memcmp(&h_masked[1 * 2u * kH], &h_sem_true[1 * 2u * kH], row_bytes), 0);
+        }
+    }
+
+    EXPECT_EQ(e.drv.live_alloc_bytes(), base_live);
+}
+
+ORBIQ_TEST(CudaOps, DeltaNetFp16StateSnapshotRoundtripAndClamp) {
+    auto& e = env();
+    const uint64_t base_live = e.drv.live_alloc_bytes();
+
+    {
+        DeltaNetConfig dcfg{};
+        dcfg.n_k = 2u;
+        dcfg.n_v = 4u;
+        dcfg.head_dim = 32u;
+        dcfg.eps = 1e-6f;
+
+        const uint32_t T_pf = 18u;
+        const uint32_t conv_dim = (2u * dcfg.n_k + dcfg.n_v) * dcfg.head_dim;
+        const uint32_t v_dim = dcfg.n_v * dcfg.head_dim;
+        const size_t conv_bytes = static_cast<size_t>(conv_dim) * 3u * sizeof(float);
+        const size_t ssm_bytes = static_cast<size_t>(dcfg.n_v) * dcfg.head_dim * dcfg.head_dim * sizeof(uint16_t);
+
+        std::vector<float> h_qkv(static_cast<size_t>(T_pf + 1u) * conv_dim);
+        std::vector<float> h_z(static_cast<size_t>(T_pf + 1u) * v_dim);
+        std::vector<float> h_a(static_cast<size_t>(T_pf + 1u) * dcfg.n_v);
+        std::vector<float> h_b(static_cast<size_t>(T_pf + 1u) * dcfg.n_v);
+        std::vector<float> h_cw(static_cast<size_t>(conv_dim) * 4u);
+        std::vector<float> h_al(dcfg.n_v), h_dt(dcfg.n_v), h_nw(dcfg.head_dim);
+        for (size_t i = 0; i < h_qkv.size(); ++i) h_qkv[i] = det_f32(0x9501ULL, i, 0.6f);
+        for (size_t i = 0; i < h_z.size(); ++i)   h_z[i]   = det_f32(0x9502ULL, i, 0.8f);
+        for (size_t i = 0; i < h_a.size(); ++i)   h_a[i]   = det_f32(0x9503ULL, i, 0.6f) - 0.8f;
+        for (size_t i = 0; i < h_b.size(); ++i)   h_b[i]   = det_f32(0x9504ULL, i, 1.0f);
+        for (size_t i = 0; i < h_cw.size(); ++i)  h_cw[i]  = det_f32(0x9505ULL, i, 0.3f);
+        for (size_t i = 0; i < h_al.size(); ++i)  h_al[i]  = det_f32(0x9506ULL, i, 0.3f) - 0.7f;
+        for (size_t i = 0; i < h_dt.size(); ++i)  h_dt[i]  = det_f32(0x9507ULL, i, 0.2f) - 0.3f;
+        for (size_t i = 0; i < h_nw.size(); ++i)  h_nw[i]  = 1.0f + det_f32(0x9508ULL, i, 0.1f);
+
+        DeviceBuffer d_qkv, d_z, d_a, d_b, d_cw, d_al, d_dt, d_nw;
+        DeviceBuffer d_cs0, d_ss0, d_cs1, d_ss1, d_out_pf, d_out0, d_out1;
+        REQUIRE_EQ(d_qkv.allocate(e.drv, h_qkv.size() * 4u), ORBIQ_OK); REQUIRE_EQ(d_qkv.copy_from_host(h_qkv.data(), d_qkv.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_z.allocate(e.drv, h_z.size() * 4u), ORBIQ_OK);     REQUIRE_EQ(d_z.copy_from_host(h_z.data(), d_z.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_a.allocate(e.drv, h_a.size() * 4u), ORBIQ_OK);     REQUIRE_EQ(d_a.copy_from_host(h_a.data(), d_a.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_b.allocate(e.drv, h_b.size() * 4u), ORBIQ_OK);     REQUIRE_EQ(d_b.copy_from_host(h_b.data(), d_b.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_cw.allocate(e.drv, h_cw.size() * 4u), ORBIQ_OK);   REQUIRE_EQ(d_cw.copy_from_host(h_cw.data(), d_cw.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_al.allocate(e.drv, h_al.size() * 4u), ORBIQ_OK);   REQUIRE_EQ(d_al.copy_from_host(h_al.data(), d_al.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_dt.allocate(e.drv, h_dt.size() * 4u), ORBIQ_OK);   REQUIRE_EQ(d_dt.copy_from_host(h_dt.data(), d_dt.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_nw.allocate(e.drv, h_nw.size() * 4u), ORBIQ_OK);   REQUIRE_EQ(d_nw.copy_from_host(h_nw.data(), d_nw.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_cs0.allocate(e.drv, conv_bytes), ORBIQ_OK); d_cs0.zero();
+        REQUIRE_EQ(d_ss0.allocate(e.drv, ssm_bytes), ORBIQ_OK);  d_ss0.zero();
+        REQUIRE_EQ(d_cs1.allocate(e.drv, conv_bytes), ORBIQ_OK); d_cs1.zero();
+        REQUIRE_EQ(d_ss1.allocate(e.drv, ssm_bytes), ORBIQ_OK);  d_ss1.zero();
+        REQUIRE_EQ(d_out_pf.allocate(e.drv, static_cast<size_t>(T_pf) * v_dim * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_out0.allocate(e.drv, static_cast<size_t>(v_dim) * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_out1.allocate(e.drv, static_cast<size_t>(v_dim) * 4u), ORBIQ_OK);
+
+        REQUIRE_EQ(e.ops.deltanet_prefill_chunked(
+            d_qkv.ptr(), d_z.ptr(), d_a.ptr(), d_b.ptr(),
+            d_cw.ptr(), d_cs0.ptr(), d_al.ptr(), d_dt.ptr(), d_nw.ptr(),
+            d_ss0.ptr(), d_out_pf.ptr(), T_pf, nullptr, dcfg), ORBIQ_OK);
+        REQUIRE_EQ(e.drv.ctx_synchronize(), ORBIQ_OK);
+
+        // Capture FP16 ssm_state + FP32 conv_state snapshot to host and restore into slot 1
+        std::vector<uint8_t> snap_conv(conv_bytes), snap_ssm(ssm_bytes);
+        REQUIRE_EQ(d_cs0.copy_to_host(snap_conv.data(), conv_bytes), ORBIQ_OK);
+        REQUIRE_EQ(d_ss0.copy_to_host(snap_ssm.data(), ssm_bytes), ORBIQ_OK);
+        REQUIRE_EQ(d_cs1.copy_from_host(snap_conv.data(), conv_bytes), ORBIQ_OK);
+        REQUIRE_EQ(d_ss1.copy_from_host(snap_ssm.data(), ssm_bytes), ORBIQ_OK);
+
+        const size_t qkv_off = static_cast<size_t>(T_pf) * conv_dim * 4u;
+        const size_t z_off   = static_cast<size_t>(T_pf) * v_dim * 4u;
+        const size_t ab_off  = static_cast<size_t>(T_pf) * dcfg.n_v * 4u;
+        REQUIRE_EQ(e.ops.deltanet_step(
+            d_qkv.ptr() + qkv_off, d_z.ptr() + z_off, d_a.ptr() + ab_off, d_b.ptr() + ab_off,
+            d_cw.ptr(), d_cs0.ptr(), d_al.ptr(), d_dt.ptr(), d_nw.ptr(),
+            d_ss0.ptr(), d_out0.ptr(), 1u, nullptr, dcfg), ORBIQ_OK);
+        REQUIRE_EQ(e.ops.deltanet_step(
+            d_qkv.ptr() + qkv_off, d_z.ptr() + z_off, d_a.ptr() + ab_off, d_b.ptr() + ab_off,
+            d_cw.ptr(), d_cs1.ptr(), d_al.ptr(), d_dt.ptr(), d_nw.ptr(),
+            d_ss1.ptr(), d_out1.ptr(), 1u, nullptr, dcfg), ORBIQ_OK);
+        REQUIRE_EQ(e.drv.ctx_synchronize(), ORBIQ_OK);
+
+        std::vector<float> o0(v_dim), o1(v_dim);
+        REQUIRE_EQ(d_out0.copy_to_host(o0.data(), o0.size() * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_out1.copy_to_host(o1.data(), o1.size() * 4u), ORBIQ_OK);
+        EXPECT_EQ(std::memcmp(o0.data(), o1.data(), o0.size() * sizeof(float)), 0);
+
+        // Verify extreme-magnitude input clamps FP16 ssm_state to finite [-65504, 65504] with zero Inf/NaN
+        std::vector<float> huge_qkv(conv_dim, 1e6f);
+        REQUIRE_EQ(e.drv.memcpy_htod(d_qkv.ptr(), huge_qkv.data(), conv_dim * 4u), ORBIQ_OK);
+        REQUIRE_EQ(e.ops.deltanet_step(
+            d_qkv.ptr(), d_z.ptr(), d_a.ptr(), d_b.ptr(),
+            d_cw.ptr(), d_cs0.ptr(), d_al.ptr(), d_dt.ptr(), d_nw.ptr(),
+            d_ss0.ptr(), d_out0.ptr(), 1u, nullptr, dcfg), ORBIQ_OK);
+        REQUIRE_EQ(e.drv.ctx_synchronize(), ORBIQ_OK);
+        std::vector<uint16_t> ssm_u16(ssm_bytes / 2u);
+        REQUIRE_EQ(d_ss0.copy_to_host(ssm_u16.data(), ssm_bytes), ORBIQ_OK);
+        for (uint16_t h : ssm_u16) {
+            EXPECT_TRUE(std::isfinite(fp16_to_f32_cpu(h)));
         }
     }
 

@@ -139,8 +139,8 @@ ORBIQ_TEST(DacGpu, ZeroLocalSpillAndCodecPipeline) {
     PtxKernelRegistry reg;
     REQUIRE_EQ(reg.load_all(drv, /*enforce_zero_local=*/true, &err), ORBIQ_OK);
 
-    // Audit all 28 DAC kernels for loc == 0 B
-    static constexpr const char* kDacKernels[28] = {
+    // Audit all 34 DAC kernels (FP16 + INT8) for loc == 0 B
+    static constexpr const char* kDacKernels[34] = {
         "orbiq_dac_rvq_lookup_f32",
         "orbiq_dac_rmsnorm_f32",
         "orbiq_dac_rope_kv_cache_f32",
@@ -155,9 +155,15 @@ ORBIQ_TEST(DacGpu, ZeroLocalSpillAndCodecPipeline) {
         "orbiq_dac_gemm_bm16_bn64",
         "orbiq_dac_gemm_bm64_bn64",
         "orbiq_dac_gemm_bm64_bn32",
+        "orbiq_dac_gemm_i8_bm16_bn64",
+        "orbiq_dac_gemm_i8_bm64_bn64",
+        "orbiq_dac_gemm_i8_bm64_bn32",
         "orbiq_dac_conv1d_k7_bm16_bn64",
         "orbiq_dac_conv1d_k7_bm64_bn64",
         "orbiq_dac_conv1d_k7_bm64_bn32",
+        "orbiq_dac_conv1d_k7_i8_bm16_bn64",
+        "orbiq_dac_conv1d_k7_i8_bm64_bn64",
+        "orbiq_dac_conv1d_k7_i8_bm64_bn32",
         "orbiq_dac_final_conv96_tanh_f32",
         "orbiq_enc_repack_oik_to_oki_f16",
         "orbiq_enc_pad_copy_1ch_f32",
@@ -188,12 +194,21 @@ ORBIQ_TEST(DacGpu, ZeroLocalSpillAndCodecPipeline) {
 
     CausalDacCodec codec;
     REQUIRE_EQ(codec.init(zip, drv, reg, 64u, &err), ORBIQ_OK);
-    EXPECT_LT(codec.resident_vram_bytes(), 550ULL * 1024ULL * 1024ULL);
-
     auto state_ptr = codec.create_stream_state(&err);
     REQUIRE_TRUE(state_ptr != nullptr);
     EXPECT_GE(state_ptr->vram_bytes(), 15ULL * 1024ULL * 1024ULL);
     EXPECT_LE(state_ptr->vram_bytes(), 19ULL * 1024ULL * 1024ULL);
+
+    // Phase 3 VRAM lock: INT8 DAC weights + 16-frame work slab + stream state <= 310 MiB
+    const uint64_t total_dac_vram = codec.resident_vram_bytes() + state_ptr->vram_bytes();
+    std::printf("[DAC INT8 VRAM] weights=%.2f MiB resident=%.2f MiB stream_state=%.2f MiB total=%.2f MiB\n",
+                static_cast<double>(codec.decoder().weight_vram_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(codec.resident_vram_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(state_ptr->vram_bytes()) / (1024.0 * 1024.0),
+                static_cast<double>(total_dac_vram) / (1024.0 * 1024.0));
+    EXPECT_LE(codec.decoder().weight_vram_bytes(), 185ULL * 1024ULL * 1024ULL);
+    EXPECT_LE(codec.resident_vram_bytes(), 250ULL * 1024ULL * 1024ULL);
+    EXPECT_LE(total_dac_vram, 310ULL * 1024ULL * 1024ULL);
 
     // Moved-from RAII check on DacStreamState
     {
@@ -401,17 +416,46 @@ ORBIQ_TEST(DacGpu, ZeroLocalSpillAndCodecPipeline) {
             u_off += cf;
         }
 
+        // Multi-chunk (> 16 frames) single decode_chunk_async call must internally loop in <= 16-frame
+        // causal slices and match offline & 16-frame streaming identically.
+        EXPECT_EQ(state_ptr->frame_pos(), T_frames);
+        if (T_frames > 16u) {
+            const uint32_t multi_n = std::min<uint32_t>(T_frames, 37u);
+            const size_t   multi_samp = static_cast<size_t>(multi_n) * DacDecoder::kHopLength;
+            state_ptr->reset(dac_stream.handle());
+            DeviceBuffer d_mc_codes, d_mc_pcm;
+            REQUIRE_EQ(d_mc_codes.allocate(drv, static_cast<size_t>(multi_n) * 10u * sizeof(int32_t)), ORBIQ_OK);
+            REQUIRE_EQ(d_mc_pcm.allocate(drv, multi_samp * sizeof(float)), ORBIQ_OK);
+            REQUIRE_EQ(d_mc_codes.copy_from_host_async(
+                           codes_tx10.data(), static_cast<size_t>(multi_n) * 10u * sizeof(int32_t),
+                           dac_stream.handle()),
+                       ORBIQ_OK);
+            REQUIRE_EQ(codec.decode_chunk_async(
+                           d_mc_codes.ptr(), multi_n, state_ptr.get(),
+                           d_mc_pcm.ptr(), dac_stream.handle(), &err),
+                       ORBIQ_OK);
+            std::vector<float> pcm_multi_async(multi_samp, 0.0f);
+            REQUIRE_EQ(d_mc_pcm.copy_to_host_async(
+                           pcm_multi_async.data(), multi_samp * sizeof(float), dac_stream.handle()),
+                       ORBIQ_OK);
+            REQUIRE_EQ(dac_stream.synchronize(), ORBIQ_OK);
+            EXPECT_EQ(state_ptr->frame_pos(), multi_n);
+            EXPECT_LE(max_abs_diff(pcm_multi_async.data(), pcm_offline.data(), multi_samp), 1e-4);
+        }
+
+        const double dec_cos = cosine_sim(pcm_offline.data(), pcm_ref.data(), n_samp);
+        const double dec_max = max_abs_diff(pcm_offline.data(), pcm_ref.data(), n_samp);
+        std::printf("[DAC INT8 golden] frames=%u cos=%.6f max_abs=%.6f\n", T_frames, dec_cos, dec_max);
         EXPECT_LE(max_abs_diff(pcm_stream_16.data(), pcm_offline.data(), n_samp), 1e-4);
         EXPECT_LE(max_abs_diff(pcm_stream_uneven.data(), pcm_offline.data(), n_samp), 1e-4);
-        EXPECT_EQ(state_ptr->frame_pos(), T_frames);
-        EXPECT_LE(max_abs_diff(pcm_offline.data(), pcm_ref.data(), n_samp), max_abs_tol);
-        EXPECT_GE(cosine_sim(pcm_offline.data(), pcm_ref.data(), n_samp), 0.9999);
+        EXPECT_LE(dec_max, max_abs_tol);
+        EXPECT_GE(dec_cos, 0.9990);
     };
 
     if (!dec_golden_path.empty()) {
         PyTorchDacGolden golden;
         REQUIRE_TRUE(load_pytorch_dac_golden(dec_golden_path, golden));
-        verify_decoder_streaming_and_golden(golden.codes_tx10, golden.T_frames, golden.pcm_ref, 1e-3);
+        verify_decoder_streaming_and_golden(golden.codes_tx10, golden.T_frames, golden.pcm_ref, 5e-2);
     }
 
     if (!enc_golden_path.empty()) {
@@ -419,7 +463,7 @@ ORBIQ_TEST(DacGpu, ZeroLocalSpillAndCodecPipeline) {
         REQUIRE_TRUE(load_pytorch_dac_enc_golden(enc_golden_path, enc_golden));
         // Also verify DacDecoder causal streaming + PyTorch FP32 parity on enc_golden.codes_tx10 -> rec_pcm
         if (dec_golden_path.empty()) {
-            verify_decoder_streaming_and_golden(enc_golden.codes_tx10, enc_golden.T_frames, enc_golden.rec_pcm, 3e-3);
+            verify_decoder_streaming_and_golden(enc_golden.codes_tx10, enc_golden.T_frames, enc_golden.rec_pcm, 5e-2);
         }
 
         std::vector<int32_t> enc_codes;

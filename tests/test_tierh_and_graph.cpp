@@ -539,11 +539,18 @@ ORBIQ_TEST(TierHAndGraph, KvGdnPoolSnapshotHardeningAndScheduler) {
                        pool.gdn_conv_slot(0u, 0u), conv_pat.data(),
                        conv_pat.size() * sizeof(float), stream.handle()),
                    ORBIQ_OK);
+        std::vector<uint16_t> ssm_pat(4u * 64u * 64u);
+        for (size_t i = 0u; i < ssm_pat.size(); ++i) ssm_pat[i] = static_cast<uint16_t>(0x3C00u + (i & 0xFFu));
+        REQUIRE_EQ(driver.memcpy_htod_async(
+                       pool.gdn_ssm_slot(0u, 0u), ssm_pat.data(),
+                       ssm_pat.size() * sizeof(uint16_t), stream.handle()),
+                   ORBIQ_OK);
 
         SlotStateSnapshot snap;
         REQUIRE_EQ(pool.capture_slot_snapshot(0u, 24u, snap, stream.handle(), &err), ORBIQ_OK);
         EXPECT_EQ(snap.valid_tokens, 24u);
         EXPECT_EQ(snap.num_pages_saved, 2u);
+        EXPECT_EQ(snap.gdn_ssm_raw.size(), static_cast<size_t>(pcfg.num_deltanet_layers) * ssm_pat.size() * sizeof(uint16_t));
 
         // Regression: mismatched snapshot dims (page_size/num_kv_heads/kv_head_dim) & oversized num_pages_saved rejected!
         {
@@ -571,15 +578,22 @@ ORBIQ_TEST(TierHAndGraph, KvGdnPoolSnapshotHardeningAndScheduler) {
             SlotStateSnapshot tmp_snap = snap;
             REQUIRE_EQ(pool.restore_slot_snapshot(1u, tmp_snap, stream.handle(), &err), ORBIQ_OK);
             std::fill(tmp_snap.gdn_conv_raw.begin(), tmp_snap.gdn_conv_raw.end(), uint8_t{0xFFu});
+            std::fill(tmp_snap.gdn_ssm_raw.begin(), tmp_snap.gdn_ssm_raw.end(), uint8_t{0xFFu});
             std::fill(tmp_snap.kv_pages_raw.begin(), tmp_snap.kv_pages_raw.end(), uint8_t{0xFFu});
         }
         std::vector<float> conv_got(conv_pat.size(), 0.0f);
+        std::vector<uint16_t> ssm_got(ssm_pat.size(), 0u);
         REQUIRE_EQ(driver.memcpy_dtoh_async(
                        conv_got.data(), pool.gdn_conv_slot(0u, 1u),
                        conv_got.size() * sizeof(float), stream.handle()),
                    ORBIQ_OK);
+        REQUIRE_EQ(driver.memcpy_dtoh_async(
+                       ssm_got.data(), pool.gdn_ssm_slot(0u, 1u),
+                       ssm_got.size() * sizeof(uint16_t), stream.handle()),
+                   ORBIQ_OK);
         REQUIRE_EQ(stream.synchronize(), ORBIQ_OK);
         EXPECT_EQ(conv_got, conv_pat);
+        EXPECT_EQ(ssm_got, ssm_pat);
 
         REQUIRE_EQ(pool.reset_slot(0u, stream.handle()), ORBIQ_OK);
         REQUIRE_EQ(pool.reset_slot(1u, stream.handle()), ORBIQ_OK);
@@ -1159,7 +1173,7 @@ ORBIQ_TEST(TierHAndGraph, MultiBucketCudaGraphRingAndSparseSampleReplay) {
         const uint32_t qkv_dim = (2u * dcfg.n_k + dcfg.n_v) * dcfg.head_dim;
         const uint32_t v_dim = dcfg.n_v * dcfg.head_dim;
         const size_t conv_bytes = static_cast<size_t>(kMaxSlots) * 3u * qkv_dim * sizeof(float);
-        const size_t ssm_bytes = static_cast<size_t>(kMaxSlots) * dcfg.n_v * dcfg.head_dim * dcfg.head_dim * sizeof(float);
+        const size_t ssm_bytes = static_cast<size_t>(kMaxSlots) * dcfg.n_v * dcfg.head_dim * dcfg.head_dim * sizeof(uint16_t);
 
         // Sampler config
         constexpr uint32_t kVocab = 128u;
@@ -1192,9 +1206,9 @@ ORBIQ_TEST(TierHAndGraph, MultiBucketCudaGraphRingAndSparseSampleReplay) {
         for (uint32_t d = 0; d < dcfg.head_dim; ++d) h_nw[d] = 0.95f + det_val(107ULL, d, 0.08f);
 
         std::vector<float> h_conv_init(conv_bytes / sizeof(float));
-        std::vector<float> h_ssm_init(ssm_bytes / sizeof(float));
+        std::vector<uint16_t> h_ssm_init(ssm_bytes / sizeof(uint16_t));
         for (size_t i = 0; i < h_conv_init.size(); ++i) h_conv_init[i] = det_val(108ULL, i, 0.2f);
-        for (size_t i = 0; i < h_ssm_init.size(); ++i) h_ssm_init[i] = det_val(109ULL, i, 0.2f);
+        for (size_t i = 0; i < h_ssm_init.size(); ++i) h_ssm_init[i] = f32_to_fp16(det_val(109ULL, i, 0.2f));
 
         std::vector<int32_t> h_ring_init(kMaxSlots * kRingCap);
         for (size_t i = 0; i < h_ring_init.size(); ++i) h_ring_init[i] = static_cast<int32_t>((i * 73u + 11u) % kVocab);
