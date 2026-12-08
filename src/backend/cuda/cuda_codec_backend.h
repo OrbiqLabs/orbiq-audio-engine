@@ -370,6 +370,77 @@ public:
         StreamHandle    stream
     );
 
+    // Load-time GPU unpack (`Q4_KWT_L16` -> `UINT4-asym-b64`, 4.50 bpw, 32-row warp-tile)
+    // and zero-LUT `dp4a.u32.s32` dense GEMV (Split-K) / GEMM (+ TC) dispatch.
+    orbiq_status_t unpack_q4_to_u4_b64(
+        DevicePtr             row_major_w_u32,
+        DevicePtr             row_major_s_fp16,
+        const CodecLutDevice& lut,
+        DevicePtr             out_w_u4,
+        DevicePtr             out_w_sc_u32,
+        uint32_t              M,
+        uint32_t              K,
+        StreamHandle          stream
+    );
+
+    orbiq_status_t dense_gemv_prerot_u4(
+        DevicePtr    w_u4,
+        DevicePtr    w_sc_u32,
+        DevicePtr    x_i8,
+        DevicePtr    x_sc_f32,
+        DevicePtr    y_f32,
+        uint32_t     M,
+        uint32_t     K,
+        StreamHandle stream
+    );
+
+    orbiq_status_t dense_gemm_prerot_u4(
+        DevicePtr    w_u4,
+        DevicePtr    w_sc_u32,
+        DevicePtr    X_i8,
+        DevicePtr    X_sc_f32,
+        DevicePtr    Y_batch_f32,
+        uint32_t     N_tokens,
+        uint32_t     M,
+        uint32_t     K,
+        StreamHandle stream
+    );
+
+    orbiq_status_t dense_gemv_u4_b64(
+        DevicePtr       w_u4,
+        DevicePtr       w_sc_u32,
+        DevicePtr       x_f32,
+        DevicePtr       y_f32,
+        uint32_t        M,
+        uint32_t        K,
+        uint64_t        rht_seed,
+        omoe_rht_mode_t rht_mode,
+        StreamHandle    stream
+    );
+
+    orbiq_status_t dense_gemm_u4_b64(
+        DevicePtr       w_u4,
+        DevicePtr       w_sc_u32,
+        DevicePtr       X_batch_f32,
+        DevicePtr       Y_batch_f32,
+        uint32_t        N_tokens,
+        uint32_t        M,
+        uint32_t        K,
+        uint64_t        rht_seed,
+        omoe_rht_mode_t rht_mode,
+        StreamHandle    stream
+    );
+
+    // Quantize row-major RAW FP16 [M, K] (K % 256 == 0) into I8_b256 layout on GPU.
+    orbiq_status_t pack_f16_to_i8_b256(
+        DevicePtr    w_fp16,
+        DevicePtr    out_w_i8,
+        DevicePtr    out_w_sc_fp16,
+        uint32_t     M,
+        uint32_t     K,
+        StreamHandle stream
+    );
+
 private:
     const CudaDriver*        driver_   = nullptr;
     const PtxKernelRegistry* registry_ = nullptr;

@@ -656,6 +656,7 @@ orbiq_status_t Drama3Runner::load(
     //    `plan_.dense_unpack_extra_bytes`), with optional env overrides for debugging.
     auto to_loader_unpack = [](runtime::DenseUnpackMode m) noexcept -> drama3::DenseUnpackMode {
         switch (m) {
+            case runtime::DenseUnpackMode::U4_b64:  return drama3::DenseUnpackMode::U4_b64;
             case runtime::DenseUnpackMode::U6_b256: return drama3::DenseUnpackMode::U6_b256;
             case runtime::DenseUnpackMode::I8_b256: return drama3::DenseUnpackMode::I8_b256;
             default:                                return drama3::DenseUnpackMode::None;
@@ -670,10 +671,13 @@ orbiq_status_t Drama3Runner::load(
             i8_dense_budget_bytes = 0u;
         } else if (std::strcmp(env_mode, "i8") == 0) {
             unpack_mode = drama3::DenseUnpackMode::I8_b256;
-            if (i8_dense_budget_bytes == 0u) i8_dense_budget_bytes = 2048ULL * 1024ULL * 1024ULL;
-        } else {
+            i8_dense_budget_bytes = std::max(i8_dense_budget_bytes, size_t(2048ULL * 1024ULL * 1024ULL));
+        } else if (std::strcmp(env_mode, "u6") == 0) {
             unpack_mode = drama3::DenseUnpackMode::U6_b256;
-            if (i8_dense_budget_bytes == 0u) i8_dense_budget_bytes = 1200ULL * 1024ULL * 1024ULL;
+            i8_dense_budget_bytes = std::max(i8_dense_budget_bytes, size_t(1200ULL * 1024ULL * 1024ULL));
+        } else {
+            unpack_mode = drama3::DenseUnpackMode::U4_b64;
+            i8_dense_budget_bytes = std::max(i8_dense_budget_bytes, size_t(400ULL * 1024ULL * 1024ULL));
         }
     }
     if (unpack_mode != drama3::DenseUnpackMode::None) {

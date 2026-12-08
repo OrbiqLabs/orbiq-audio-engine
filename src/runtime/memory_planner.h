@@ -16,6 +16,7 @@ enum class DenseUnpackMode : uint8_t {
     None    = 0,
     U6_b256 = 1, // Compact UINT6-asym-b256 (6.125 bpw, 31.75 dB SQNR)
     I8_b256 = 2, // Lossless W8A8-b256 (8.06 bpw, 43.15 dB SQNR)
+    U4_b64  = 3, // Zero-LUT DP4A UINT4-asym-b64 (4.50 bpw, +12% vs Q4_KWT_L16)
 };
 
 // Summarizes weight & architecture memory requirements of an `.omoe` v1 bundle.

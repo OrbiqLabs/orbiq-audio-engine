@@ -488,7 +488,11 @@ orbiq_status_t dispatch_linear(
 ) {
     if (!w.valid() || B == 0u) return ORBIQ_ERR_INVALID_ARG;
     orbiq_status_t st = ORBIQ_OK;
-    if (w.is_u6_b256()) {
+    if (w.is_u4_b64()) {
+        st = (B == 1u)
+            ? codec.dense_gemv_u4_b64(w.w_tiles, w.scales, x_f32, y_f32, w.M, w.K, w.rht_seed, w.rht_mode, stream)
+            : codec.dense_gemm_u4_b64(w.w_tiles, w.scales, x_f32, y_f32, B, w.M, w.K, w.rht_seed, w.rht_mode, stream);
+    } else if (w.is_u6_b256()) {
         st = (B == 1u)
             ? codec.dense_gemv_u6_b256(w.w_tiles, w.scales, x_f32, y_f32, w.M, w.K, w.rht_seed, w.rht_mode, stream)
             : codec.dense_gemm_u6_b256(w.w_tiles, w.scales, x_f32, y_f32, B, w.M, w.K, w.rht_seed, w.rht_mode, stream);
@@ -532,7 +536,7 @@ orbiq_status_t dispatch_shared_linears(
     enum class RotFamily : uint8_t { None = 0, QuantI8 = 1, RotF32 = 2 };
     auto classify = [&](const Drama3LinearWeight& w) noexcept -> RotFamily {
         if (w.K != K) return RotFamily::None;
-        if (w.is_u6_b256() || w.is_i8_b256() ||
+        if (w.is_u4_b64() || w.is_u6_b256() || w.is_i8_b256() ||
             (w.unpack_mode == DenseUnpackMode::None && w.codec_id == OMOE_CODEC_Q2_IHT_F12)) {
             return RotFamily::QuantI8;
         }
@@ -597,7 +601,11 @@ orbiq_status_t dispatch_shared_linears(
             done[j] = true;
             if (!wj.valid()) return ORBIQ_ERR_INVALID_ARG;
             const cuda::DevicePtr y = targets[j].y_f32;
-            if (wj.is_u6_b256()) {
+            if (wj.is_u4_b64()) {
+                st = (B == 1u)
+                    ? codec.dense_gemv_prerot_u4(wj.w_tiles, wj.scales, ws.d_moe_x_i8, ws.d_moe_x_sc, y, wj.M, K, stream)
+                    : codec.dense_gemm_prerot_u4(wj.w_tiles, wj.scales, ws.d_moe_x_i8, ws.d_moe_x_sc, y, B, wj.M, K, stream);
+            } else if (wj.is_u6_b256()) {
                 st = (B == 1u)
                     ? codec.dense_gemv_prerot_u6(wj.w_tiles, wj.scales, ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum, y, wj.M, K, stream)
                     : codec.dense_gemm_prerot_u6(wj.w_tiles, wj.scales, ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_moe_x_sum, y, B, wj.M, K, stream);

@@ -93,6 +93,7 @@ const char* tier_name(orbiq_tier_t t) noexcept {
 
 const char* unpack_name(DenseUnpackMode m) noexcept {
     switch (m) {
+        case DenseUnpackMode::U4_b64:  return "U4_b64";
         case DenseUnpackMode::U6_b256: return "U6_b256";
         case DenseUnpackMode::I8_b256: return "I8_b256";
         case DenseUnpackMode::None:
@@ -252,6 +253,9 @@ uint64_t MemoryPlanner::estimate_dense_unpack_extra_bytes(
 ) noexcept {
     if (fp.dense_q4_bytes == 0ULL) return 0ULL;
     switch (mode) {
+        case DenseUnpackMode::U4_b64:
+            // Selective U4_b64 (DeltaNet in_proj + MTP) + U6_b256 (self_attn + shared_expert + gdn_out) vs Q4: ~+23% delta (~249 MiB actual)
+            return (fp.dense_q4_bytes * 23ULL) / 100ULL;
         case DenseUnpackMode::U6_b256:
             // UINT6-asym-b256 (6.125 bpw) vs Q4_KWT_L16 (4.0625 bpw): ~+51..55% delta
             return (fp.dense_q4_bytes * 55ULL) / 100ULL;
@@ -340,11 +344,13 @@ TierPlan MemoryPlanner::plan_from_footprint(
         return kBaseActivationArenaBytes + static_cast<uint64_t>(B) * per_slot_bytes;
     };
 
+    const uint64_t extra_u4 = estimate_dense_unpack_extra_bytes(fp, DenseUnpackMode::U4_b64);
     const uint64_t extra_u6 = estimate_dense_unpack_extra_bytes(fp, DenseUnpackMode::U6_b256);
     const uint64_t extra_i8 = estimate_dense_unpack_extra_bytes(fp, DenseUnpackMode::I8_b256);
     auto extra_for = [&](DenseUnpackMode m) noexcept -> uint64_t {
         if (m == DenseUnpackMode::I8_b256) return extra_i8;
         if (m == DenseUnpackMode::U6_b256) return extra_u6;
+        if (m == DenseUnpackMode::U4_b64)  return extra_u4;
         return 0ULL;
     };
 
@@ -475,12 +481,13 @@ TierPlan MemoryPlanner::plan_from_footprint(
             fp.pinned_core_weights_bytes + fp.dac_decoder_bytes +
             p.kv_gdn_arena_bytes + table_bytes + kTierHSafetyMarginBytes;
 
-        // Prefer U6_b256 dense unpack on Tier H when budget still leaves >= 64 expert cache slots.
-        const uint64_t min_u6_slots = std::min<uint64_t>(64ULL, total_routed_experts);
+        // Prefer U4_b64 dense unpack on Tier H (+23% budget vs Q4, ~+331 MiB VRAM saved vs full U6_b256)
+        // when budget still leaves >= 64 expert cache slots.
+        const uint64_t min_u4_slots = std::min<uint64_t>(64ULL, total_routed_experts);
         if (fp.dense_q4_bytes > 0ULL &&
-            budget >= base_fixed + extra_u6 + min_u6_slots * slot_sz) {
-            p.dense_unpack_mode        = DenseUnpackMode::U6_b256;
-            p.dense_unpack_extra_bytes = extra_u6;
+            budget >= base_fixed + extra_u4 + min_u4_slots * slot_sz) {
+            p.dense_unpack_mode        = DenseUnpackMode::U4_b64;
+            p.dense_unpack_extra_bytes = extra_u4;
         } else {
             p.dense_unpack_mode        = DenseUnpackMode::None;
             p.dense_unpack_extra_bytes = 0ULL;
