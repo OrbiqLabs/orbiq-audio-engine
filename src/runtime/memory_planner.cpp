@@ -254,8 +254,8 @@ uint64_t MemoryPlanner::estimate_dense_unpack_extra_bytes(
     if (fp.dense_q4_bytes == 0ULL) return 0ULL;
     switch (mode) {
         case DenseUnpackMode::U4_b64:
-            // Selective U4_b64 (DeltaNet in_proj + MTP) + U6_b256 (self_attn + shared_expert + gdn_out) vs Q4: ~+23% delta (~249 MiB actual)
-            return (fp.dense_q4_bytes * 23ULL) / 100ULL;
+            // Selective U4_b64 (DeltaNet in_proj + MTP) + U6_b256 (self_attn + shared_expert + gdn_out) vs Q4: ~+33% delta (~379 MiB covering all 40L backbone + 13L MTP)
+            return (fp.dense_q4_bytes * 33ULL) / 100ULL;
         case DenseUnpackMode::U6_b256:
             // UINT6-asym-b256 (6.125 bpw) vs Q4_KWT_L16 (4.0625 bpw): ~+51..55% delta
             return (fp.dense_q4_bytes * 55ULL) / 100ULL;
@@ -282,7 +282,7 @@ uint64_t MemoryPlanner::estimate_per_slot_state_bytes(
         2ULL * fp.num_kv_heads * kPageSize * fp.kv_head_dim * sizeof(uint16_t);
     const uint64_t ssm_bytes =
         static_cast<uint64_t>(fp.num_deltanet_layers) * fp.deltanet_v_heads *
-        fp.deltanet_head_dim * fp.deltanet_head_dim * sizeof(float);
+        fp.deltanet_head_dim * fp.deltanet_head_dim * sizeof(uint16_t);
     const uint64_t conv_bytes =
         static_cast<uint64_t>(fp.num_deltanet_layers) * fp.deltanet_conv_dim * 3ULL * sizeof(float);
     const uint64_t dac_stream_bytes = (fp.per_slot_audio_codec_bytes > 0ULL)

@@ -119,15 +119,17 @@ public:
     uint32_t              experts_per_layer() const noexcept { return experts_per_layer_; }
     bool                  is_moe_layer(uint32_t layer_idx) const noexcept;
     uint32_t              moe_layer_count() const noexcept;
-    bool                  has_pinned_uva() const noexcept { return !pinned_backing_.empty(); }
+    bool                  has_pinned_uva() const noexcept { return !pinned_chunks_.empty(); }
+    bool                  uses_slot_layout() const noexcept { return uses_slot_layout_; }
 
 private:
-    uint32_t                    num_layers_        = 0u;
-    uint32_t                    experts_per_layer_ = 0u;
-    std::vector<uint8_t>        layer_has_moe_;
-    std::vector<ExpertHostDesc> experts_;
-    std::vector<ExpertHostDesc> orig_experts_;
-    cuda::PinnedBuffer          pinned_backing_;
+    uint32_t                       num_layers_        = 0u;
+    uint32_t                       experts_per_layer_ = 0u;
+    bool                           uses_slot_layout_  = false;
+    std::vector<uint8_t>           layer_has_moe_;
+    std::vector<ExpertHostDesc>    experts_;
+    std::vector<ExpertHostDesc>    orig_experts_;
+    std::vector<cuda::PinnedBuffer> pinned_chunks_;
 };
 
 // Classification result for one layer's active top-k expert set on `Tier H`.
@@ -181,6 +183,19 @@ public:
         cuda::StreamHandle    stream,
         bool*                 out_promoted = nullptr,
         std::string*          err_out      = nullptr
+    );
+
+    // Quarantined staged promotion for 1-step pipelined CUDA Graph execution:
+    // transfers payload into an unreferenced free slot on `stream`, leaving `d_table_` updates
+    // staged in `cache` and returning `*out_evicted_slot_idx` (if evicted) for delayed retirement.
+    orbiq_status_t promote_expert_lfu_staged_async(
+        const ExpertHostDesc& desc,
+        ExpertLruCache&       cache,
+        uint32_t              candidate_freq,
+        cuda::StreamHandle    stream,
+        uint32_t*             out_evicted_slot_idx = nullptr,
+        bool*                 out_promoted         = nullptr,
+        std::string*          err_out              = nullptr
     );
 
     // Split `requested_experts` into hits vs misses, immediately launch async H2D + optional

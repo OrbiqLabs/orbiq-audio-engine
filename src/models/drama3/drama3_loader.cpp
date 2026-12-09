@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace orbiq::models::drama3 {
@@ -186,6 +187,10 @@ void Drama3Weights::reset() noexcept {
     sem_embed_end_id_    = -1;
     sem_embed_eos_id_    = -1;
     sem_embed_eos_row_   = 0u;
+    h_decode_uva_emb_.free();
+    d_cb_emb_uva_        = 0ULL;
+    cb_emb_uva_start_cb_ = 0u;
+    cb_emb_uva_rows_     = 0u;
     embed_gpu_           = Drama3LinearWeight{};
     final_norm_        = Drama3AuxVec{};
     sem_head_          = Drama3LinearWeight{};
@@ -577,6 +582,7 @@ orbiq_status_t Drama3Weights::upload_linear_weight(
                 st = codec_backend.unpack_q4_to_u6_b256(
                     staging_raw.ptr(), staging_raw.ptr() + s_off, out.lut,
                     out.w_tiles, out.scales, out.M, out.K, stream);
+                out.is_tiled32 = false;
             } else {
                 st = codec_backend.unpack_q4_to_i8_b256(
                     staging_raw.ptr(), staging_raw.ptr() + s_off, out.lut,
@@ -1113,6 +1119,74 @@ orbiq_status_t Drama3Weights::load(
                     if (st != ORBIQ_OK) { reset(); return st; }
                 }
             }
+        }
+    }
+
+    // 5B. Optional Zero-VRAM Pinned Host UVA Decode Embeddings (codebook_embeddings + host MTP embeddings)
+    // Enables 100% GPU-side Zero-Sync Single-Graph Decode without spending any precious Tier-H VRAM!
+    if (driver.device_info().can_map_host_memory != 0 && std::getenv("ORBIQ_DISABLE_UVA") == nullptr) {
+        const uint32_t H_dim = cfg.hidden_size;
+        size_t total_uva_bytes = 0u;
+        size_t cb_off = 0u, cb_copy_bytes = 0u, cb_src_byte_off = 0u;
+        uint32_t cb_start = 0u, cb_rows = 0u;
+        if (codebook_emb_view_ && codebook_emb_view_->payload.data && codebook_emb_view_->shape.size() >= 1u &&
+            codebook_emb_view_->shape[0] > 0) {
+            const uint32_t tot_cb_rows = static_cast<uint32_t>(codebook_emb_view_->shape[0]);
+            const uint32_t stride = cfg.mtp.codebook_size;
+            cb_start = (cfg.mtp.vq_backbone_codebooks > 0u && stride > 0u && tot_cb_rows > stride) ? 1u : 0u;
+            cb_rows = tot_cb_rows - cb_start * stride;
+            cb_src_byte_off = static_cast<size_t>(cb_start) * stride * H_dim * sizeof(uint16_t);
+            cb_copy_bytes = static_cast<size_t>(cb_rows) * H_dim * sizeof(uint16_t);
+            if (cb_src_byte_off + cb_copy_bytes <= codebook_emb_view_->payload.size) {
+                cb_off = total_uva_bytes;
+                total_uva_bytes += align_up_256(cb_copy_bytes);
+            } else {
+                cb_rows = 0u;
+                cb_copy_bytes = 0u;
+            }
+        }
+
+        std::vector<size_t> mtp_uva_offs(mtp_layers_.size(), 0u);
+        std::vector<size_t> mtp_uva_bytes(mtp_layers_.size(), 0u);
+        for (size_t idx = 0u; idx < mtp_layers_.size(); ++idx) {
+            const auto& ml = mtp_layers_[idx];
+            if (!ml.emb_on_host || !ml.emb_view || !ml.emb_view->payload.data || ml.emb_vocab_rows == 0u) continue;
+            const size_t bytes = static_cast<size_t>(ml.emb_vocab_rows) * H_dim * sizeof(uint16_t);
+            mtp_uva_offs[idx] = total_uva_bytes;
+            mtp_uva_bytes[idx] = bytes;
+            total_uva_bytes += align_up_256(bytes);
+        }
+
+        if (total_uva_bytes > 0u &&
+            h_decode_uva_emb_.allocate(
+                driver, total_uva_bytes,
+                cuda::kCuMemHostAllocPortable | cuda::kCuMemHostAllocDevicemap) == ORBIQ_OK &&
+            h_decode_uva_emb_.host_ptr() != nullptr && h_decode_uva_emb_.device_ptr() != 0ULL) {
+            uint8_t* h_base = static_cast<uint8_t*>(h_decode_uva_emb_.host_ptr());
+            const cuda::DevicePtr d_base = h_decode_uva_emb_.device_ptr();
+            if (cb_copy_bytes > 0u) {
+                std::memcpy(h_base + cb_off,
+                            codebook_emb_view_->payload.data + cb_src_byte_off,
+                            cb_copy_bytes);
+                d_cb_emb_uva_        = d_base + cb_off;
+                cb_emb_uva_start_cb_ = cb_start;
+                cb_emb_uva_rows_     = cb_rows;
+            }
+            for (size_t idx = 0u; idx < mtp_layers_.size(); ++idx) {
+                if (mtp_uva_bytes[idx] == 0u) continue;
+                auto& ml = mtp_layers_[idx];
+                uint16_t* dst = reinterpret_cast<uint16_t*>(h_base + mtp_uva_offs[idx]);
+                if (ml.emb_view->payload_dtype == OMOE_DTYPE_FLOAT16) {
+                    std::memcpy(dst, ml.emb_view->payload.data, mtp_uva_bytes[idx]);
+                } else if (ml.emb_view->payload_dtype == OMOE_DTYPE_FLOAT32) {
+                    const float* src = reinterpret_cast<const float*>(ml.emb_view->payload.data);
+                    const size_t elems = static_cast<size_t>(ml.emb_vocab_rows) * H_dim;
+                    for (size_t i = 0u; i < elems; ++i) dst[i] = f32_to_fp16_rne(src[i]);
+                }
+                ml.d_emb_uva_f16 = d_base + mtp_uva_offs[idx];
+            }
+        } else {
+            h_decode_uva_emb_.free();
         }
     }
 

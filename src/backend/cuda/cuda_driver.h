@@ -40,8 +40,9 @@ constexpr int kCuJitLogVerbose              = 12;
 constexpr uint32_t kCuStreamDefault     = 0u;
 constexpr uint32_t kCuStreamNonBlocking = 1u;
 
-constexpr uint32_t kCuEventDefault       = 0u;
-constexpr uint32_t kCuEventDisableTiming = 2u;
+constexpr uint32_t kCuEventDefault        = 0u;
+constexpr uint32_t kCuEventDisableTiming  = 2u;
+constexpr uint32_t kCuEventRecordExternal = 1u;
 
 constexpr uint32_t kCuMemHostAllocPortable      = 1u;
 constexpr uint32_t kCuMemHostAllocDevicemap     = 2u;
@@ -137,10 +138,12 @@ public:
     orbiq_status_t stream_synchronize(StreamHandle stream) const;
     orbiq_status_t stream_wait_event(StreamHandle stream, EventHandle event) const;
     orbiq_status_t stream_query(StreamHandle stream, bool* is_complete) const;
+    orbiq_status_t stream_is_capturing(StreamHandle stream, bool* out_capturing) const;
 
     orbiq_status_t event_create(EventHandle* out_event, uint32_t flags = kCuEventDefault) const;
     orbiq_status_t event_destroy(EventHandle event) const noexcept;
     orbiq_status_t event_record(EventHandle event, StreamHandle stream) const;
+    orbiq_status_t event_record_external(EventHandle event, StreamHandle stream) const;
     orbiq_status_t event_synchronize(EventHandle event) const;
     orbiq_status_t event_elapsed_ms(float* out_ms, EventHandle start, EventHandle end) const;
     orbiq_status_t event_query(EventHandle event, bool* is_complete) const;
@@ -242,15 +245,18 @@ public:
 
     EventHandle    handle() const noexcept { return handle_; }
     bool           valid() const noexcept { return handle_ != nullptr; }
+    void           set_external_in_capture(bool v) noexcept { external_in_capture_ = v; }
     orbiq_status_t record(StreamHandle stream = nullptr) const;
+    orbiq_status_t record_external(StreamHandle stream = nullptr) const;
     orbiq_status_t synchronize() const;
 
     static orbiq_status_t elapsed_ms(const CudaDriver& driver, const CudaEvent& start,
                                      const CudaEvent& end, float* out_ms);
 
 private:
-    const CudaDriver* driver_ = nullptr;
-    EventHandle       handle_ = nullptr;
+    const CudaDriver* driver_              = nullptr;
+    EventHandle       handle_              = nullptr;
+    bool              external_in_capture_ = false;
 };
 
 class DeviceBuffer {

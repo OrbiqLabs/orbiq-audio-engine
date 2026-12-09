@@ -506,10 +506,14 @@ ORBIQ_TEST(CudaCodecs, ZeroSpillAuditAllCodecs) {
         "moe_gu_alu_generic_dev", "moe_dn_alu_generic_dev", "moe_gu_alu_generic_grouped_dev", "moe_dn_alu_generic_grouped_dev",
         "gemv_dense_kwt_q4_l16", "gemm_dense_kwt_q4_l16", "gemm_dense_kwt_q4_l16_tc_bm16", "gemm_dense_kwt_q4_l16_tc_bm32",
         "moe_gu_kwt_q4_l16_dev", "moe_dn_kwt_q4_l16_dev", "moe_gu_kwt_q4_l16_grouped_dev", "moe_dn_kwt_q4_l16_grouped_dev",
-        "embed_gather_q4_l16", "embed_gather_fp16", "gemv_dense_fp16", "gemm_dense_fp16",
-        "unpack_q4_l16_to_i8_b256", "pack_f16_to_i8_b256", "gemv_dense_i8_b256", "gemm_dense_i8_b256", "gemm_dense_i8_b256_tc_bm16", "gemm_dense_i8_b256_tc_bm32",
-        "unpack_q4_l16_to_u6_b256", "gemv_dense_u6_b256", "gemm_dense_u6_b256", "gemm_dense_u6_b256_tc_bm16", "gemm_dense_u6_b256_tc_bm32",
-        "unpack_q4_l16_to_u4_b64", "gemv_dense_u4_b64", "gemm_dense_u4_b64", "gemm_dense_u4_b64_tc_bm16", "gemm_dense_u4_b64_tc_bm32",
+        "embed_gather_q4_l16", "embed_gather_fp16", "gemv_dense_fp16", "gemv_dense_fp16_kpar", "gemv_dense_fp16_kpar4", "gemv_dense_fp16_pair_kpar", "gemv_dense_fp16_pair_kpar8", "gemm_dense_fp16",
+        "unpack_q4_l16_to_i8_b256", "pack_f16_to_i8_b256", "gemv_dense_i8_b256", "gemv_dense_i8_b256_kpar", "gemm_dense_i8_b256", "gemm_dense_i8_b256_tc_bm16", "gemm_dense_i8_b256_tc_bm32",
+        "unpack_q4_l16_to_u6_b256", "unpack_q4_l16_to_u6_b256_t32",
+        "gemv_dense_u6_b256", "gemv_dense_u6_b256_kpar", "gemv_dense_u6_b256_pair", "gemv_dense_u6_b256_triple", "gemv_dense_u6_b256_gu_swiglu",
+        "gemv_dense_u6_b256_t32", "gemv_dense_u6_b256_t32_w8", "gemv_dense_u6_b256_t32_pair", "gemv_dense_u6_b256_t32_triple", "gemv_dense_u6_b256_t32_gu_swiglu", "gemv_dense_u6_b256_t32_gu_split", "silu_mul_and_zero_f32",
+        "gemm_dense_u6_b256", "gemm_dense_u6_b256_tc_bm16", "gemm_dense_u6_b256_tc_bm32",
+        "gemm_dense_u6_b256_t32", "gemm_dense_u6_b256_t32_tc_bm16", "gemm_dense_u6_b256_t32_tc_bm32",
+        "unpack_q4_l16_to_u4_b64", "gemv_dense_u4_b64", "gemv_dense_u4_b64_w8", "gemv_dense_u4_b64_k64", "gemv_dense_u4_b64_pair", "gemv_dense_u4_b64_pair_w8", "gemv_dense_u4_b64_triple", "gemv_dense_u4_b64_triple_w8", "gemv_dense_u4_b64_gu_swiglu", "gemv_dense_u4_b64_w8_gu_swiglu", "gemv_dense_u4_b64_k64_gu_swiglu", "gemv_dense_u4_b64_gu_split", "gemm_dense_u4_b64", "gemm_dense_u4_b64_tc_bm16", "gemm_dense_u4_b64_tc_bm32",
         "gemv_dense_alu_f12_b1_fused_k2048", "gemv_dense_alu_f12_b1_fused_k4096",
         "gemv_dense_alu_generic_b1_fused_k2048", "gemv_dense_alu_generic_b1_fused_k4096",
         "moe_gu_alu_f12_b1_dev", "moe_gu_alu_generic_b1_dev",
@@ -1775,6 +1779,276 @@ ORBIQ_TEST(CudaCodecs, U4b64SplitKPackF16AndFusedAluB1Parity) {
             EXPECT_GE(cos_sim(y_ref, y_u4), 0.9940);
         }
 
+        // 1B. Wave-2 K-parallel FP16, U6_b256 K-par, and Fused Gate+Up+SwiGLU (U6 & U4 split_k=0/1) exact parity
+        {
+            const uint32_t K = 2048u;
+            const uint32_t n_b256 = K >> 8u;
+            const uint32_t n_g64  = K >> 6u;
+
+            // (a) gemv_dense_fp16_kpar (M=256, K=2048)
+            {
+                const uint32_t M_fp = 256u;
+                std::vector<uint16_t> h_w16(static_cast<size_t>(M_fp) * K);
+                std::vector<float>    h_wref(static_cast<size_t>(M_fp) * K);
+                std::vector<float>    h_xf(K);
+                fill_det_f32(h_xf, 7171ULL);
+                for (size_t i = 0; i < h_w16.size(); ++i) {
+                    const uint16_t bits = static_cast<uint16_t>(0x3000u + ((i * 131u) & 0x07FFu));
+                    h_w16[i]  = (i & 1u) ? static_cast<uint16_t>(bits | 0x8000u) : bits;
+                    h_wref[i] = fp16_to_f32_cpu(h_w16[i]);
+                }
+                auto y_ref = matmul_nt_cpu(h_xf, h_wref, 1u, M_fp, K);
+
+                DeviceBuffer d_w16, d_x, d_y;
+                REQUIRE_EQ(d_w16.allocate(e.drv, h_w16.size() * sizeof(uint16_t)), ORBIQ_OK);
+                REQUIRE_EQ(d_x.allocate(e.drv, K * sizeof(float)), ORBIQ_OK);
+                REQUIRE_EQ(d_y.allocate(e.drv, M_fp * sizeof(float)), ORBIQ_OK);
+                REQUIRE_EQ(d_w16.copy_from_host(h_w16.data(), d_w16.size()), ORBIQ_OK);
+                REQUIRE_EQ(d_x.copy_from_host(h_xf.data(), d_x.size()), ORBIQ_OK);
+                REQUIRE_EQ(backend.dense_gemv(OMOE_CODEC_RAW, d_w16.ptr(), 0ULL, CodecLutDevice{},
+                                              d_x.ptr(), d_y.ptr(), M_fp, K, 0ULL, OMOE_RHT_NONE, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                std::vector<float> y_gpu(M_fp);
+                REQUIRE_EQ(d_y.copy_to_host(y_gpu.data(), y_gpu.size() * sizeof(float)), ORBIQ_OK);
+                EXPECT_LE(max_abs_diff(y_gpu, y_ref), 1e-5f);
+            }
+
+            // (b) gemv_dense_u6_b256_kpar (M=512) & gemv_dense_u6_b256_gu_swiglu vs exact reference
+            {
+                const uint32_t M_u6 = 512u;
+                std::vector<uint32_t> raw1(static_cast<size_t>(M_u6) * (K / 8u)), raw3(static_cast<size_t>(M_u6) * (K / 8u));
+                std::vector<uint16_t> sc1(static_cast<size_t>(M_u6) * n_b256), sc3(static_cast<size_t>(M_u6) * n_b256);
+                for (size_t i = 0; i < raw1.size(); ++i) {
+                    raw1[i] = static_cast<uint32_t>(i * 0x9E3779B1u + 0x11223344u);
+                    raw3[i] = static_cast<uint32_t>(i * 0x85EBCA6Bu + 0x55667788u);
+                }
+                for (size_t i = 0; i < sc1.size(); ++i) {
+                    sc1[i] = (i & 1u) ? 0x3800u : 0x3400u;
+                    sc3[i] = (i & 2u) ? 0x3600u : 0x3A00u;
+                }
+                std::vector<float> h_x(K);
+                fill_det_f32(h_x, 8282ULL);
+
+                DeviceBuffer d_rw1, d_rs1, d_rw3, d_rs3, d_u6_1, d_u6s_1, d_u6_3, d_u6s_3;
+                DeviceBuffer d_x, d_xi8, d_xsc, d_xsum, d_g, d_u, d_act;
+                REQUIRE_EQ(d_rw1.allocate(e.drv, raw1.size() * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_rs1.allocate(e.drv, sc1.size() * 2u), ORBIQ_OK);
+                REQUIRE_EQ(d_rw3.allocate(e.drv, raw3.size() * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_rs3.allocate(e.drv, sc3.size() * 2u), ORBIQ_OK);
+                REQUIRE_EQ(d_u6_1.allocate(e.drv, static_cast<size_t>(M_u6) * n_b256 * 192u), ORBIQ_OK);
+                REQUIRE_EQ(d_u6s_1.allocate(e.drv, static_cast<size_t>(M_u6) * n_b256 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_u6_3.allocate(e.drv, static_cast<size_t>(M_u6) * n_b256 * 192u), ORBIQ_OK);
+                REQUIRE_EQ(d_u6s_3.allocate(e.drv, static_cast<size_t>(M_u6) * n_b256 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_x.allocate(e.drv, K * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_xi8.allocate(e.drv, K), ORBIQ_OK);
+                REQUIRE_EQ(d_xsc.allocate(e.drv, n_b256 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_xsum.allocate(e.drv, n_b256 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_g.allocate(e.drv, M_u6 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_u.allocate(e.drv, M_u6 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_act.allocate(e.drv, M_u6 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_rw1.copy_from_host(raw1.data(), d_rw1.size()), ORBIQ_OK);
+                REQUIRE_EQ(d_rs1.copy_from_host(sc1.data(), d_rs1.size()), ORBIQ_OK);
+                REQUIRE_EQ(d_rw3.copy_from_host(raw3.data(), d_rw3.size()), ORBIQ_OK);
+                REQUIRE_EQ(d_rs3.copy_from_host(sc3.data(), d_rs3.size()), ORBIQ_OK);
+                REQUIRE_EQ(d_x.copy_from_host(h_x.data(), d_x.size()), ORBIQ_OK);
+
+                REQUIRE_EQ(backend.unpack_q4_to_u6_b256(d_rw1.ptr(), d_rs1.ptr(), lut_q4, d_u6_1.ptr(), d_u6s_1.ptr(), M_u6, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.unpack_q4_to_u6_b256(d_rw3.ptr(), d_rs3.ptr(), lut_q4, d_u6_3.ptr(), d_u6s_3.ptr(), M_u6, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.rht256_quant_i8(d_x.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), 1u, K, 0xCAFE1234ULL, OMOE_RHT_FULL, e.stream.handle()), ORBIQ_OK);
+
+                // Compare kpar vs base `gemv_dense_u6_b256` directly
+                FunctionHandle fn_base_u6 = e.reg.get_func("gemv_dense_u6_b256");
+                REQUIRE_TRUE(fn_base_u6 != nullptr);
+                DevicePtr pw1 = d_u6_1.ptr(), ps1 = d_u6s_1.ptr(), pxi = d_xi8.ptr(), pxsc = d_xsc.ptr(), pxsum = d_xsum.ptr(), pyu = d_u.ptr();
+                uint32_t m_arg = M_u6, k_arg = K;
+                void* base_args[] = {&pw1, &ps1, &pxi, &pxsc, &pxsum, &pyu, &m_arg, &k_arg};
+                REQUIRE_EQ(e.drv.launch_kernel(fn_base_u6, (M_u6 + 1u) >> 1u, 1u, 1u, 64u, 1u, 1u, 0u, e.stream.handle(), base_args), ORBIQ_OK);
+                REQUIRE_EQ(backend.dense_gemv_prerot_u6(d_u6_1.ptr(), d_u6s_1.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_g.ptr(), M_u6, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                std::vector<float> y_kpar(M_u6), y_base(M_u6);
+                REQUIRE_EQ(d_g.copy_to_host(y_kpar.data(), y_kpar.size() * sizeof(float)), ORBIQ_OK);
+                REQUIRE_EQ(d_u.copy_to_host(y_base.data(), y_base.size() * sizeof(float)), ORBIQ_OK);
+                EXPECT_LE(max_abs_diff(y_kpar, y_base), 1e-5f);
+
+                // Compare fused gu_swiglu vs separate g, u + CPU SiLU(g)*u
+                REQUIRE_EQ(backend.dense_gemv_prerot_u6(d_u6_3.ptr(), d_u6s_3.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_u.ptr(), M_u6, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.dense_gemv_prerot_u6_gu_swiglu(d_u6_1.ptr(), d_u6s_1.ptr(), d_u6_3.ptr(), d_u6s_3.ptr(),
+                                                                  d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_act.ptr(), M_u6, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                std::vector<float> h_u(M_u6), h_act(M_u6), h_act_ref(M_u6);
+                REQUIRE_EQ(d_u.copy_to_host(h_u.data(), h_u.size() * sizeof(float)), ORBIQ_OK);
+                REQUIRE_EQ(d_act.copy_to_host(h_act.data(), h_act.size() * sizeof(float)), ORBIQ_OK);
+                for (uint32_t i = 0; i < M_u6; ++i) {
+                    const float g = y_kpar[i];
+                    h_act_ref[i] = (g / (1.0f + std::exp(-g))) * h_u[i];
+                }
+                EXPECT_LE(max_abs_diff(h_act, h_act_ref), 5e-4f);
+            }
+
+            // (c) gemv_dense_u4_b64_gu_swiglu across both split_k=1 (M=192) and split_k=0 (M=512)
+            for (uint32_t M_u4 : {192u, 512u}) {
+                const uint32_t mt = (M_u4 + 31u) >> 5u;
+                std::vector<uint32_t> raw1(static_cast<size_t>(M_u4) * (K / 8u)), raw3(static_cast<size_t>(M_u4) * (K / 8u));
+                std::vector<uint16_t> sc1(static_cast<size_t>(M_u4) * n_b256), sc3(static_cast<size_t>(M_u4) * n_b256);
+                for (size_t i = 0; i < raw1.size(); ++i) {
+                    raw1[i] = static_cast<uint32_t>(i * 0xA5A5A5A5u + 0x13579BDFu);
+                    raw3[i] = static_cast<uint32_t>(i * 0x5A5A5A5Au + 0x2468ACE0u);
+                }
+                for (size_t i = 0; i < sc1.size(); ++i) {
+                    sc1[i] = (i & 1u) ? 0x3800u : 0x3400u;
+                    sc3[i] = (i & 1u) ? 0x3600u : 0x3900u;
+                }
+                std::vector<float> h_x(K);
+                fill_det_f32(h_x, 9393ULL + M_u4);
+
+                DeviceBuffer d_rw1, d_rs1, d_rw3, d_rs3, d_u4_1, d_u4s_1, d_u4_3, d_u4s_3;
+                DeviceBuffer d_x, d_xi8, d_xsc, d_g, d_u, d_act;
+                REQUIRE_EQ(d_rw1.allocate(e.drv, raw1.size() * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_rs1.allocate(e.drv, sc1.size() * 2u), ORBIQ_OK);
+                REQUIRE_EQ(d_rw3.allocate(e.drv, raw3.size() * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_rs3.allocate(e.drv, sc3.size() * 2u), ORBIQ_OK);
+                REQUIRE_EQ(d_u4_1.allocate(e.drv, static_cast<size_t>(mt) * n_g64 * 64u * 16u), ORBIQ_OK);
+                REQUIRE_EQ(d_u4s_1.allocate(e.drv, static_cast<size_t>(mt) * n_g64 * 32u * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_u4_3.allocate(e.drv, static_cast<size_t>(mt) * n_g64 * 64u * 16u), ORBIQ_OK);
+                REQUIRE_EQ(d_u4s_3.allocate(e.drv, static_cast<size_t>(mt) * n_g64 * 32u * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_x.allocate(e.drv, K * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_xi8.allocate(e.drv, K), ORBIQ_OK);
+                REQUIRE_EQ(d_xsc.allocate(e.drv, n_b256 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_g.allocate(e.drv, M_u4 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_u.allocate(e.drv, M_u4 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_act.allocate(e.drv, M_u4 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_rw1.copy_from_host(raw1.data(), d_rw1.size()), ORBIQ_OK);
+                REQUIRE_EQ(d_rs1.copy_from_host(sc1.data(), d_rs1.size()), ORBIQ_OK);
+                REQUIRE_EQ(d_rw3.copy_from_host(raw3.data(), d_rw3.size()), ORBIQ_OK);
+                REQUIRE_EQ(d_rs3.copy_from_host(sc3.data(), d_rs3.size()), ORBIQ_OK);
+                REQUIRE_EQ(d_x.copy_from_host(h_x.data(), d_x.size()), ORBIQ_OK);
+
+                REQUIRE_EQ(backend.unpack_q4_to_u4_b64(d_rw1.ptr(), d_rs1.ptr(), lut_q4, d_u4_1.ptr(), d_u4s_1.ptr(), M_u4, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.unpack_q4_to_u4_b64(d_rw3.ptr(), d_rs3.ptr(), lut_q4, d_u4_3.ptr(), d_u4s_3.ptr(), M_u4, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.rht256_quant_i8(d_x.ptr(), d_xi8.ptr(), d_xsc.ptr(), 0ULL, 1u, K, 0xFACE5678ULL, OMOE_RHT_FULL, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.dense_gemv_prerot_u4(d_u4_1.ptr(), d_u4s_1.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_g.ptr(), M_u4, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.dense_gemv_prerot_u4(d_u4_3.ptr(), d_u4s_3.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_u.ptr(), M_u4, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.dense_gemv_prerot_u4_gu_swiglu(d_u4_1.ptr(), d_u4s_1.ptr(), d_u4_3.ptr(), d_u4s_3.ptr(),
+                                                                  d_xi8.ptr(), d_xsc.ptr(), d_act.ptr(), M_u4, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                std::vector<float> h_g(M_u4), h_u(M_u4), h_act(M_u4), h_act_ref(M_u4);
+                REQUIRE_EQ(d_g.copy_to_host(h_g.data(), h_g.size() * sizeof(float)), ORBIQ_OK);
+                REQUIRE_EQ(d_u.copy_to_host(h_u.data(), h_u.size() * sizeof(float)), ORBIQ_OK);
+                REQUIRE_EQ(d_act.copy_to_host(h_act.data(), h_act.size() * sizeof(float)), ORBIQ_OK);
+                for (uint32_t i = 0; i < M_u4; ++i) {
+                    const float g = h_g[i];
+                    h_act_ref[i] = (g / (1.0f + std::exp(-g))) * h_u[i];
+                }
+                EXPECT_LE(max_abs_diff(h_act, h_act_ref), 5e-4f);
+            }
+
+            // (d) Multi-target pair/triple exact parity (FP16 pair, U6 pair/triple, U4 pair/triple across k0/k1)
+            {
+                const uint32_t M0 = 256u, M1 = 64u, M2 = 32u;
+                std::vector<uint16_t> h_fp0(static_cast<size_t>(M0) * K), h_fp1(static_cast<size_t>(M1) * K);
+                for (size_t i = 0; i < h_fp0.size(); ++i) h_fp0[i] = static_cast<uint16_t>(0x3000u + ((i * 73u) & 0x07FFu));
+                for (size_t i = 0; i < h_fp1.size(); ++i) h_fp1[i] = static_cast<uint16_t>(0x3200u + ((i * 97u) & 0x07FFu));
+                std::vector<float> h_xf(K);
+                fill_det_f32(h_xf, 1313ULL);
+                DeviceBuffer d_w0, d_w1, d_x, d_y0p, d_y1p, d_y0r, d_y1r;
+                REQUIRE_EQ(d_w0.allocate(e.drv, h_fp0.size() * 2u), ORBIQ_OK);
+                REQUIRE_EQ(d_w1.allocate(e.drv, h_fp1.size() * 2u), ORBIQ_OK);
+                REQUIRE_EQ(d_x.allocate(e.drv, K * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_y0p.allocate(e.drv, M0 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_y1p.allocate(e.drv, M1 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_y0r.allocate(e.drv, M0 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_y1r.allocate(e.drv, M1 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_w0.copy_from_host(h_fp0.data(), d_w0.size()), ORBIQ_OK);
+                REQUIRE_EQ(d_w1.copy_from_host(h_fp1.data(), d_w1.size()), ORBIQ_OK);
+                REQUIRE_EQ(d_x.copy_from_host(h_xf.data(), d_x.size()), ORBIQ_OK);
+                REQUIRE_EQ(backend.dense_gemv_fp16_pair(d_w0.ptr(), d_y0p.ptr(), M0, d_w1.ptr(), d_y1p.ptr(), M1, d_x.ptr(), K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.dense_gemv(OMOE_CODEC_RAW, d_w0.ptr(), 0ULL, CodecLutDevice{}, d_x.ptr(), d_y0r.ptr(), M0, K, 0ULL, OMOE_RHT_NONE, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.dense_gemv(OMOE_CODEC_RAW, d_w1.ptr(), 0ULL, CodecLutDevice{}, d_x.ptr(), d_y1r.ptr(), M1, K, 0ULL, OMOE_RHT_NONE, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                std::vector<float> y0p(M0), y0r(M0), y1p(M1), y1r(M1);
+                REQUIRE_EQ(d_y0p.copy_to_host(y0p.data(), M0 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_y0r.copy_to_host(y0r.data(), M0 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_y1p.copy_to_host(y1p.data(), M1 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_y1r.copy_to_host(y1r.data(), M1 * 4u), ORBIQ_OK);
+                EXPECT_LE(max_abs_diff(y0p, y0r), 1e-5f);
+                EXPECT_LE(max_abs_diff(y1p, y1r), 1e-5f);
+
+                // Also verify small pair (`M=32+32 <= 128` -> `gemv_dense_fp16_pair_kpar8`)
+                REQUIRE_EQ(backend.dense_gemv_fp16_pair(d_w0.ptr(), d_y0p.ptr(), 32u, d_w1.ptr(), d_y1p.ptr(), 32u, d_x.ptr(), K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(d_y0p.copy_to_host(y0p.data(), 32u * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_y1p.copy_to_host(y1p.data(), 32u * 4u), ORBIQ_OK);
+                EXPECT_LE(max_abs_diff(std::vector<float>(y0p.begin(), y0p.begin() + 32u),
+                                       std::vector<float>(y0r.begin(), y0r.begin() + 32u)), 1e-5f);
+                EXPECT_LE(max_abs_diff(std::vector<float>(y1p.begin(), y1p.begin() + 32u),
+                                       std::vector<float>(y1r.begin(), y1r.begin() + 32u)), 1e-5f);
+
+                const uint32_t U0 = 512u, U1 = 256u, U2 = 128u;
+                auto make_raw = [&](uint32_t m, uint32_t salt, std::vector<uint32_t>& rq, std::vector<uint16_t>& sq) {
+                    rq.resize(static_cast<size_t>(m) * (K / 8u));
+                    sq.resize(static_cast<size_t>(m) * n_b256);
+                    for (size_t i = 0; i < rq.size(); ++i) rq[i] = static_cast<uint32_t>(i * 0x9E3779B1u + salt);
+                    for (size_t i = 0; i < sq.size(); ++i) sq[i] = (i & 1u) ? 0x3800u : 0x3400u;
+                };
+                std::vector<uint32_t> rq0, rq1, rq2; std::vector<uint16_t> sq0, sq1, sq2;
+                make_raw(U0, 0x111u, rq0, sq0); make_raw(U1, 0x222u, rq1, sq1); make_raw(U2, 0x333u, rq2, sq2);
+                DeviceBuffer drw0, drs0, drw1, drs1, drw2, drs2, du6_0, du6s_0, du6_1, du6s_1, du6_2, du6s_2;
+                DeviceBuffer du4_0, du4s_0, du4_1, du4s_1, du4_2, du4s_2, dxi8, dxsc, dxsum;
+                DeviceBuffer dy0a, dy1a, dy2a, dy0b, dy1b, dy2b;
+                REQUIRE_EQ(drw0.allocate(e.drv, rq0.size() * 4u), ORBIQ_OK); REQUIRE_EQ(drs0.allocate(e.drv, sq0.size() * 2u), ORBIQ_OK);
+                REQUIRE_EQ(drw1.allocate(e.drv, rq1.size() * 4u), ORBIQ_OK); REQUIRE_EQ(drs1.allocate(e.drv, sq1.size() * 2u), ORBIQ_OK);
+                REQUIRE_EQ(drw2.allocate(e.drv, rq2.size() * 4u), ORBIQ_OK); REQUIRE_EQ(drs2.allocate(e.drv, sq2.size() * 2u), ORBIQ_OK);
+                REQUIRE_EQ(du6_0.allocate(e.drv, static_cast<size_t>(U0) * n_b256 * 192u), ORBIQ_OK); REQUIRE_EQ(du6s_0.allocate(e.drv, static_cast<size_t>(U0) * n_b256 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(du6_1.allocate(e.drv, static_cast<size_t>(U1) * n_b256 * 192u), ORBIQ_OK); REQUIRE_EQ(du6s_1.allocate(e.drv, static_cast<size_t>(U1) * n_b256 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(du6_2.allocate(e.drv, static_cast<size_t>(U2) * n_b256 * 192u), ORBIQ_OK); REQUIRE_EQ(du6s_2.allocate(e.drv, static_cast<size_t>(U2) * n_b256 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(du4_0.allocate(e.drv, static_cast<size_t>((U0 + 31u) >> 5u) * n_g64 * 64u * 16u), ORBIQ_OK);
+                REQUIRE_EQ(du4s_0.allocate(e.drv, static_cast<size_t>((U0 + 31u) >> 5u) * n_g64 * 32u * 4u), ORBIQ_OK);
+                REQUIRE_EQ(du4_1.allocate(e.drv, static_cast<size_t>((U1 + 31u) >> 5u) * n_g64 * 64u * 16u), ORBIQ_OK);
+                REQUIRE_EQ(du4s_1.allocate(e.drv, static_cast<size_t>((U1 + 31u) >> 5u) * n_g64 * 32u * 4u), ORBIQ_OK);
+                REQUIRE_EQ(du4_2.allocate(e.drv, static_cast<size_t>((U2 + 31u) >> 5u) * n_g64 * 64u * 16u), ORBIQ_OK);
+                REQUIRE_EQ(du4s_2.allocate(e.drv, static_cast<size_t>((U2 + 31u) >> 5u) * n_g64 * 32u * 4u), ORBIQ_OK);
+                REQUIRE_EQ(dxi8.allocate(e.drv, K), ORBIQ_OK); REQUIRE_EQ(dxsc.allocate(e.drv, n_b256 * 4u), ORBIQ_OK); REQUIRE_EQ(dxsum.allocate(e.drv, n_b256 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(dy0a.allocate(e.drv, U0 * 4u), ORBIQ_OK); REQUIRE_EQ(dy1a.allocate(e.drv, U1 * 4u), ORBIQ_OK); REQUIRE_EQ(dy2a.allocate(e.drv, U2 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(dy0b.allocate(e.drv, U0 * 4u), ORBIQ_OK); REQUIRE_EQ(dy1b.allocate(e.drv, U1 * 4u), ORBIQ_OK); REQUIRE_EQ(dy2b.allocate(e.drv, U2 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(drw0.copy_from_host(rq0.data(), drw0.size()), ORBIQ_OK); REQUIRE_EQ(drs0.copy_from_host(sq0.data(), drs0.size()), ORBIQ_OK);
+                REQUIRE_EQ(drw1.copy_from_host(rq1.data(), drw1.size()), ORBIQ_OK); REQUIRE_EQ(drs1.copy_from_host(sq1.data(), drs1.size()), ORBIQ_OK);
+                REQUIRE_EQ(drw2.copy_from_host(rq2.data(), drw2.size()), ORBIQ_OK); REQUIRE_EQ(drs2.copy_from_host(sq2.data(), drs2.size()), ORBIQ_OK);
+                REQUIRE_EQ(backend.unpack_q4_to_u6_b256(drw0.ptr(), drs0.ptr(), lut_q4, du6_0.ptr(), du6s_0.ptr(), U0, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.unpack_q4_to_u6_b256(drw1.ptr(), drs1.ptr(), lut_q4, du6_1.ptr(), du6s_1.ptr(), U1, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.unpack_q4_to_u6_b256(drw2.ptr(), drs2.ptr(), lut_q4, du6_2.ptr(), du6s_2.ptr(), U2, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.unpack_q4_to_u4_b64(drw0.ptr(), drs0.ptr(), lut_q4, du4_0.ptr(), du4s_0.ptr(), U0, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.unpack_q4_to_u4_b64(drw1.ptr(), drs1.ptr(), lut_q4, du4_1.ptr(), du4s_1.ptr(), U1, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.unpack_q4_to_u4_b64(drw2.ptr(), drs2.ptr(), lut_q4, du4_2.ptr(), du4s_2.ptr(), U2, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.rht256_quant_i8(d_x.ptr(), dxi8.ptr(), dxsc.ptr(), dxsum.ptr(), 1u, K, 0x99887766ULL, OMOE_RHT_FULL, e.stream.handle()), ORBIQ_OK);
+
+                REQUIRE_EQ(backend.dense_gemv_prerot_u6_triple(du6_0.ptr(), du6s_0.ptr(), dy0a.ptr(), U0, du6_1.ptr(), du6s_1.ptr(), dy1a.ptr(), U1, du6_2.ptr(), du6s_2.ptr(), dy2a.ptr(), U2, dxi8.ptr(), dxsc.ptr(), dxsum.ptr(), K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.dense_gemv_prerot_u6(du6_0.ptr(), du6s_0.ptr(), dxi8.ptr(), dxsc.ptr(), dxsum.ptr(), dy0b.ptr(), U0, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.dense_gemv_prerot_u6(du6_1.ptr(), du6s_1.ptr(), dxi8.ptr(), dxsc.ptr(), dxsum.ptr(), dy1b.ptr(), U1, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.dense_gemv_prerot_u6(du6_2.ptr(), du6s_2.ptr(), dxi8.ptr(), dxsc.ptr(), dxsum.ptr(), dy2b.ptr(), U2, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                std::vector<float> v0a(U0), v0b(U0), v1a(U1), v1b(U1), v2a(U2), v2b(U2);
+                REQUIRE_EQ(dy0a.copy_to_host(v0a.data(), U0 * 4u), ORBIQ_OK); REQUIRE_EQ(dy0b.copy_to_host(v0b.data(), U0 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(dy1a.copy_to_host(v1a.data(), U1 * 4u), ORBIQ_OK); REQUIRE_EQ(dy1b.copy_to_host(v1b.data(), U1 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(dy2a.copy_to_host(v2a.data(), U2 * 4u), ORBIQ_OK); REQUIRE_EQ(dy2b.copy_to_host(v2b.data(), U2 * 4u), ORBIQ_OK);
+                EXPECT_LE(max_abs_diff(v0a, v0b), 1e-5f); EXPECT_LE(max_abs_diff(v1a, v1b), 1e-5f); EXPECT_LE(max_abs_diff(v2a, v2b), 1e-5f);
+
+                REQUIRE_EQ(backend.dense_gemv_prerot_u4_triple(du4_0.ptr(), du4s_0.ptr(), dy0a.ptr(), U0, du4_1.ptr(), du4s_1.ptr(), dy1a.ptr(), U1, du4_2.ptr(), du4s_2.ptr(), dy2a.ptr(), U2, dxi8.ptr(), dxsc.ptr(), K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.dense_gemv_prerot_u4(du4_0.ptr(), du4s_0.ptr(), dxi8.ptr(), dxsc.ptr(), dy0b.ptr(), U0, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.dense_gemv_prerot_u4(du4_1.ptr(), du4s_1.ptr(), dxi8.ptr(), dxsc.ptr(), dy1b.ptr(), U1, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(backend.dense_gemv_prerot_u4(du4_2.ptr(), du4s_2.ptr(), dxi8.ptr(), dxsc.ptr(), dy2b.ptr(), U2, K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(dy0a.copy_to_host(v0a.data(), U0 * 4u), ORBIQ_OK); REQUIRE_EQ(dy0b.copy_to_host(v0b.data(), U0 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(dy1a.copy_to_host(v1a.data(), U1 * 4u), ORBIQ_OK); REQUIRE_EQ(dy1b.copy_to_host(v1b.data(), U1 * 4u), ORBIQ_OK);
+                REQUIRE_EQ(dy2a.copy_to_host(v2a.data(), U2 * 4u), ORBIQ_OK); REQUIRE_EQ(dy2b.copy_to_host(v2b.data(), U2 * 4u), ORBIQ_OK);
+                EXPECT_LE(max_abs_diff(v0a, v0b), 1e-5f); EXPECT_LE(max_abs_diff(v1a, v1b), 1e-5f); EXPECT_LE(max_abs_diff(v2a, v2b), 1e-5f);
+                REQUIRE_EQ(backend.dense_gemv_prerot_u4_pair(du4_0.ptr(), du4s_0.ptr(), dy0a.ptr(), U0, du4_2.ptr(), du4s_2.ptr(), dy2a.ptr(), U2, dxi8.ptr(), dxsc.ptr(), K, e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+                REQUIRE_EQ(dy0a.copy_to_host(v0a.data(), U0 * 4u), ORBIQ_OK); REQUIRE_EQ(dy2a.copy_to_host(v2a.data(), U2 * 4u), ORBIQ_OK);
+                EXPECT_LE(max_abs_diff(v0a, v0b), 1e-5f); EXPECT_LE(max_abs_diff(v2a, v2b), 1e-5f);
+                (void)M2;
+            }
+        }
+
         // 2. pack_f16_to_i8_b256 parity (`cos >= 0.9999` vs FP16 reference for MTP head_res replacement)
         {
             const uint32_t M = 256u, K = 2048u;
@@ -1874,6 +2148,134 @@ ORBIQ_TEST(CudaCodecs, U4b64SplitKPackF16AndFusedAluB1Parity) {
             std::vector<float> y_gen(M);
             REQUIRE_EQ(d_y.copy_to_host(y_gen.data(), y_gen.size() * sizeof(float)), ORBIQ_OK);
             EXPECT_LE(max_abs_diff(y_gen, y_ref_full), 1e-5f);
+        }
+    }
+
+    EXPECT_EQ(e.drv.live_alloc_bytes(), base_live);
+}
+
+ORBIQ_TEST(CudaCodecs, U6B256Tiled32ExactParity) {
+    auto& e = env();
+    const uint64_t base_live = e.drv.live_alloc_bytes();
+
+    {
+        CudaCodecBackend backend(e.drv, e.reg);
+
+        constexpr uint32_t M0 = 512u, M1 = 256u, M2 = 256u, M4 = 1056u, K = 2048u;
+        constexpr uint32_t n_b256 = K >> 8u;
+        const auto* lut_q4_tbl = e.reader.codec_table(OMOE_CODEC_Q4_KWT_L16);
+        REQUIRE_TRUE(lut_q4_tbl != nullptr && lut_q4_tbl->data.size == 4096u);
+        DeviceBuffer d_lut;
+        REQUIRE_EQ(d_lut.allocate(e.drv, 4096u), ORBIQ_OK);
+        REQUIRE_EQ(d_lut.copy_from_host(lut_q4_tbl->data.data, 4096u), ORBIQ_OK);
+        const CodecLutDevice lut = CodecLutDevice::for_q4_l16(d_lut.ptr(), 4096u, 1.0f);
+
+        auto make_u6 = [&](uint32_t M, uint32_t seed_add, DeviceBuffer& w_rm, DeviceBuffer& s_rm, DeviceBuffer& w_t32, DeviceBuffer& s_t32) {
+            std::vector<uint32_t> raw(static_cast<size_t>(M) * (K / 8u));
+            std::vector<uint16_t> sc(static_cast<size_t>(M) * n_b256);
+            for (size_t i = 0u; i < raw.size(); ++i) raw[i] = static_cast<uint32_t>(i * 0x9E3779B1u + seed_add);
+            for (size_t i = 0u; i < sc.size(); ++i)  sc[i] = (i & 1u) ? 0x3800u : 0x3500u;
+            DeviceBuffer dr, ds;
+            REQUIRE_EQ(dr.allocate(e.drv, raw.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(ds.allocate(e.drv, sc.size() * 2u), ORBIQ_OK);
+            REQUIRE_EQ(dr.copy_from_host(raw.data(), dr.size()), ORBIQ_OK);
+            REQUIRE_EQ(ds.copy_from_host(sc.data(), ds.size()), ORBIQ_OK);
+            REQUIRE_EQ(w_rm.allocate(e.drv, static_cast<size_t>(M) * n_b256 * 192u), ORBIQ_OK);
+            REQUIRE_EQ(s_rm.allocate(e.drv, static_cast<size_t>(M) * n_b256 * 4u), ORBIQ_OK);
+            REQUIRE_EQ(w_t32.allocate(e.drv, static_cast<size_t>(M) * n_b256 * 192u), ORBIQ_OK);
+            REQUIRE_EQ(s_t32.allocate(e.drv, static_cast<size_t>(M) * n_b256 * 4u), ORBIQ_OK);
+            REQUIRE_EQ(backend.unpack_q4_to_u6_b256(dr.ptr(), ds.ptr(), lut, w_rm.ptr(), s_rm.ptr(), M, K, e.stream.handle()), ORBIQ_OK);
+            REQUIRE_EQ(backend.unpack_q4_to_u6_b256_t32(dr.ptr(), ds.ptr(), lut, w_t32.ptr(), s_t32.ptr(), M, K, e.stream.handle()), ORBIQ_OK);
+        };
+
+        DeviceBuffer w0_rm, s0_rm, w0_t32, s0_t32;
+        DeviceBuffer w1_rm, s1_rm, w1_t32, s1_t32;
+        DeviceBuffer w2_rm, s2_rm, w2_t32, s2_t32;
+        DeviceBuffer w3_rm, s3_rm, w3_t32, s3_t32;
+        make_u6(M0, 0x1111u, w0_rm, s0_rm, w0_t32, s0_t32);
+        make_u6(M1, 0x2222u, w1_rm, s1_rm, w1_t32, s1_t32);
+        make_u6(M2, 0x3333u, w2_rm, s2_rm, w2_t32, s2_t32);
+        make_u6(M0, 0x4444u, w3_rm, s3_rm, w3_t32, s3_t32);
+
+        constexpr uint32_t max_N = 36u;
+        std::vector<float> h_x(static_cast<size_t>(max_N) * K);
+        fill_det_f32(h_x, 5150ULL);
+        DeviceBuffer d_x, d_xi8, d_xsc, d_xsum;
+        REQUIRE_EQ(d_x.allocate(e.drv, h_x.size() * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_xi8.allocate(e.drv, static_cast<size_t>(max_N) * K), ORBIQ_OK);
+        REQUIRE_EQ(d_xsc.allocate(e.drv, static_cast<size_t>(max_N) * n_b256 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_xsum.allocate(e.drv, static_cast<size_t>(max_N) * n_b256 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_x.copy_from_host(h_x.data(), d_x.size()), ORBIQ_OK);
+        REQUIRE_EQ(backend.rht256_quant_i8(d_x.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), max_N, K, 0x12345678ULL, OMOE_RHT_256, e.stream.handle()), ORBIQ_OK);
+
+        // 1. Single, pair, triple, gu_swiglu GEMV
+        DeviceBuffer d_yr0, d_yt0, d_yr1, d_yt1, d_yr2, d_yt2, d_act_r, d_act_t;
+        REQUIRE_EQ(d_yr0.allocate(e.drv, M0 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_yt0.allocate(e.drv, M0 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_yr1.allocate(e.drv, M1 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_yt1.allocate(e.drv, M1 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_yr2.allocate(e.drv, M2 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_yt2.allocate(e.drv, M2 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_act_r.allocate(e.drv, M0 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_act_t.allocate(e.drv, M0 * 4u), ORBIQ_OK);
+
+        REQUIRE_EQ(backend.dense_gemv_prerot_u6(w0_rm.ptr(), s0_rm.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_yr0.ptr(), M0, K, e.stream.handle(), false), ORBIQ_OK);
+        REQUIRE_EQ(backend.dense_gemv_prerot_u6(w0_t32.ptr(), s0_t32.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_yt0.ptr(), M0, K, e.stream.handle(), true), ORBIQ_OK);
+        REQUIRE_EQ(backend.dense_gemv_prerot_u6_gu_swiglu(w0_rm.ptr(), s0_rm.ptr(), w3_rm.ptr(), s3_rm.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_act_r.ptr(), M0, K, e.stream.handle(), false), ORBIQ_OK);
+        REQUIRE_EQ(backend.dense_gemv_prerot_u6_gu_swiglu(w0_t32.ptr(), s0_t32.ptr(), w3_t32.ptr(), s3_t32.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_act_t.ptr(), M0, K, e.stream.handle(), true), ORBIQ_OK);
+        REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+
+        std::vector<float> a(M0), b(M0);
+        REQUIRE_EQ(d_yr0.copy_to_host(a.data(), M0 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_yt0.copy_to_host(b.data(), M0 * 4u), ORBIQ_OK);
+        EXPECT_LE(max_abs_diff(a, b), 1e-5f);
+        REQUIRE_EQ(d_act_r.copy_to_host(a.data(), M0 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_act_t.copy_to_host(b.data(), M0 * 4u), ORBIQ_OK);
+        EXPECT_LE(max_abs_diff(a, b), 2e-4f);
+
+        REQUIRE_EQ(backend.dense_gemv_prerot_u6_pair(w0_rm.ptr(), s0_rm.ptr(), d_yr0.ptr(), M0, w1_rm.ptr(), s1_rm.ptr(), d_yr1.ptr(), M1, d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), K, e.stream.handle(), false), ORBIQ_OK);
+        REQUIRE_EQ(backend.dense_gemv_prerot_u6_pair(w0_t32.ptr(), s0_t32.ptr(), d_yt0.ptr(), M0, w1_t32.ptr(), s1_t32.ptr(), d_yt1.ptr(), M1, d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), K, e.stream.handle(), true), ORBIQ_OK);
+        REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+        std::vector<float> a1(M1), b1(M1);
+        REQUIRE_EQ(d_yr0.copy_to_host(a.data(), M0 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_yt0.copy_to_host(b.data(), M0 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_yr1.copy_to_host(a1.data(), M1 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_yt1.copy_to_host(b1.data(), M1 * 4u), ORBIQ_OK);
+        EXPECT_LE(max_abs_diff(a, b), 1e-5f);
+        EXPECT_LE(max_abs_diff(a1, b1), 1e-5f);
+
+        REQUIRE_EQ(backend.dense_gemv_prerot_u6_triple(w0_rm.ptr(), s0_rm.ptr(), d_yr0.ptr(), M0, w1_rm.ptr(), s1_rm.ptr(), d_yr1.ptr(), M1, w2_rm.ptr(), s2_rm.ptr(), d_yr2.ptr(), M2, d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), K, e.stream.handle(), false), ORBIQ_OK);
+        REQUIRE_EQ(backend.dense_gemv_prerot_u6_triple(w0_t32.ptr(), s0_t32.ptr(), d_yt0.ptr(), M0, w1_t32.ptr(), s1_t32.ptr(), d_yt1.ptr(), M1, w2_t32.ptr(), s2_t32.ptr(), d_yt2.ptr(), M2, d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), K, e.stream.handle(), true), ORBIQ_OK);
+        REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+        std::vector<float> a2(M2), b2(M2);
+        REQUIRE_EQ(d_yr2.copy_to_host(a2.data(), M2 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_yt2.copy_to_host(b2.data(), M2 * 4u), ORBIQ_OK);
+        EXPECT_LE(max_abs_diff(a2, b2), 1e-5f);
+
+        // 2. GEMM scalar (N=4) + TC bm16 (N=20) + TC bm32 (M=1056, N=36)
+        DeviceBuffer w4_rm, s4_rm, w4_t32, s4_t32;
+        make_u6(M4, 0x5555u, w4_rm, s4_rm, w4_t32, s4_t32);
+        DeviceBuffer d_gr, d_gt;
+        REQUIRE_EQ(d_gr.allocate(e.drv, static_cast<size_t>(max_N) * M4 * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_gt.allocate(e.drv, static_cast<size_t>(max_N) * M4 * 4u), ORBIQ_OK);
+        for (uint32_t N : {4u, 20u}) {
+            REQUIRE_EQ(backend.dense_gemm_prerot_u6(w0_rm.ptr(), s0_rm.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_gr.ptr(), N, M0, K, e.stream.handle(), false), ORBIQ_OK);
+            REQUIRE_EQ(backend.dense_gemm_prerot_u6(w0_t32.ptr(), s0_t32.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_gt.ptr(), N, M0, K, e.stream.handle(), true), ORBIQ_OK);
+            REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+            std::vector<float> gr(static_cast<size_t>(N) * M0), gt(static_cast<size_t>(N) * M0);
+            REQUIRE_EQ(d_gr.copy_to_host(gr.data(), gr.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_gt.copy_to_host(gt.data(), gt.size() * 4u), ORBIQ_OK);
+            EXPECT_LE(max_abs_diff(gr, gt), 1e-5f);
+        }
+        {
+            const uint32_t N = 36u;
+            REQUIRE_EQ(backend.dense_gemm_prerot_u6(w4_rm.ptr(), s4_rm.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_gr.ptr(), N, M4, K, e.stream.handle(), false), ORBIQ_OK);
+            REQUIRE_EQ(backend.dense_gemm_prerot_u6(w4_t32.ptr(), s4_t32.ptr(), d_xi8.ptr(), d_xsc.ptr(), d_xsum.ptr(), d_gt.ptr(), N, M4, K, e.stream.handle(), true), ORBIQ_OK);
+            REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+            std::vector<float> gr(static_cast<size_t>(N) * M4), gt(static_cast<size_t>(N) * M4);
+            REQUIRE_EQ(d_gr.copy_to_host(gr.data(), gr.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_gt.copy_to_host(gt.data(), gt.size() * 4u), ORBIQ_OK);
+            EXPECT_LE(max_abs_diff(gr, gt), 1e-5f);
         }
     }
 

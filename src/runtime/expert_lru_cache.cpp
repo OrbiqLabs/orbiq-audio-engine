@@ -99,13 +99,28 @@ orbiq_status_t ExpertLruCache::init(
         free_list_.push_back(i - 1u);
     }
 
-    lru_head_          = kInvalidSlot;
-    lru_tail_          = kInvalidSlot;
-    resident_count_    = 0u;
-    current_epoch_     = 1ULL;
+    lru_head_           = kInvalidSlot;
+    lru_tail_           = kInvalidSlot;
+    freq_heads_.fill(kInvalidSlot);
+    freq_tails_.fill(kInvalidSlot);
+    resident_count_     = 0u;
+    quarantined_count_  = 0u;
+    quarantine_reserve_ = 0u;
+    staged_patches_.clear();
+    current_epoch_      = 1ULL;
     borrow_active_     = false;
     borrow_tail_end_   = slab_bytes;
     active_borrows_.clear();
+    patch_ring_cursor_ = 0u;
+    for (uint32_t r = 0u; r < kPatchRingSlots; ++r) {
+        constexpr size_t kPatchSlotBytes = 256u * sizeof(StagedPatch);
+        if ((st = h_patch_ring_[r].allocate(driver, kPatchSlotBytes, cuda::kCuMemHostAllocPortable)) != ORBIQ_OK ||
+            (st = d_patch_ring_[r].allocate(driver, kPatchSlotBytes)) != ORBIQ_OK) {
+            if (err_out) *err_out = "ExpertLruCache: failed allocating patch ring buffers";
+            shutdown();
+            return st;
+        }
+    }
     reset_stats();
 
     initialized_ = true;
@@ -122,6 +137,12 @@ void ExpertLruCache::shutdown() noexcept {
     }
     active_borrows_.clear();
     borrow_active_ = false;
+    staged_patches_.clear();
+    for (uint32_t r = 0u; r < kPatchRingSlots; ++r) {
+        d_patch_ring_[r].free();
+        h_patch_ring_[r].free();
+    }
+    patch_ring_cursor_ = 0u;
     h_table_       = nullptr;
     h_table_pinned_.free();
     d_table_.free();
@@ -131,15 +152,24 @@ void ExpertLruCache::shutdown() noexcept {
     has_uva_fallback_ = false;
     slots_.clear();
     free_list_.clear();
-    driver_            = nullptr;
-    initialized_       = false;
-    num_layers_        = 0u;
-    experts_per_layer_ = 0u;
-    capacity_slots_    = 0u;
-    usable_slots_      = 0u;
-    resident_count_    = 0u;
-    lru_head_          = kInvalidSlot;
-    lru_tail_          = kInvalidSlot;
+    driver_             = nullptr;
+    initialized_        = false;
+    num_layers_         = 0u;
+    experts_per_layer_  = 0u;
+    capacity_slots_     = 0u;
+    usable_slots_       = 0u;
+    resident_count_     = 0u;
+    quarantined_count_  = 0u;
+    quarantine_reserve_ = 0u;
+    lru_head_           = kInvalidSlot;
+    lru_tail_           = kInvalidSlot;
+    freq_heads_.fill(kInvalidSlot);
+    freq_tails_.fill(kInvalidSlot);
+}
+
+uint32_t ExpertLruCache::bucket_for_freq(uint32_t f) noexcept {
+    if (f < 64u) return f;
+    return 64u + std::min<uint32_t>((f - 64u) >> 2u, 63u);
 }
 
 size_t ExpertLruCache::flat_index(uint32_t layer_idx, uint32_t expert_idx) const noexcept {
@@ -198,6 +228,39 @@ void ExpertLruCache::lru_push_front(uint32_t idx) noexcept {
     lru_head_ = idx;
 }
 
+void ExpertLruCache::freq_unlink(uint32_t idx) noexcept {
+    SlotMeta& m = slots_[idx];
+    const uint32_t b = m.freq_bucket;
+    if (b < kNumFreqBuckets) {
+        if (m.freq_prev != kInvalidSlot) {
+            slots_[m.freq_prev].freq_next = m.freq_next;
+        } else if (freq_heads_[b] == idx) {
+            freq_heads_[b] = m.freq_next;
+        }
+        if (m.freq_next != kInvalidSlot) {
+            slots_[m.freq_next].freq_prev = m.freq_prev;
+        } else if (freq_tails_[b] == idx) {
+            freq_tails_[b] = m.freq_prev;
+        }
+    }
+    m.freq_prev = kInvalidSlot;
+    m.freq_next = kInvalidSlot;
+}
+
+void ExpertLruCache::freq_push_front(uint32_t idx, uint32_t bucket) noexcept {
+    if (bucket >= kNumFreqBuckets) bucket = kNumFreqBuckets - 1u;
+    SlotMeta& m = slots_[idx];
+    m.freq_bucket = bucket;
+    m.freq_prev   = kInvalidSlot;
+    m.freq_next   = freq_heads_[bucket];
+    if (freq_heads_[bucket] != kInvalidSlot) {
+        slots_[freq_heads_[bucket]].freq_prev = idx;
+    } else {
+        freq_tails_[bucket] = idx;
+    }
+    freq_heads_[bucket] = idx;
+}
+
 uint32_t ExpertLruCache::pick_victim_slot() const noexcept {
     // Walk from LRU tail toward head, strictly refusing to evict any slot touched in the
     // current layer epoch (`last_epoch >= current_epoch_`) or borrowed by DAC.
@@ -209,19 +272,35 @@ uint32_t ExpertLruCache::pick_victim_slot() const noexcept {
 }
 
 uint32_t ExpertLruCache::pick_lfu_victim_slot(uint32_t candidate_freq) const noexcept {
-    // True global LFU over LRU tail: scan resident slots from LRU tail toward head and evict
-    // the lowest-frequency slot strictly below `candidate_freq` (prevents 1-off thrashing while
-    // converging rapidly to the oracle working set).
+    // O(1) bucketed Decayed-LFU + LRU tie-break: scan lowest non-empty frequency buckets
+    // up to `bucket_for_freq(candidate_freq)` from each bucket's LRU tail.
+    const uint32_t cand_b = bucket_for_freq(candidate_freq);
+    for (uint32_t b = 0u; b < cand_b; ++b) {
+        for (uint32_t cur = freq_tails_[b]; cur != kInvalidSlot; cur = slots_[cur].freq_prev) {
+            if (cur >= usable_slots_ || !slots_[cur].occupied) continue;
+            if (slots_[cur].last_epoch >= current_epoch_) continue;
+            if (slots_[cur].freq < candidate_freq) return cur;
+        }
+    }
     uint32_t best_slot = kInvalidSlot;
     uint32_t best_freq = candidate_freq;
     uint32_t scanned   = 0u;
-    for (uint32_t cur = lru_tail_; cur != kInvalidSlot && scanned < usable_slots_; cur = slots_[cur].lru_prev, ++scanned) {
+    for (uint32_t cur = freq_tails_[cand_b]; cur != kInvalidSlot && scanned < 64u;
+         cur = slots_[cur].freq_prev, ++scanned) {
         if (cur >= usable_slots_ || !slots_[cur].occupied) continue;
         if (slots_[cur].last_epoch >= current_epoch_) continue;
-        if (slots_[cur].freq < best_freq) {
-            best_freq = slots_[cur].freq;
+        const uint64_t age = current_epoch_ - slots_[cur].last_epoch;
+        const uint32_t eff_f = (age > 1024ULL)
+            ? 1u
+            : ((age > 64ULL) ? std::max<uint32_t>(1u, slots_[cur].freq >> 1u) : slots_[cur].freq);
+        if (eff_f < best_freq) {
+            best_freq = eff_f;
             best_slot = cur;
-            if (best_freq <= 1u) break;
+        } else if (best_slot == kInvalidSlot && candidate_freq >= 2u &&
+                   eff_f == candidate_freq &&
+                   slots_[cur].last_epoch + 64ULL < current_epoch_) {
+            // Replace stale equal-frequency resident untouched for >= 256 epochs
+            best_slot = cur;
         }
     }
     return best_slot;
@@ -231,6 +310,7 @@ void ExpertLruCache::evict_slot_internal(uint32_t slot_idx, cuda::StreamHandle s
     SlotMeta& m = slots_[slot_idx];
     if (!m.occupied) return;
     lru_unlink(slot_idx);
+    freq_unlink(slot_idx);
     const size_t fi = flat_index(m.layer_idx, m.expert_idx);
     if (expert_to_slot_[fi] == slot_idx) {
         expert_to_slot_[fi] = kInvalidSlot;
@@ -327,7 +407,7 @@ orbiq_status_t ExpertLruCache::acquire_slot_for_expert(
     while (!free_list_.empty()) {
         const uint32_t cand = free_list_.back();
         free_list_.pop_back();
-        if (cand < usable_slots_ && !slots_[cand].occupied) {
+        if (cand < usable_slots_ && !slots_[cand].occupied && !slots_[cand].quarantined) {
             sidx = cand;
             break;
         }
@@ -346,8 +426,10 @@ orbiq_status_t ExpertLruCache::acquire_slot_for_expert(
     m.occupied    = true;
     m.layer_idx   = layer_idx;
     m.expert_idx  = expert_idx;
+    m.freq        = std::max<uint32_t>(m.freq, 1u);
     m.last_epoch  = current_epoch_;
     lru_push_front(sidx);
+    freq_push_front(sidx, bucket_for_freq(m.freq));
     expert_to_slot_[fi] = sidx;
     ++resident_count_;
 
@@ -355,6 +437,7 @@ orbiq_status_t ExpertLruCache::acquire_slot_for_expert(
     const orbiq_status_t st = write_device_slot(layer_idx, expert_idx, dev_slot, stream);
     if (st != ORBIQ_OK) {
         lru_unlink(sidx);
+        freq_unlink(sidx);
         m.occupied   = false;
         m.freq       = 0u;
         m.last_epoch = 0ULL;
@@ -426,8 +509,14 @@ bool ExpertLruCache::record_external_access(uint32_t layer_idx, uint32_t expert_
         return false;
     }
     ++hits_;
-    slots_[sidx].last_epoch = current_epoch_;
-    if (slots_[sidx].freq < 0xFFFFFFFEu) ++slots_[sidx].freq;
+    SlotMeta& m = slots_[sidx];
+    m.last_epoch = current_epoch_;
+    if (m.freq < 255u) ++m.freq;
+    const uint32_t nb = bucket_for_freq(m.freq);
+    if (nb != m.freq_bucket || freq_heads_[nb] != sidx) {
+        freq_unlink(sidx);
+        freq_push_front(sidx, nb);
+    }
     if (lru_head_ != sidx) {
         lru_unlink(sidx);
         lru_push_front(sidx);
@@ -436,8 +525,15 @@ bool ExpertLruCache::record_external_access(uint32_t layer_idx, uint32_t expert_
 }
 
 void ExpertLruCache::decay_frequencies() noexcept {
-    for (auto& m : slots_) {
-        if (m.occupied && m.freq > 1u) m.freq >>= 1u;
+    for (uint32_t sidx = 0u; sidx < usable_slots_; ++sidx) {
+        SlotMeta& m = slots_[sidx];
+        if (!m.occupied || m.freq <= 1u) continue;
+        m.freq = std::max<uint32_t>(1u, m.freq >> 1u);
+        const uint32_t nb = bucket_for_freq(m.freq);
+        if (nb != m.freq_bucket) {
+            freq_unlink(sidx);
+            freq_push_front(sidx, nb);
+        }
     }
 }
 
@@ -462,7 +558,12 @@ orbiq_status_t ExpertLruCache::acquire_slot_for_lfu(
     uint32_t sidx = expert_to_slot_[fi];
     if (sidx != kInvalidSlot && sidx < usable_slots_ && slots_[sidx].occupied) {
         slots_[sidx].last_epoch = current_epoch_;
-        slots_[sidx].freq       = std::max(slots_[sidx].freq, candidate_freq);
+        slots_[sidx].freq       = std::min<uint32_t>(255u, std::max(slots_[sidx].freq, candidate_freq));
+        const uint32_t nb       = bucket_for_freq(slots_[sidx].freq);
+        if (nb != slots_[sidx].freq_bucket || freq_heads_[nb] != sidx) {
+            freq_unlink(sidx);
+            freq_push_front(sidx, nb);
+        }
         if (lru_head_ != sidx) {
             lru_unlink(sidx);
             lru_push_front(sidx);
@@ -471,12 +572,13 @@ orbiq_status_t ExpertLruCache::acquire_slot_for_lfu(
         return ORBIQ_OK;
     }
 
-    // Pull a usable free slot first (no eviction).
+    // Pull a usable free slot first ONLY above quarantine_reserve_ so staged decode promotions
+    // never find `free_list_` starved after bulk prefill promotions.
     sidx = kInvalidSlot;
-    while (!free_list_.empty()) {
+    while (free_list_.size() > static_cast<size_t>(quarantine_reserve_)) {
         const uint32_t cand = free_list_.back();
         free_list_.pop_back();
-        if (cand < usable_slots_ && !slots_[cand].occupied) {
+        if (cand < usable_slots_ && !slots_[cand].occupied && !slots_[cand].quarantined) {
             sidx = cand;
             break;
         }
@@ -495,9 +597,10 @@ orbiq_status_t ExpertLruCache::acquire_slot_for_lfu(
     m.occupied    = true;
     m.layer_idx   = layer_idx;
     m.expert_idx  = expert_idx;
-    m.freq        = std::max<uint32_t>(candidate_freq, 1u);
+    m.freq        = std::min<uint32_t>(255u, std::max<uint32_t>(candidate_freq, 1u));
     m.last_epoch  = current_epoch_;
     lru_push_front(sidx);
+    freq_push_front(sidx, bucket_for_freq(m.freq));
     expert_to_slot_[fi] = sidx;
     ++resident_count_;
 
@@ -505,6 +608,7 @@ orbiq_status_t ExpertLruCache::acquire_slot_for_lfu(
     const orbiq_status_t st = write_device_slot(layer_idx, expert_idx, dev_slot, stream);
     if (st != ORBIQ_OK) {
         lru_unlink(sidx);
+        freq_unlink(sidx);
         m.occupied   = false;
         m.freq       = 0u;
         m.last_epoch = 0ULL;
@@ -523,6 +627,196 @@ orbiq_status_t ExpertLruCache::acquire_slot_for_lfu(
     return ORBIQ_OK;
 }
 
+orbiq_status_t ExpertLruCache::acquire_slot_staged_lfu(
+    uint32_t                layer_idx,
+    uint32_t                expert_idx,
+    uint32_t                n_active,
+    uint32_t                down_padded_k,
+    uint32_t                candidate_freq,
+    cuda::DeviceExpertSlot* out_dst_slot,
+    uint32_t*               out_dst_slot_idx,
+    uint32_t*               out_evicted_slot_idx,
+    bool*                   out_acquired,
+    std::string*            err_out
+) {
+    if (out_acquired) *out_acquired = false;
+    if (out_dst_slot_idx) *out_dst_slot_idx = kInvalidSlot;
+    if (out_evicted_slot_idx) *out_evicted_slot_idx = kInvalidSlot;
+    if (!initialized_ || layer_idx >= num_layers_ || expert_idx >= experts_per_layer_ || !out_dst_slot) {
+        if (err_out) *err_out = "ExpertLruCache::acquire_slot_staged_lfu invalid arg";
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+
+    const size_t fi = flat_index(layer_idx, expert_idx);
+    const uint32_t cur_sidx = expert_to_slot_[fi];
+    if (cur_sidx != kInvalidSlot && cur_sidx < usable_slots_ && slots_[cur_sidx].occupied) {
+        slots_[cur_sidx].last_epoch = current_epoch_;
+        slots_[cur_sidx].freq       = std::min<uint32_t>(255u, std::max(slots_[cur_sidx].freq, candidate_freq));
+        const uint32_t nb = bucket_for_freq(slots_[cur_sidx].freq);
+        if (nb != slots_[cur_sidx].freq_bucket || freq_heads_[nb] != cur_sidx) {
+            freq_unlink(cur_sidx);
+            freq_push_front(cur_sidx, nb);
+        }
+        *out_dst_slot = h_table_[fi];
+        return ORBIQ_OK;
+    }
+
+    // Must always keep at least one clean free slot off `d_table_` for zero-race copy_stream writes!
+    uint32_t dst_sidx = kInvalidSlot;
+    while (!free_list_.empty()) {
+        const uint32_t cand = free_list_.back();
+        if (cand < usable_slots_ && !slots_[cand].occupied && !slots_[cand].quarantined) {
+            dst_sidx = cand;
+            break;
+        }
+        free_list_.pop_back();
+    }
+    if (dst_sidx == kInvalidSlot) {
+        // All reserve swap slots currently busy in flight; skip without risking race.
+        return ORBIQ_OK;
+    }
+
+    // Check if we must evict a resident cold victim so total resident <= usable - quarantine_reserve_
+    uint32_t evicted_sidx = kInvalidSlot;
+    if (free_list_.size() <= static_cast<size_t>(quarantine_reserve_)) {
+        evicted_sidx = pick_lfu_victim_slot(candidate_freq);
+        if (evicted_sidx == kInvalidSlot) {
+            return ORBIQ_OK;
+        }
+    }
+    free_list_.pop_back();
+
+    if (evicted_sidx != kInvalidSlot) {
+        SlotMeta& vm = slots_[evicted_sidx];
+        lru_unlink(evicted_sidx);
+        freq_unlink(evicted_sidx);
+        const size_t vfi = flat_index(vm.layer_idx, vm.expert_idx);
+        if (expert_to_slot_[vfi] == evicted_sidx) {
+            expert_to_slot_[vfi] = kInvalidSlot;
+            h_table_[vfi] = (has_uva_fallback_ && vfi < uva_fallback_.size())
+                ? uva_fallback_[vfi]
+                : cuda::DeviceExpertSlot{};
+            staged_patches_.push_back(StagedPatch{static_cast<uint32_t>(vfi), 0u, h_table_[vfi]});
+        }
+        vm.occupied    = false;
+        vm.quarantined = true;
+        vm.freq        = 0u;
+        vm.last_epoch  = 0ULL;
+        if (resident_count_ > 0u) --resident_count_;
+        ++quarantined_count_;
+        ++evictions_;
+    }
+
+    SlotMeta& m   = slots_[dst_sidx];
+    m.occupied    = true;
+    m.layer_idx   = layer_idx;
+    m.expert_idx  = expert_idx;
+    m.freq        = std::min<uint32_t>(255u, std::max<uint32_t>(candidate_freq, 1u));
+    m.last_epoch  = current_epoch_;
+    lru_push_front(dst_sidx);
+    freq_push_front(dst_sidx, bucket_for_freq(m.freq));
+    expert_to_slot_[fi] = dst_sidx;
+    ++resident_count_;
+
+    const cuda::DeviceExpertSlot dev_slot = make_slot_ptrs(dst_sidx, n_active, down_padded_k);
+    h_table_[fi] = dev_slot;
+    staged_patches_.push_back(StagedPatch{static_cast<uint32_t>(fi), 0u, dev_slot});
+
+    *out_dst_slot = dev_slot;
+    if (out_dst_slot_idx) *out_dst_slot_idx = dst_sidx;
+    if (out_evicted_slot_idx) *out_evicted_slot_idx = evicted_sidx;
+    if (out_acquired) *out_acquired = true;
+    return ORBIQ_OK;
+}
+
+void ExpertLruCache::rollback_staged_slot(uint32_t layer_idx, uint32_t expert_idx, uint32_t dst_slot_idx) noexcept {
+    if (!initialized_ || dst_slot_idx >= usable_slots_) return;
+    const size_t fi = flat_index(layer_idx, expert_idx);
+    SlotMeta& m = slots_[dst_slot_idx];
+    if (m.occupied && m.layer_idx == layer_idx && m.expert_idx == expert_idx) {
+        lru_unlink(dst_slot_idx);
+        freq_unlink(dst_slot_idx);
+        m.occupied   = false;
+        m.freq       = 0u;
+        m.last_epoch = 0ULL;
+        if (expert_to_slot_[fi] == dst_slot_idx) expert_to_slot_[fi] = kInvalidSlot;
+        h_table_[fi] = (has_uva_fallback_ && fi < uva_fallback_.size())
+            ? uva_fallback_[fi]
+            : cuda::DeviceExpertSlot{};
+        if (resident_count_ > 0u) --resident_count_;
+        free_list_.push_back(dst_slot_idx);
+        staged_patches_.push_back(StagedPatch{static_cast<uint32_t>(fi), 0u, h_table_[fi]});
+    }
+}
+
+void ExpertLruCache::retire_slot(uint32_t slot_idx) noexcept {
+    if (!initialized_ || slot_idx >= capacity_slots_) return;
+    SlotMeta& m = slots_[slot_idx];
+    if (!m.quarantined) return;
+    m.quarantined = false;
+    if (quarantined_count_ > 0u) --quarantined_count_;
+    if (slot_idx < usable_slots_ && !m.occupied) {
+        free_list_.push_back(slot_idx);
+    }
+}
+
+void ExpertLruCache::retire_all_quarantined() noexcept {
+    if (!initialized_) return;
+    for (uint32_t s = 0u; s < capacity_slots_; ++s) {
+        if (slots_[s].quarantined) {
+            slots_[s].quarantined = false;
+            if (s < usable_slots_ && !slots_[s].occupied) {
+                free_list_.push_back(s);
+            }
+        }
+    }
+    quarantined_count_ = 0u;
+    staged_patches_.clear();
+}
+
+orbiq_status_t ExpertLruCache::prepare_staged_patches_h2d_async(
+    cuda::StreamHandle stream,
+    cuda::DevicePtr*   out_d_patches,
+    uint32_t*          out_count,
+    std::string*       err_out
+) {
+    if (out_d_patches) *out_d_patches = 0ULL;
+    if (out_count) *out_count = 0u;
+    if (!initialized_ || !driver_) return ORBIQ_ERR_INVALID_ARG;
+    if (staged_patches_.empty()) return ORBIQ_OK;
+
+    const uint32_t count = static_cast<uint32_t>(staged_patches_.size());
+    const size_t bytes = staged_patches_.size() * sizeof(StagedPatch);
+    const uint32_t rslot = patch_ring_cursor_;
+    patch_ring_cursor_ = (patch_ring_cursor_ + 1u) % kPatchRingSlots;
+    cuda::PinnedBuffer& hp = h_patch_ring_[rslot];
+    cuda::DeviceBuffer& dp = d_patch_ring_[rslot];
+    if (hp.size() < bytes || dp.size() < bytes) {
+        if (stream) (void)driver_->stream_synchronize(stream);
+        const size_t cap = std::max<size_t>(bytes, 256u * sizeof(StagedPatch));
+        orbiq_status_t st = hp.allocate(*driver_, cap, cuda::kCuMemHostAllocPortable);
+        if (st != ORBIQ_OK) {
+            if (err_out) *err_out = "ExpertLruCache: failed allocating pinned patch buffer";
+            return st;
+        }
+        st = dp.allocate(*driver_, cap);
+        if (st != ORBIQ_OK) {
+            if (err_out) *err_out = "ExpertLruCache: failed allocating device patch buffer";
+            return st;
+        }
+    }
+    std::memcpy(hp.host_ptr(), staged_patches_.data(), bytes);
+    staged_patches_.clear();
+    const orbiq_status_t st = driver_->memcpy_htod_async(dp.ptr(), hp.host_ptr(), bytes, stream);
+    if (st != ORBIQ_OK) {
+        if (err_out) *err_out = "ExpertLruCache: failed copying staged table patches";
+        return st;
+    }
+    if (out_d_patches) *out_d_patches = dp.ptr();
+    if (out_count) *out_count = count;
+    return ORBIQ_OK;
+}
+
 void ExpertLruCache::release_expert_slot(
     uint32_t           layer_idx,
     uint32_t           expert_idx,
@@ -534,6 +828,7 @@ void ExpertLruCache::release_expert_slot(
     if (sidx == kInvalidSlot || sidx >= capacity_slots_ || !slots_[sidx].occupied) return;
 
     lru_unlink(sidx);
+    freq_unlink(sidx);
     slots_[sidx].occupied   = false;
     slots_[sidx].freq       = 0u;
     slots_[sidx].last_epoch = 0ULL;
@@ -625,7 +920,7 @@ audio::DacTransientAllocator ExpertLruCache::make_dac_borrow_allocator(
                         free_list_.reserve(usable_slots_);
                         for (uint32_t s = usable_slots_; s > 0u; --s) {
                             const uint32_t idx = s - 1u;
-                            if (!slots_[idx].occupied) {
+                            if (!slots_[idx].occupied && !slots_[idx].quarantined) {
                                 free_list_.push_back(idx);
                             }
                         }
@@ -654,7 +949,7 @@ audio::DacTransientAllocator ExpertLruCache::make_dac_borrow_allocator(
         free_list_.reserve(capacity_slots_);
         for (uint32_t s = capacity_slots_; s > 0u; --s) {
             const uint32_t idx = s - 1u;
-            if (!slots_[idx].occupied) {
+            if (!slots_[idx].occupied && !slots_[idx].quarantined) {
                 free_list_.push_back(idx);
             }
         }
@@ -675,11 +970,37 @@ ExpertCacheStats ExpertLruCache::stats() const noexcept {
     return s;
 }
 
+uint32_t ExpertLruCache::min_victim_freq() const noexcept {
+    if (!initialized_) return 0u;
+    for (uint32_t b = 0u; b < kNumFreqBuckets; ++b) {
+        uint32_t scanned = 0u;
+        for (uint32_t cur = freq_tails_[b]; cur != kInvalidSlot && scanned < 32u;
+             cur = slots_[cur].freq_prev, ++scanned) {
+            if (cur >= usable_slots_ || !slots_[cur].occupied) continue;
+            if (slots_[cur].last_epoch >= current_epoch_) continue;
+            return slots_[cur].freq;
+        }
+    }
+    return 0u;
+}
+
 void ExpertLruCache::reset_stats() noexcept {
     hits_              = 0ULL;
     misses_            = 0ULL;
     evictions_         = 0ULL;
     transient_borrows_ = 0ULL;
+}
+
+void ExpertLruCache::copy_resident_mask(std::vector<uint8_t>& out_mask) const {
+    const size_t total = static_cast<size_t>(num_layers_) * experts_per_layer_;
+    out_mask.assign(total, 0u);
+    if (!initialized_) return;
+    for (size_t fi = 0u; fi < total && fi < expert_to_slot_.size(); ++fi) {
+        const uint32_t s = expert_to_slot_[fi];
+        if (s != kInvalidSlot && s < usable_slots_ && slots_[s].occupied) {
+            out_mask[fi] = 1u;
+        }
+    }
 }
 
 } // namespace orbiq::runtime

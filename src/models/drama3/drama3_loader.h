@@ -32,11 +32,13 @@ struct Drama3LinearWeight {
     cuda::DevicePtr      scales      = 0ULL;
     cuda::CodecLutDevice lut{};
     DenseUnpackMode      unpack_mode = DenseUnpackMode::None;
+    bool                 is_tiled32  = false;
 
     bool valid() const noexcept { return w_tiles != 0ULL && M > 0u && K > 0u; }
-    bool is_i8_b256() const noexcept { return unpack_mode == DenseUnpackMode::I8_b256; }
-    bool is_u6_b256() const noexcept { return unpack_mode == DenseUnpackMode::U6_b256; }
-    bool is_u4_b64()  const noexcept { return unpack_mode == DenseUnpackMode::U4_b64; }
+    bool is_i8_b256()     const noexcept { return unpack_mode == DenseUnpackMode::I8_b256; }
+    bool is_u6_b256()     const noexcept { return unpack_mode == DenseUnpackMode::U6_b256; }
+    bool is_u6_b256_t32() const noexcept { return unpack_mode == DenseUnpackMode::U6_b256 && is_tiled32; }
+    bool is_u4_b64()      const noexcept { return unpack_mode == DenseUnpackMode::U4_b64; }
 };
 
 // GPU-resident 1D auxiliary tensor (RMSNorm weights, conv1d weights, A_log, dt_bias, shared_gate).
@@ -97,8 +99,9 @@ struct Drama3MtpLayer {
     uint32_t emb_vocab_rows = 0u;
     bool     emb_on_host    = true;
 
-    const format::OmoeTensorView* emb_view   = nullptr; // Zero-copy mmap view (FP16)
-    cuda::DevicePtr               d_emb_f16  = 0ULL;    // Resident GPU FP16 when !emb_on_host
+    const format::OmoeTensorView* emb_view      = nullptr; // Zero-copy mmap view (FP16)
+    cuda::DevicePtr               d_emb_f16     = 0ULL;    // Resident GPU FP16 when !emb_on_host
+    cuda::DevicePtr               d_emb_uva_f16 = 0ULL;    // Zero-VRAM host UVA FP16 when emb_on_host
 
     Drama3AuxVec       enorm;
     Drama3AuxVec       hnorm;
@@ -162,6 +165,12 @@ public:
     cuda::DevicePtr                        d_mtp_cb_embed_f16(uint32_t mtp_layer_idx) const noexcept {
         return (mtp_layer_idx < mtp_layers_.size()) ? mtp_layers_[mtp_layer_idx].d_emb_f16 : 0ULL;
     }
+    cuda::DevicePtr                        d_mtp_uva_embed_f16(uint32_t mtp_layer_idx) const noexcept {
+        return (mtp_layer_idx < mtp_layers_.size()) ? mtp_layers_[mtp_layer_idx].d_emb_uva_f16 : 0ULL;
+    }
+    cuda::DevicePtr                        d_cb_emb_uva() const noexcept { return d_cb_emb_uva_; }
+    uint32_t                               cb_emb_uva_start_cb() const noexcept { return cb_emb_uva_start_cb_; }
+    uint32_t                               cb_emb_uva_rows() const noexcept { return cb_emb_uva_rows_; }
     size_t                                 mtp_cb_embed_bytes() const noexcept { return mtp_cb_embed_bytes_; }
     const std::vector<Drama3BackboneLayer>& layers() const noexcept { return layers_; }
     const std::vector<Drama3MtpLayer>&     mtp_layers() const noexcept { return mtp_layers_; }
@@ -267,6 +276,11 @@ private:
     int32_t                           sem_embed_end_id_   = -1;
     int32_t                           sem_embed_eos_id_   = -1;
     uint32_t                          sem_embed_eos_row_  = 0u;
+
+    cuda::PinnedBuffer                h_decode_uva_emb_;
+    cuda::DevicePtr                   d_cb_emb_uva_         = 0ULL;
+    uint32_t                          cb_emb_uva_start_cb_  = 0u;
+    uint32_t                          cb_emb_uva_rows_      = 0u;
 
     Drama3LinearWeight                embed_gpu_{};
     Drama3AuxVec                      final_norm_{};

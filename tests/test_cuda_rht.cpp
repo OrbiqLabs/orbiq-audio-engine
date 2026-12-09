@@ -241,6 +241,15 @@ ORBIQ_TEST(CudaRht, ZeroLocalSpillAuditAndZeroDimLaunchRejection) {
     const auto* red_attr = e.reg.get_attributes("moe_reduce_slots_f32");
     REQUIRE_TRUE(red_attr != nullptr);
     EXPECT_EQ(red_attr->local_bytes, 0);
+    const auto* axr_attr = e.reg.get_attributes("rht_axpy_rmsnorm_quant_i8_k2048");
+    REQUIRE_TRUE(axr_attr != nullptr);
+    EXPECT_EQ(axr_attr->local_bytes, 0);
+    const auto* mtpf_attr = e.reg.get_attributes("mtp_eh_cat_rht256_quant_i8_k2048");
+    REQUIRE_TRUE(mtpf_attr != nullptr);
+    EXPECT_EQ(mtpf_attr->local_bytes, 0);
+    const auto* gdn256_attr = e.reg.get_attributes("orbiq_gdn_gnorm_rht256_quant_i8_k4096");
+    REQUIRE_TRUE(gdn256_attr != nullptr);
+    EXPECT_EQ(gdn256_attr->local_bytes, 0);
 
     // CudaDriver::launch_kernel MUST reject zero grid or block dimensions with ORBIQ_ERR_INVALID_ARG.
     FunctionHandle fn = e.reg.get_func("rht256_f32_kernel");
@@ -418,6 +427,122 @@ ORBIQ_TEST(CudaRht, QuantZeroBlockAndParity) {
                                      std::vector<float>(h_ref.begin(), h_ref.begin() + K), n_blk);
         verify_q2_blocks_against_ref(h_q, h_sc, h_sum, K, n_blk,
                                      std::vector<float>(h_ref.begin() + K, h_ref.end()), n_blk);
+    }
+
+    // rht_full_rmsnorm_quant_i8_k2048
+    {
+        FunctionHandle fn = e.reg.get_func("rht_full_rmsnorm_quant_i8_k2048");
+        REQUIRE_TRUE(fn != nullptr);
+        std::vector<float> h_w(K);
+        fill_det_f32(h_w, 7777ULL);
+        DeviceBuffer d_w, d_norm_out;
+        REQUIRE_EQ(d_w.allocate(e.drv, K * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(d_norm_out.allocate(e.drv, rows * K * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(d_w.copy_from_host(h_w.data(), d_w.size()), ORBIQ_OK);
+
+        DevicePtr px = d_x.ptr(), pw = d_w.ptr(), pno = d_norm_out.ptr();
+        DevicePtr pq = d_q.ptr(), psc = d_sc.ptr(), psum = d_sum.ptr();
+        float eps = 1e-6f;
+        int32_t zc = 1, wf32 = 1;
+        uint32_t nb = rows;
+        uint64_t sd = seed;
+        void* args[] = {&px, &pw, &eps, &zc, &wf32, &pno, &pq, &psc, &psum, &nb, &sd};
+        REQUIRE_EQ(e.drv.launch_kernel(fn, rows, 1u, 1u, 256u, 1u, 1u, 0u, e.stream.handle(), args), ORBIQ_OK);
+        REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+
+        std::vector<float> h_norm_gpu(rows * K), h_norm_cpu(rows * K, 0.0f), h_ref(rows * K);
+        std::vector<int8_t> h_q(rows * K);
+        std::vector<float> h_sc(rows * n_blk);
+        std::vector<int32_t> h_sum(rows * n_blk);
+        REQUIRE_EQ(d_norm_out.copy_to_host(h_norm_gpu.data(), h_norm_gpu.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(d_q.copy_to_host(h_q.data(), h_q.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_sc.copy_to_host(h_sc.data(), h_sc.size() * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(d_sum.copy_to_host(h_sum.data(), h_sum.size() * sizeof(int32_t)), ORBIQ_OK);
+
+        for (uint32_t r = 0u; r < rows; ++r) {
+            double sq = 0.0;
+            for (uint32_t j = 0u; j < K; ++j) {
+                const double v = h_x[r * K + j];
+                sq += v * v;
+            }
+            const float inv = static_cast<float>(1.0 / std::sqrt(sq / static_cast<double>(K) + eps));
+            for (uint32_t j = 0u; j < K; ++j) {
+                h_norm_cpu[r * K + j] = h_x[r * K + j] * inv * (h_w[j] + 1.0f);
+                EXPECT_NEAR(h_norm_gpu[r * K + j], h_norm_cpu[r * K + j], 1e-5f);
+            }
+        }
+        rht_full_cpu(h_norm_cpu.data(), h_ref.data(), rows, K, seed, false);
+        verify_q2_blocks_against_ref(h_q, h_sc, h_sum, 0u, 0u,
+                                     std::vector<float>(h_ref.begin(), h_ref.begin() + K), n_blk);
+        verify_q2_blocks_against_ref(h_q, h_sc, h_sum, K, n_blk,
+                                     std::vector<float>(h_ref.begin() + K, h_ref.end()), n_blk);
+    }
+
+    // rht_axpy_rmsnorm_quant_i8_k2048 (NONE / RHT_256 / RHT_FULL with residual add + out_h + out_norm)
+    {
+        FunctionHandle fn = e.reg.get_func("rht_axpy_rmsnorm_quant_i8_k2048");
+        REQUIRE_TRUE(fn != nullptr);
+        std::vector<float> h_res(rows * K), h_w(K);
+        fill_det_f32(h_res, 3333ULL);
+        fill_det_f32(h_w, 7777ULL);
+        DeviceBuffer d_res, d_w, d_h_out, d_norm_out;
+        REQUIRE_EQ(d_res.allocate(e.drv, rows * K * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(d_w.allocate(e.drv, K * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(d_h_out.allocate(e.drv, rows * K * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(d_norm_out.allocate(e.drv, rows * K * sizeof(float)), ORBIQ_OK);
+        REQUIRE_EQ(d_res.copy_from_host(h_res.data(), d_res.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_w.copy_from_host(h_w.data(), d_w.size()), ORBIQ_OK);
+
+        std::vector<float> h_sum_cpu(rows * K), h_norm_cpu(rows * K);
+        for (uint32_t r = 0u; r < rows; ++r) {
+            double sq = 0.0;
+            for (uint32_t j = 0u; j < K; ++j) {
+                const float s = h_x[r * K + j] + h_res[r * K + j];
+                h_sum_cpu[r * K + j] = s;
+                sq += static_cast<double>(s) * s;
+            }
+            const float inv = static_cast<float>(1.0 / std::sqrt(sq / static_cast<double>(K) + 1e-6));
+            for (uint32_t j = 0u; j < K; ++j) {
+                h_norm_cpu[r * K + j] = h_sum_cpu[r * K + j] * inv * (h_w[j] + 1.0f);
+            }
+        }
+
+        for (uint32_t mode_u32 : {0u, 1u, 2u}) {
+            DevicePtr px = d_x.ptr(), pr = d_res.ptr(), poh = d_h_out.ptr(), pw = d_w.ptr(), pno = d_norm_out.ptr();
+            DevicePtr pq = d_q.ptr(), psc = d_sc.ptr(), psum = d_sum.ptr();
+            float eps = 1e-6f;
+            int32_t zc = 1, wf32 = 1;
+            uint32_t nb = rows, m_arg = mode_u32;
+            uint64_t sd = seed;
+            void* args[] = {&px, &pr, &poh, &pw, &eps, &zc, &wf32, &pno, &pq, &psc, &psum, &nb, &sd, &m_arg};
+            REQUIRE_EQ(e.drv.launch_kernel(fn, rows, 1u, 1u, 256u, 1u, 1u, 0u, e.stream.handle(), args), ORBIQ_OK);
+            REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+
+            std::vector<float> h_hg(rows * K), h_ng(rows * K), h_ref(rows * K);
+            std::vector<int8_t> h_q(rows * K);
+            std::vector<float> h_sc(rows * n_blk);
+            std::vector<int32_t> h_sum(rows * n_blk);
+            REQUIRE_EQ(d_h_out.copy_to_host(h_hg.data(), h_hg.size() * sizeof(float)), ORBIQ_OK);
+            REQUIRE_EQ(d_norm_out.copy_to_host(h_ng.data(), h_ng.size() * sizeof(float)), ORBIQ_OK);
+            REQUIRE_EQ(d_q.copy_to_host(h_q.data(), h_q.size()), ORBIQ_OK);
+            REQUIRE_EQ(d_sc.copy_to_host(h_sc.data(), h_sc.size() * sizeof(float)), ORBIQ_OK);
+            REQUIRE_EQ(d_sum.copy_to_host(h_sum.data(), h_sum.size() * sizeof(int32_t)), ORBIQ_OK);
+            for (size_t i = 0; i < h_hg.size(); ++i) {
+                EXPECT_NEAR(h_hg[i], h_sum_cpu[i], 1e-5f);
+                EXPECT_NEAR(h_ng[i], h_norm_cpu[i], 1e-5f);
+            }
+            if (mode_u32 == 0u) {
+                h_ref = h_norm_cpu;
+            } else if (mode_u32 == 1u) {
+                rht256_cpu(h_norm_cpu.data(), h_ref.data(), rows, K, seed, false);
+            } else {
+                rht_full_cpu(h_norm_cpu.data(), h_ref.data(), rows, K, seed, false);
+            }
+            verify_q2_blocks_against_ref(h_q, h_sc, h_sum, 0u, 0u,
+                                         std::vector<float>(h_ref.begin(), h_ref.begin() + K), n_blk);
+            verify_q2_blocks_against_ref(h_q, h_sc, h_sum, K, n_blk,
+                                         std::vector<float>(h_ref.begin() + K, h_ref.end()), n_blk);
+        }
     }
 }
 
@@ -805,6 +930,184 @@ ORBIQ_TEST(CudaRht, MoeGroupSlotsGroupingExact) {
         }
         for (uint32_t sl = 0u; sl < total_slots; ++sl) {
             EXPECT_EQ(seen_slots[sl], 1u);
+        }
+    }
+
+    EXPECT_EQ(e.drv.live_alloc_bytes(), base_live);
+}
+
+ORBIQ_TEST(CudaRht, MtpEhCatRht256QuantI8K2048Parity) {
+    auto& e = env();
+    const uint64_t base_live = e.drv.live_alloc_bytes();
+
+    {
+        FunctionHandle fn_cat   = e.reg.get_func("orbiq_mtp_unfolded_eh_cat_f32");
+        FunctionHandle fn_r256  = e.reg.get_func("rht256_quant_i8_sum_kernel");
+        FunctionHandle fn_rfull = e.reg.get_func("rht_full_quant_i8_k4096");
+        FunctionHandle fn_fused = e.reg.get_func("mtp_eh_cat_rht256_quant_i8_k2048");
+        REQUIRE_TRUE(fn_cat != nullptr && fn_r256 != nullptr && fn_rfull != nullptr && fn_fused != nullptr);
+
+        constexpr uint32_t H = 2048u;
+        constexpr uint32_t K = 4096u;
+        constexpr uint32_t B = 4u;
+        constexpr uint32_t n_blk = K >> 8u;
+        constexpr int32_t vocab = 16;
+
+        std::vector<float> h_in(B * H), h_unseen(B * H), h_enorm(H), h_hnorm(H);
+        fill_det_f32(h_in, 1234ULL);
+        fill_det_f32(h_unseen, 5678ULL);
+        fill_det_f32(h_enorm, 9012ULL);
+        fill_det_f32(h_hnorm, 3456ULL);
+
+        std::vector<uint16_t> h_emb(static_cast<size_t>(vocab) * H);
+        std::vector<float> tmp_emb(h_emb.size());
+        fill_det_f32(tmp_emb, 7777ULL);
+        for (size_t i = 0u; i < h_emb.size(); ++i) {
+            uint32_t bits = 0u;
+            std::memcpy(&bits, &tmp_emb[i], 4u);
+            const uint32_t sign = (bits >> 16u) & 0x8000u;
+            const int32_t  exp  = static_cast<int32_t>((bits >> 23u) & 0xFFu) - 127 + 15;
+            const uint32_t mant = (bits >> 13u) & 0x3FFu;
+            h_emb[i] = static_cast<uint16_t>((exp <= 0) ? sign : ((exp >= 31) ? (sign | 0x7C00u) : (sign | (static_cast<uint32_t>(exp) << 10u) | mant)));
+        }
+
+        const std::vector<int32_t> h_codes = {3, 0, 12, 7};
+        const std::vector<int32_t> h_slots = {0, -1, 2, 1};
+
+        DeviceBuffer d_h, d_codes, d_emb, d_unseen, d_ew, d_hw, d_slots, d_cat;
+        DeviceBuffer d_xi8_ref, d_xsc_ref, d_xsum_ref, d_xi8_fus, d_xsc_fus, d_xsum_fus;
+        REQUIRE_EQ(d_h.allocate(e.drv, h_in.size() * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_codes.allocate(e.drv, h_codes.size() * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_emb.allocate(e.drv, h_emb.size() * 2u), ORBIQ_OK);
+        REQUIRE_EQ(d_unseen.allocate(e.drv, h_unseen.size() * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_ew.allocate(e.drv, h_enorm.size() * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_hw.allocate(e.drv, h_hnorm.size() * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_slots.allocate(e.drv, h_slots.size() * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_cat.allocate(e.drv, B * K * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_xi8_ref.allocate(e.drv, B * K), ORBIQ_OK);
+        REQUIRE_EQ(d_xsc_ref.allocate(e.drv, B * n_blk * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_xsum_ref.allocate(e.drv, B * n_blk * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_xi8_fus.allocate(e.drv, B * K), ORBIQ_OK);
+        REQUIRE_EQ(d_xsc_fus.allocate(e.drv, B * n_blk * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_xsum_fus.allocate(e.drv, B * n_blk * 4u), ORBIQ_OK);
+
+        REQUIRE_EQ(d_h.copy_from_host(h_in.data(), d_h.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_codes.copy_from_host(h_codes.data(), d_codes.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_emb.copy_from_host(h_emb.data(), d_emb.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_unseen.copy_from_host(h_unseen.data(), d_unseen.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_ew.copy_from_host(h_enorm.data(), d_ew.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_hw.copy_from_host(h_hnorm.data(), d_hw.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_slots.copy_from_host(h_slots.data(), d_slots.size()), ORBIQ_OK);
+
+        const uint64_t seed = orbiq::format::make_rht_seed(0, "eh_proj");
+        for (uint32_t rmode : {1u, 2u}) {
+            for (int32_t zc : {0, 1}) {
+                DevicePtr ph = d_h.ptr(), pc = d_codes.ptr(), pe = d_emb.ptr(), pu = d_unseen.ptr();
+                DevicePtr pew = d_ew.ptr(), phw = d_hw.ptr(), psl = d_slots.ptr(), pcat = d_cat.ptr();
+                DevicePtr pqi_r = d_xi8_ref.ptr(), pqs_r = d_xsc_ref.ptr(), pqm_r = d_xsum_ref.ptr();
+                DevicePtr pqi_f = d_xi8_fus.ptr(), pqs_f = d_xsc_fus.ptr(), pqm_f = d_xsum_fus.ptr();
+                int32_t dcode = 0, is_sem = 1, voc = vocab, wf32 = 1, zc_a = zc;
+                uint32_t rows = B, d_dim = H, k_dim = K, rm = rmode;
+                float eps = 1e-6f;
+                uint64_t sd = seed;
+
+                void* cat_args[] = {&ph, &pc, &dcode, &is_sem, &pe, &voc, &pu, &pew, &phw, &wf32, &pcat, &rows, &d_dim, &eps, &zc_a, &psl};
+                REQUIRE_EQ(e.drv.launch_kernel(fn_cat, B, 1u, 1u, 128u, 1u, 1u, 0u, e.stream.handle(), cat_args), ORBIQ_OK);
+                if (rmode == 1u) {
+                    void* r_args[] = {&pcat, &pqi_r, &pqs_r, &pqm_r, &rows, &k_dim, &sd};
+                    REQUIRE_EQ(e.drv.launch_kernel(fn_r256, B, n_blk, 1u, 32u, 1u, 1u, 0u, e.stream.handle(), r_args), ORBIQ_OK);
+                } else {
+                    void* r_args[] = {&pcat, &pqi_r, &pqs_r, &pqm_r, &rows, &sd};
+                    REQUIRE_EQ(e.drv.launch_kernel(fn_rfull, B, 1u, 1u, 256u, 1u, 1u, 0u, e.stream.handle(), r_args), ORBIQ_OK);
+                }
+
+                void* fus_args[] = {&ph, &pc, &dcode, &is_sem, &pe, &voc, &pu, &pew, &phw, &wf32, &eps, &zc_a, &psl, &pqi_f, &pqs_f, &pqm_f, &rows, &sd, &rm};
+                REQUIRE_EQ(e.drv.launch_kernel(fn_fused, B, 1u, 1u, 512u, 1u, 1u, 0u, e.stream.handle(), fus_args), ORBIQ_OK);
+                REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+
+                std::vector<int8_t> qi_r(B * K), qi_f(B * K);
+                std::vector<float> qsc_r(B * n_blk), qsc_f(B * n_blk);
+                std::vector<int32_t> qsm_r(B * n_blk), qsm_f(B * n_blk);
+                REQUIRE_EQ(d_xi8_ref.copy_to_host(qi_r.data(), qi_r.size()), ORBIQ_OK);
+                REQUIRE_EQ(d_xi8_fus.copy_to_host(qi_f.data(), qi_f.size()), ORBIQ_OK);
+                REQUIRE_EQ(d_xsc_ref.copy_to_host(qsc_r.data(), qsc_r.size() * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_xsc_fus.copy_to_host(qsc_f.data(), qsc_f.size() * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_xsum_ref.copy_to_host(qsm_r.data(), qsm_r.size() * 4u), ORBIQ_OK);
+                REQUIRE_EQ(d_xsum_fus.copy_to_host(qsm_f.data(), qsm_f.size() * 4u), ORBIQ_OK);
+
+                for (size_t i = 0u; i < qsc_r.size(); ++i) {
+                    EXPECT_LE(std::fabs(qsc_r[i] - qsc_f[i]), 1e-5f);
+                }
+                for (size_t i = 0u; i < qi_r.size(); ++i) {
+                    EXPECT_LE(std::abs(static_cast<int>(qi_r[i]) - static_cast<int>(qi_f[i])), 1);
+                }
+            }
+        }
+    }
+
+    EXPECT_EQ(e.drv.live_alloc_bytes(), base_live);
+}
+
+ORBIQ_TEST(CudaRht, GdnGnormRht256QuantI8K4096Parity) {
+    auto& e = env();
+    const uint64_t base_live = e.drv.live_alloc_bytes();
+
+    {
+        FunctionHandle fn_full = e.reg.get_func("orbiq_gdn_gnorm_rht_quant_i8_k4096");
+        FunctionHandle fn_p256 = e.reg.get_func("orbiq_gdn_gnorm_rht256_quant_i8_k4096");
+        REQUIRE_TRUE(fn_full != nullptr && fn_p256 != nullptr);
+
+        constexpr uint32_t B = 3u;
+        constexpr uint32_t K = 4096u;
+        constexpr uint32_t n_blk = K >> 8u;
+        constexpr uint32_t norm_dim = 128u;
+        std::vector<float> h_y(B * K), h_z(B * K), h_nw(norm_dim);
+        fill_det_f32(h_y, 2468ULL);
+        fill_det_f32(h_z, 1357ULL);
+        fill_det_f32(h_nw, 9753ULL);
+
+        DeviceBuffer d_y, d_z, d_nw, d_q0, d_s0, d_m0, d_q1, d_s1, d_m1;
+        REQUIRE_EQ(d_y.allocate(e.drv, h_y.size() * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_z.allocate(e.drv, h_z.size() * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_nw.allocate(e.drv, h_nw.size() * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_q0.allocate(e.drv, B * K), ORBIQ_OK);
+        REQUIRE_EQ(d_s0.allocate(e.drv, B * n_blk * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_m0.allocate(e.drv, B * n_blk * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_q1.allocate(e.drv, B * K), ORBIQ_OK);
+        REQUIRE_EQ(d_s1.allocate(e.drv, B * n_blk * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_m1.allocate(e.drv, B * n_blk * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_y.copy_from_host(h_y.data(), d_y.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_z.copy_from_host(h_z.data(), d_z.size()), ORBIQ_OK);
+        REQUIRE_EQ(d_nw.copy_from_host(h_nw.data(), d_nw.size()), ORBIQ_OK);
+
+        const uint64_t seed = orbiq::format::make_rht_seed(0, "gdn_out");
+        for (uint32_t rmode : {0u, 1u}) {
+            DevicePtr py = d_y.ptr(), pz = d_z.ptr(), pnw = d_nw.ptr();
+            DevicePtr pq0 = d_q0.ptr(), ps0 = d_s0.ptr(), pm0 = d_m0.ptr();
+            DevicePtr pq1 = d_q1.ptr(), ps1 = d_s1.ptr(), pm1 = d_m1.ptr();
+            int32_t nw_f32 = 1;
+            float eps = 1e-6f;
+            uint32_t rows = B, rm = rmode;
+            uint64_t sd = seed;
+            void* args0[] = {&py, &pz, &pnw, &nw_f32, &eps, &pq0, &ps0, &pm0, &rows, &sd, &rm};
+            void* args1[] = {&py, &pz, &pnw, &nw_f32, &eps, &pq1, &ps1, &pm1, &rows, &sd, &rm};
+            REQUIRE_EQ(e.drv.launch_kernel(fn_full, B, 1u, 1u, 512u, 1u, 1u, 0u, e.stream.handle(), args0), ORBIQ_OK);
+            REQUIRE_EQ(e.drv.launch_kernel(fn_p256, B, 16u, 1u, 32u, 1u, 1u, 0u, e.stream.handle(), args1), ORBIQ_OK);
+            REQUIRE_EQ(e.drv.stream_synchronize(e.stream.handle()), ORBIQ_OK);
+
+            std::vector<int8_t> q0(B * K), q1(B * K);
+            std::vector<float> s0(B * n_blk), s1(B * n_blk);
+            std::vector<int32_t> m0(B * n_blk), m1(B * n_blk);
+            REQUIRE_EQ(d_q0.copy_to_host(q0.data(), q0.size()), ORBIQ_OK);
+            REQUIRE_EQ(d_q1.copy_to_host(q1.data(), q1.size()), ORBIQ_OK);
+            REQUIRE_EQ(d_s0.copy_to_host(s0.data(), s0.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_s1.copy_to_host(s1.data(), s1.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_m0.copy_to_host(m0.data(), m0.size() * 4u), ORBIQ_OK);
+            REQUIRE_EQ(d_m1.copy_to_host(m1.data(), m1.size() * 4u), ORBIQ_OK);
+
+            for (size_t i = 0u; i < q0.size(); ++i) EXPECT_EQ(q0[i], q1[i]);
+            for (size_t i = 0u; i < s0.size(); ++i) EXPECT_EQ(s0[i], s1[i]);
+            for (size_t i = 0u; i < m0.size(); ++i) EXPECT_EQ(m0[i], m1[i]);
         }
     }
 

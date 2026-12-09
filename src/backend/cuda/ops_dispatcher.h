@@ -190,6 +190,25 @@ public:
         bool         w_is_f32 = false
     ) const;
 
+    orbiq_status_t shared_gate_scalar(
+        DevicePtr    gate_w,
+        DevicePtr    x_norm_f32,
+        DevicePtr    out_g_f32,
+        uint32_t     dim,
+        StreamHandle stream,
+        bool         w_is_f32 = false
+    ) const;
+
+    orbiq_status_t moe_reduce_shared_residual(
+        DevicePtr    d_h,
+        DevicePtr    y_slots,
+        DevicePtr    d_shared_tmp_or_null,
+        DevicePtr    d_shared_g_or_null,
+        uint32_t     top_k,
+        uint32_t     out_dim,
+        StreamHandle stream
+    ) const;
+
     orbiq_status_t mtp_unfolded_eh_cat(
         DevicePtr    h_f32,
         DevicePtr    code_ptr_or_null,
@@ -233,7 +252,8 @@ public:
         uint32_t     top_k,
         bool         norm_topk_prob,
         StreamHandle stream,
-        DevicePtr    slot_ids_or_null = 0ULL
+        DevicePtr    slot_ids_or_null      = 0ULL,
+        DevicePtr    d_opt_log_ids_or_null = 0ULL
     ) const;
 
     // 3. GPU-Side Semantic / Codebook Sampler with Rep-Penalty + RAS Ring Buffer
@@ -254,6 +274,61 @@ public:
         DevicePtr              slot_ids_or_null        = 0ULL
     ) const;
 
+    // 3B. Zero-Sync Single-Graph Decode Prep & Table Patch Helpers
+    orbiq_status_t mtp_prep_from_prev(
+        DevicePtr    d_prev_sem_token,
+        DevicePtr    d_prev_codes,
+        DevicePtr    cb_emb_uva_f16,
+        uint32_t     cb_start,
+        uint32_t     first_unseen,
+        uint32_t     end_unseen,
+        uint32_t     cb_stride,
+        uint32_t     cb_row_count,
+        DevicePtr    out_unseen_f32,
+        uint32_t     dim,
+        StreamHandle stream
+    ) const;
+
+    orbiq_status_t sem_tok_to_c0(
+        DevicePtr    d_sem_token,
+        DevicePtr    d_out_code0,
+        int32_t      max_code,
+        StreamHandle stream
+    ) const;
+
+    orbiq_status_t build_bb_input_and_advance(
+        DevicePtr    d_sem_token,
+        DevicePtr    d_mtp_codes,
+        DevicePtr    sem_emb_f16,
+        uint32_t     sem_emb_rows,
+        uint32_t     eos_row,
+        DevicePtr    cb_emb_uva_f16,
+        uint32_t     cb_start,
+        uint32_t     vq_bb,
+        uint32_t     cb_stride,
+        uint32_t     cb_row_count,
+        float        inv_bb_scale,
+        DevicePtr    out_bb_h_f32,
+        DevicePtr    d_seq_len_io,
+        uint32_t     dim,
+        StreamHandle stream
+    ) const;
+
+    orbiq_status_t patch_expert_table_slots(
+        DevicePtr    d_table_u32,
+        DevicePtr    d_patches_u32,
+        uint32_t     count,
+        StreamHandle stream
+    ) const;
+
+    orbiq_status_t pack_sg_header(
+        DevicePtr    d_sem_token,
+        DevicePtr    d_mtp_codes,
+        DevicePtr    d_sg_hdr_out,
+        uint32_t     n_res,
+        StreamHandle stream
+    ) const;
+
     // 4. Gated DeltaNet (Recurrent Decode Step + Chunk-64 WY Prefill)
     // `ssm_state` is stored as FP16 (uint16_t) `[slots, n_v, head_dim, head_dim]`
     // with all recurrence math executed in FP32 registers.
@@ -272,7 +347,8 @@ public:
         uint32_t              batch,
         StreamHandle          stream,
         const DeltaNetConfig& cfg              = {},
-        DevicePtr             slot_ids_or_null = 0ULL
+        DevicePtr             slot_ids_or_null = 0ULL,
+        bool                  skip_gnorm       = false
     );
 
     orbiq_status_t deltanet_prefill_chunked(
@@ -371,11 +447,20 @@ private:
     FunctionHandle fn_partial_rope_     = nullptr;
     FunctionHandle fn_router_topk_      = nullptr;
     FunctionHandle fn_sample_ras_       = nullptr;
+    FunctionHandle fn_sample_noras_     = nullptr;
+    FunctionHandle fn_mtp_prep_prev_    = nullptr;
+    FunctionHandle fn_sem_tok_to_c0_    = nullptr;
+    FunctionHandle fn_build_bb_input_   = nullptr;
+    FunctionHandle fn_patch_exp_table_  = nullptr;
+    FunctionHandle fn_pack_sg_header_        = nullptr;
+    FunctionHandle fn_shared_gate_scalar_    = nullptr;
+    FunctionHandle fn_moe_reduce_shared_res_ = nullptr;
 
     // DeltaNet kernels
     FunctionHandle fn_gdn_conv_step_       = nullptr;
     FunctionHandle fn_gdn_conv_prefill_    = nullptr;
     FunctionHandle fn_gdn_step_fused_      = nullptr;
+    FunctionHandle fn_gdn_step_colsplit_   = nullptr;
     FunctionHandle fn_gdn_prep_prefill_    = nullptr;
     FunctionHandle fn_gdn_chunk64_wy_      = nullptr;
     FunctionHandle fn_gdn_chunk64_wy_prep_ = nullptr;

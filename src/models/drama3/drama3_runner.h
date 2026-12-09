@@ -242,9 +242,16 @@ private:
     orbiq_status_t process_step_topk_and_promote(
         cuda::StreamHandle stream, uint32_t batch_lanes,
         drama3::Drama3ProfileStats* prof, uint32_t* out_promoted, std::string* err_out);
-
+    orbiq_status_t process_step_topk_and_promote_staged(
+        cuda::StreamHandle stream, const int32_t* topk_ids_host, uint32_t batch_lanes,
+        drama3::Drama3ProfileStats* prof, std::vector<uint32_t>* out_evicted_slots,
+        uint32_t* out_promoted, std::string* err_out);
+    orbiq_status_t process_step_topk_internal(
+        cuda::StreamHandle stream, const int32_t* topk_ids_host, uint32_t batch_lanes,
+        drama3::Drama3ProfileStats* prof, bool staged, std::vector<uint32_t>* out_evicted_slots,
+        uint32_t* out_promoted, std::string* err_out);
     std::atomic<bool>            loaded_{false};
-    bool                         uva_zero_sync_mode_ = false;
+    bool                         uva_zero_sync_mode_     = false;
     std::vector<uint32_t>        expert_freq_;
     std::vector<MissCand>        scratch_misses_;
     uint64_t                     decode_token_counter_ = 0ULL;

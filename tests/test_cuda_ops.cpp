@@ -247,7 +247,7 @@ int32_t sample_ras_cpu_ref(
 
 ORBIQ_TEST(CudaOps, ZeroLocalSpillAudit) {
     auto& e = env();
-    static constexpr const char* kTask5Kernels[22] = {
+    static constexpr const char* kTask5Kernels[25] = {
         "orbiq_zero_centered_rmsnorm_f32",
         "orbiq_axpy_f32",
         "orbiq_axpy_rmsnorm_f32",
@@ -260,6 +260,7 @@ ORBIQ_TEST(CudaOps, ZeroLocalSpillAudit) {
         "orbiq_gdn_conv1d_step_f32",
         "orbiq_gdn_conv1d_prefill_f32",
         "orbiq_gdn_step_fused_f32",
+        "orbiq_gdn_step_colsplit_f32",
         "orbiq_gdn_prep_ab_qkv_prefill_f32",
         "orbiq_gdn_chunk64_wy_f32",
         "orbiq_gdn_chunk64_wy_prep_f32",
@@ -270,6 +271,8 @@ ORBIQ_TEST(CudaOps, ZeroLocalSpillAudit) {
         "orbiq_paged_gqa_decode_splitk_f32",
         "orbiq_paged_gqa_splitk_reduce_f32",
         "orbiq_causal_flash_attn_prefill_f32",
+        "orbiq_shared_gate_scalar_f32",
+        "orbiq_moe_reduce_shared_res_f32",
     };
 
     for (const char* name : kTask5Kernels) {

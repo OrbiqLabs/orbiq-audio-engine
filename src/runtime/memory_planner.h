@@ -107,7 +107,7 @@ class MemoryPlanner {
 public:
     static constexpr uint64_t kMiB                      = 1024ULL * 1024ULL;
     static constexpr uint64_t kGiB                      = 1024ULL * 1024ULL * 1024ULL;
-    static constexpr uint64_t kWddmReserveBytes         = 700ULL * kMiB;
+    static constexpr uint64_t kWddmReserveBytes         = 610ULL * kMiB;
     static constexpr uint64_t kTierHHardCapBytes        = 4900ULL * kMiB;
     static constexpr uint64_t kSmallGpuThresholdBytes   = 6656ULL * kMiB; // <= 6.5 GiB physical
     static constexpr uint64_t kCudaContextReserveBytes  = 300ULL * kMiB;

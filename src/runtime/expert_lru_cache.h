@@ -6,6 +6,7 @@
 #include "backend/cuda/cuda_driver.h"
 #include "orbiq/engine.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -85,6 +86,7 @@ public:
     uint32_t                usable_slots() const noexcept { return usable_slots_; }
     const ExpertSlotLayout& slot_layout() const noexcept { return layout_; }
     size_t                  slab_vram_bytes() const noexcept { return slab_.size(); }
+    cuda::DevicePtr         slab_vram_base() const noexcept { return slab_.ptr(); }
     size_t                  table_vram_bytes() const noexcept { return d_table_.size(); }
     size_t                  total_vram_bytes() const noexcept {
         return slab_.size() + d_table_.size();
@@ -150,12 +152,63 @@ public:
     bool has_uva_fallback() const noexcept { return has_uva_fallback_; }
 
     uint32_t free_slot_count() const noexcept {
-        return (usable_slots_ > resident_count_) ? (usable_slots_ - resident_count_) : 0u;
+        const uint32_t used = resident_count_ + quarantined_count_;
+        return (usable_slots_ > used) ? (usable_slots_ - used) : 0u;
     }
+
+    // Configures dedicated swap reserve slots kept off `free_list_` evictions during
+    // 1-step pipelined CUDA Graph execution so `copy_stream` always writes to unused slots.
+    void set_quarantine_reserve(uint32_t reserve_slots) noexcept { quarantine_reserve_ = reserve_slots; }
+    uint32_t quarantine_reserve() const noexcept { return quarantine_reserve_; }
+
+    struct StagedPatch {
+        uint32_t               flat_idx = 0u;
+        uint32_t               pad      = 0u;
+        cuda::DeviceExpertSlot slot{};
+    };
+    static_assert(sizeof(StagedPatch) == 64u, "StagedPatch must be 64 bytes (16 u32s)");
+
+    // Acquires a clean unreferenced free slot for `copy_stream` weight transfer WITHOUT
+    // mutating `d_table_` yet. If resident cache has reached capacity (`usable - reserve`),
+    // unlinks a colder LFU victim whose slot index is returned in `*out_evicted_slot`
+    // (held quarantined until caller calls `retire_slot(idx)` after prior GPU graph finishes).
+    orbiq_status_t acquire_slot_staged_lfu(
+        uint32_t                layer_idx,
+        uint32_t                expert_idx,
+        uint32_t                n_active,
+        uint32_t                down_padded_k,
+        uint32_t                candidate_freq,
+        cuda::DeviceExpertSlot* out_dst_slot,
+        uint32_t*               out_dst_slot_idx,
+        uint32_t*               out_evicted_slot_idx,
+        bool*                   out_acquired,
+        std::string*            err_out = nullptr
+    );
+
+    // Rolls back a staged promotion before table patching (returns dst slot to free_list).
+    void rollback_staged_slot(uint32_t layer_idx, uint32_t expert_idx, uint32_t dst_slot_idx) noexcept;
+
+    // Retires a previously quarantined victim slot back to `free_list_` after GPU fence.
+    void retire_slot(uint32_t slot_idx) noexcept;
+    void retire_all_quarantined() noexcept;
+
+    uint32_t staged_patch_count() const noexcept { return static_cast<uint32_t>(staged_patches_.size()); }
+
+    // Stages pending `staged_patches_` into pinned/device buffers via async H2D on `stream`
+    // so caller can launch `patch_expert_table_slots` on `compute_stream`.
+    orbiq_status_t prepare_staged_patches_h2d_async(
+        cuda::StreamHandle stream,
+        cuda::DevicePtr*   out_d_patches,
+        uint32_t*          out_count,
+        std::string*       err_out = nullptr
+    );
 
     // Records an expert access observed via device-logged top-k IDs (no per-layer host sync):
     // touches LRU & bumps slot frequency if resident; increments miss count if served via UVA.
     bool record_external_access(uint32_t layer_idx, uint32_t expert_idx) noexcept;
+
+    // Populates `[num_layers * experts_per_layer]` with 1 if resident in GPU VRAM slab, 0 otherwise.
+    void copy_resident_mask(std::vector<uint8_t>& out_mask) const;
 
     // Halves resident slot frequency counters periodically so cache adapts cleanly to new voices.
     void decay_frequencies() noexcept;
@@ -191,16 +244,24 @@ public:
 
     ExpertCacheStats stats() const noexcept;
     void             reset_stats() noexcept;
+    uint32_t         min_victim_freq() const noexcept;
 
 private:
+    static constexpr uint32_t kNumFreqBuckets  = 128u;
+    static constexpr uint32_t kPatchRingSlots  = 4u;
+
     struct SlotMeta {
         bool     occupied     = false;
+        bool     quarantined  = false;
         uint32_t layer_idx    = 0u;
         uint32_t expert_idx   = 0u;
         uint32_t freq         = 0u;
         uint64_t last_epoch   = 0ULL;
         uint32_t lru_prev     = kInvalidSlot;
         uint32_t lru_next     = kInvalidSlot;
+        uint32_t freq_bucket  = 0u;
+        uint32_t freq_prev    = kInvalidSlot;
+        uint32_t freq_next    = kInvalidSlot;
     };
 
     struct BorrowRecord {
@@ -209,9 +270,12 @@ private:
         bool            from_slab   = false;
     };
 
+    static uint32_t bucket_for_freq(uint32_t f) noexcept;
     size_t   flat_index(uint32_t layer_idx, uint32_t expert_idx) const noexcept;
     void     lru_unlink(uint32_t slot_idx) noexcept;
     void     lru_push_front(uint32_t slot_idx) noexcept;
+    void     freq_unlink(uint32_t slot_idx) noexcept;
+    void     freq_push_front(uint32_t slot_idx, uint32_t bucket) noexcept;
     uint32_t pick_victim_slot() const noexcept;
     uint32_t pick_lfu_victim_slot(uint32_t candidate_freq) const noexcept;
     void     evict_slot_internal(uint32_t slot_idx, cuda::StreamHandle stream);
@@ -239,7 +303,17 @@ private:
     uint32_t                lru_head_          = kInvalidSlot;
     uint32_t                lru_tail_          = kInvalidSlot;
     uint32_t                resident_count_    = 0u;
+    uint32_t                quarantined_count_ = 0u;
+    uint32_t                quarantine_reserve_ = 0u;
     uint64_t                current_epoch_     = 1ULL;
+
+    std::array<uint32_t, kNumFreqBuckets> freq_heads_{};
+    std::array<uint32_t, kNumFreqBuckets> freq_tails_{};
+
+    std::vector<StagedPatch> staged_patches_;
+    cuda::PinnedBuffer       h_patch_ring_[kPatchRingSlots];
+    cuda::DeviceBuffer       d_patch_ring_[kPatchRingSlots];
+    uint32_t                 patch_ring_cursor_ = 0u;
 
     // Transient DAC borrow state
     bool                      borrow_active_   = false;

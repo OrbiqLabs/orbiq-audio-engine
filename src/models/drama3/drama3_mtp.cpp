@@ -26,6 +26,7 @@ cuda::AttentionConfig make_mtp_attn_cfg(const Drama3Config& cfg, const Drama3Mtp
     ac.qknorm_w_is_f32      = ml.q_norm.valid() ? ml.q_norm.is_f32 : true;
     ac.q_row_stride         = ml.wqkv.M;
     ac.kv_row_stride        = ml.wqkv.M;
+    ac.allow_splitk         = false;
     return ac;
 }
 
@@ -65,42 +66,133 @@ orbiq_status_t run_mtp_layer_decode_core(
     const uint32_t kv_elems = cfg.mtp.n_kv_head * cfg.mtp.head_dim;
 
     orbiq_status_t kst = ORBIQ_OK;
-    if ((kst = ctx.ops.mtp_unfolded_eh_cat(
+    const bool p_ev = (ctx.prof != nullptr && ctx.prof->no_sync_events && B == 1u);
+    auto rec_m = [&](uint32_t off) {
+        if (p_ev) {
+            const size_t ei = static_cast<size_t>(idx) * 8u + off;
+            if (ei < ctx.prof->mtp_evs.size()) (void)ctx.prof->mtp_evs[ei].record(kstream);
+        }
+    };
+    rec_m(0u);
+    const bool use_fused_eh_u4 =
+        (B == 1u && H == 2048u && ml.eh_proj.is_u4_b64() && ml.eh_proj.K == 4096u &&
+         ml.enorm.is_f32 == ml.hnorm.is_f32 &&
+         (ml.eh_proj.rht_mode == OMOE_RHT_NONE || ml.eh_proj.rht_mode == OMOE_RHT_256 ||
+          ml.eh_proj.rht_mode == OMOE_RHT_FULL));
+    if (use_fused_eh_u4) {
+        kst = ctx.codec.mtp_eh_cat_rht256_quant_u4_gemv(
+            cur_h, code_dev_ptr, 0, is_sem, emb_ptr, emb_vocab,
+            (idx == 0u) ? ws.d_mtp_unseen : 0ULL,
+            ml.enorm.ptr, ml.hnorm.ptr, ml.enorm.is_f32, eps, zc,
+            d_sample_slot_ids_or_null,
+            ml.eh_proj.w_tiles, ml.eh_proj.scales, nxt_h,
+            B, ml.eh_proj.M, H, ml.eh_proj.rht_seed, ml.eh_proj.rht_mode, kstream);
+        if (kst != ORBIQ_OK) {
+            if (err_out && err_out->empty()) *err_out = ctx.codec.last_error();
+            return kst;
+        }
+    } else if ((kst = ctx.ops.mtp_unfolded_eh_cat(
             cur_h, code_dev_ptr, 0, is_sem, emb_ptr, emb_vocab,
             (idx == 0u) ? ws.d_mtp_unseen : 0ULL,
             ml.enorm.ptr, ml.hnorm.ptr, ws.d_mtp_eh_cat,
             B, H, eps, kstream, zc, ml.enorm.is_f32, d_sample_slot_ids_or_null)) != ORBIQ_OK ||
-        (kst = dispatch_linear(ctx.codec, ml.eh_proj, ws.d_mtp_eh_cat, nxt_h, B, kstream, err_out)) != ORBIQ_OK ||
-        (kst = ctx.ops.zero_centered_rmsnorm(nxt_h, ml.attn_norm.ptr, ws.d_h_norm, B, H, eps,
-                                            kstream, zc, ml.attn_norm.is_f32)) != ORBIQ_OK ||
-        (kst = dispatch_linear(ctx.codec, ml.wqkv, ws.d_h_norm, ws.d_qkv, B, kstream, err_out)) != ORBIQ_OK) {
+        (kst = dispatch_linear(ctx.codec, ml.eh_proj, ws.d_mtp_eh_cat, nxt_h, B, kstream, err_out)) != ORBIQ_OK) {
         return kst;
     }
+    rec_m(1u);
+    const bool rht_wqkv_ok = (B == 1u && H == 2048u && ml.wqkv.is_u4_b64() && ml.wqkv.K == H &&
+                              (ml.wqkv.rht_mode == OMOE_RHT_NONE || ml.wqkv.rht_mode == OMOE_RHT_256 || ml.wqkv.rht_mode == OMOE_RHT_FULL));
+    if (rht_wqkv_ok) {
+        if ((kst = ctx.codec.rmsnorm_rht256_quant_i8(
+                nxt_h, ml.attn_norm.ptr, eps, zc, ml.attn_norm.is_f32, 0ULL,
+                ws.d_moe_x_i8, ws.d_moe_x_sc, 0ULL, 1u, H, ml.wqkv.rht_seed, ml.wqkv.rht_mode, kstream)) != ORBIQ_OK ||
+            (kst = ctx.codec.dense_gemv_prerot_u4(
+                ml.wqkv.w_tiles, ml.wqkv.scales, ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_qkv, ml.wqkv.M, H, kstream)) != ORBIQ_OK) {
+            if (err_out && err_out->empty()) *err_out = ctx.codec.last_error();
+            return kst;
+        }
+    } else if ((kst = ctx.ops.zero_centered_rmsnorm(nxt_h, ml.attn_norm.ptr, ws.d_h_norm, B, H, eps,
+                                                     kstream, zc, ml.attn_norm.is_f32)) != ORBIQ_OK ||
+               (kst = dispatch_linear(ctx.codec, ml.wqkv, ws.d_h_norm, ws.d_qkv, B, kstream, err_out)) != ORBIQ_OK) {
+        return kst;
+    }
+    rec_m(2u);
 
     const cuda::AttentionConfig ac = make_mtp_attn_cfg(cfg, ml);
     const cuda::DevicePtr kv_pages = ctx.kv_pool.kv_pages_layer(ml.kv_layer_idx);
     const cuda::DevicePtr k_ptr    = ws.d_qkv + static_cast<size_t>(qg_elems) * sizeof(float);
     const cuda::DevicePtr v_ptr    = k_ptr    + static_cast<size_t>(kv_elems) * sizeof(float);
-    const LinearProjTarget mtp_dec_mlp[2] = {
-        {&ml.w1, ws.d_mtp_g},
-        {&ml.w3, ws.d_mtp_u}
-    };
     const uint32_t max_pages = ctx.kv_pool.max_pages_per_seq();
     if ((kst = ctx.ops.paged_gqa_decode(
             ws.d_qkv, k_ptr, v_ptr,
             ml.q_norm.valid() ? ml.q_norm.ptr : 0ULL,
             ml.k_norm.valid() ? ml.k_norm.ptr : 0ULL,
-            kv_pages, bt_ptr, max_pages, d_seq_lens, ws.d_attn_out, B, kstream, ac, d_slot_ids_or_null)) != ORBIQ_OK ||
-        (kst = dispatch_linear(ctx.codec, ml.wo, ws.d_attn_out, ws.d_tmp_h, B, kstream, err_out)) != ORBIQ_OK ||
-        (kst = ctx.ops.axpy_rmsnorm(nxt_h, ws.d_tmp_h, 1.0f, ml.ffn_norm.ptr, ws.d_h_norm,
-                                   B, H, eps, kstream, zc, ml.ffn_norm.is_f32)) != ORBIQ_OK ||
-        (kst = dispatch_shared_linears(ctx.codec, ws, ws.d_h_norm, B, H, mtp_dec_mlp, 2u, kstream, err_out)) != ORBIQ_OK ||
-        (kst = ctx.ops.silu_mul(ws.d_mtp_g, ws.d_mtp_u, ws.d_mtp_act, B * ml.w1.M, kstream)) != ORBIQ_OK ||
-        (kst = dispatch_linear(ctx.codec, ml.w2, ws.d_mtp_act, ws.d_tmp_h, B, kstream, err_out)) != ORBIQ_OK ||
-        (kst = ctx.ops.axpy_rmsnorm(nxt_h, ws.d_tmp_h, 1.0f, ml.final_norm.ptr, nxt_h,
-                                   B, H, eps, kstream, zc, ml.final_norm.is_f32)) != ORBIQ_OK) {
+            kv_pages, bt_ptr, max_pages, d_seq_lens, ws.d_attn_out, B, kstream, ac, d_slot_ids_or_null)) != ORBIQ_OK) {
         return kst;
     }
+    rec_m(3u);
+    if ((kst = dispatch_linear(ctx.codec, ml.wo, ws.d_attn_out, ws.d_tmp_h, B, kstream, err_out)) != ORBIQ_OK) {
+        return kst;
+    }
+    rec_m(4u);
+    const bool rht_ffn_ok = (B == 1u && H == 2048u && ml.w1.is_u4_b64() && ml.w3.is_u4_b64() &&
+                             ml.w1.M == ml.w3.M && ml.w1.K == H && ml.w3.K == H &&
+                             ml.w1.rht_seed == ml.w3.rht_seed && ml.w1.rht_mode == ml.w3.rht_mode &&
+                             (ml.w1.rht_mode == OMOE_RHT_NONE || ml.w1.rht_mode == OMOE_RHT_256 || ml.w1.rht_mode == OMOE_RHT_FULL));
+    if (rht_ffn_ok) {
+        if ((kst = ctx.codec.axpy_rmsnorm_rht256_quant_i8(
+                nxt_h, ws.d_tmp_h, nxt_h, ml.ffn_norm.ptr, eps, zc, ml.ffn_norm.is_f32, 0ULL,
+                ws.d_moe_x_i8, ws.d_moe_x_sc, 0ULL, 1u, H, ml.w1.rht_seed, ml.w1.rht_mode, kstream)) != ORBIQ_OK ||
+            (kst = ctx.codec.dense_gemv_prerot_u4_gu_swiglu(
+                ml.w1.w_tiles, ml.w1.scales, ml.w3.w_tiles, ml.w3.scales,
+                ws.d_moe_x_i8, ws.d_moe_x_sc, ws.d_mtp_act, ml.w1.M, H, kstream)) != ORBIQ_OK) {
+            if (err_out && err_out->empty()) *err_out = ctx.codec.last_error();
+            return kst;
+        }
+    } else if ((kst = ctx.ops.axpy_rmsnorm(nxt_h, ws.d_tmp_h, 1.0f, ml.ffn_norm.ptr, ws.d_h_norm,
+                                            B, H, eps, kstream, zc, ml.ffn_norm.is_f32)) != ORBIQ_OK ||
+               (kst = dispatch_gated_swiglu(ctx.ops, ctx.codec, ws, ml.w1, ml.w3, ws.d_h_norm,
+                                            ws.d_mtp_g, ws.d_mtp_u, ws.d_mtp_act, B, H, kstream, err_out)) != ORBIQ_OK) {
+        return kst;
+    }
+    if ((kst = dispatch_linear(ctx.codec, ml.w2, ws.d_mtp_act, ws.d_tmp_h, B, kstream, err_out)) != ORBIQ_OK) {
+        return kst;
+    }
+    rec_m(5u);
+
+    const bool can_fuse_head = (is_res && sample_residual && B == 1u && H == 2048u &&
+                                ml.head_res.valid() && ml.head_res.is_i8_b256() && ml.head_res.K == H &&
+                                (ml.head_res.rht_mode == OMOE_RHT_NONE || ml.head_res.rht_mode == OMOE_RHT_256 || ml.head_res.rht_mode == OMOE_RHT_FULL));
+    if (can_fuse_head) {
+        if (ml.head_res.M > ws.res_vocab_cap) {
+            set_err(err_out, "Drama3Mtp: residual head vocab exceeds workspace capacity");
+            return ORBIQ_ERR_INVALID_ARG;
+        }
+        if ((kst = ctx.codec.axpy_rmsnorm_rht256_quant_i8(
+                nxt_h, ws.d_tmp_h, 0ULL, ml.final_norm.ptr, eps, zc, ml.final_norm.is_f32, nxt_h,
+                ws.d_moe_x_i8, ws.d_moe_x_sc, 0ULL, 1u, H, ml.head_res.rht_seed, ml.head_res.rht_mode, kstream)) != ORBIQ_OK ||
+            (kst = ctx.codec.dense_gemv_prerot_i8(
+                ml.head_res.w_tiles, ml.head_res.scales, ws.d_moe_x_i8, ws.d_moe_x_sc,
+                ws.d_mtp_logits, ml.head_res.M, H, kstream)) != ORBIQ_OK) {
+            if (err_out && err_out->empty()) *err_out = ctx.codec.last_error();
+            return kst;
+        }
+        rec_m(6u);
+        kst = ctx.ops.sample_semantic_ras_gpu(
+            ws.d_mtp_logits, 0ULL, 0ULL, 0, 0u,
+            rpar, ws.d_mtp_rng, out_code_dev, B, ml.head_res.M, kstream,
+            d_sample_params, params_per_batch, d_sample_slot_ids_or_null);
+        if (kst != ORBIQ_OK) return kst;
+        rec_m(7u);
+        (void)r_idx;
+        return ORBIQ_OK;
+    }
+
+    if ((kst = ctx.ops.axpy_rmsnorm(nxt_h, ws.d_tmp_h, 1.0f, ml.final_norm.ptr, nxt_h,
+                                    B, H, eps, kstream, zc, ml.final_norm.is_f32)) != ORBIQ_OK) {
+        return kst;
+    }
+    rec_m(6u);
 
     if (is_res && sample_residual) {
         if (!ml.head_res.valid()) {
@@ -120,6 +212,7 @@ orbiq_status_t run_mtp_layer_decode_core(
             d_sample_params, params_per_batch, d_sample_slot_ids_or_null);
         if (kst != ORBIQ_OK) return kst;
     }
+    rec_m(7u);
     (void)r_idx;
     return ORBIQ_OK;
 }
@@ -470,14 +563,22 @@ orbiq_status_t run_mtp_decode_step(
         return ORBIQ_OK;
     };
 
+    const bool mtp_ev = (ctx.prof != nullptr && ctx.prof->no_sync_events && can_graph_mtp);
+    if (mtp_ev && !ctx.prof->mtp_ev0.valid()) {
+        (void)ctx.prof->mtp_ev0.create(ctx.driver, cuda::kCuEventDefault);
+        (void)ctx.prof->mtp_ev1.create(ctx.driver, cuda::kCuEventDefault);
+    }
+
     if (can_graph_mtp) {
         // Single cached MTP CUDA Graph (`variant_tag = 1u`) across ALL `(temp, top_p, top_k)` tuples:
         // dynamic sampling params are uploaded via event-fenced async H2D prior to graph launch.
         const cuda::DeviceSampleParams dsp = cuda::DeviceSampleParams::from_ras_params(rpar);
         st = graph_cache->update_sample_params_async(dsp, stream);
         if (st != ORBIQ_OK) return st;
+        if (mtp_ev) (void)ctx.prof->mtp_ev0.record(stream);
         st = graph_cache->capture_or_replay(
             runtime::GraphCacheKey{1u, 1u}, stream, run_mtp_kernels, nullptr, err_out);
+        if (mtp_ev && st == ORBIQ_OK) (void)ctx.prof->mtp_ev1.record(stream);
     } else {
         st = run_mtp_kernels(stream);
     }
@@ -489,9 +590,102 @@ orbiq_status_t run_mtp_decode_step(
         if (st != ORBIQ_OK) return st;
         st = ctx.driver.stream_synchronize(stream);
         if (st != ORBIQ_OK) return st;
+        if (mtp_ev) {
+            float ms = 0.0f;
+            if (cuda::CudaEvent::elapsed_ms(ctx.driver, ctx.prof->mtp_ev0, ctx.prof->mtp_ev1, &ms) == ORBIQ_OK) {
+                ctx.prof->mtp_graph_ms += static_cast<double>(ms);
+                ++ctx.prof->mtp_ev_frames;
+            }
+        }
         for (uint32_t r = 0u; r < n_res; ++r) {
             out_c_res[r] = std::clamp<int32_t>(h_codes[r], 0, static_cast<int32_t>(rv) - 1);
         }
+    }
+    return ORBIQ_OK;
+}
+
+orbiq_status_t run_mtp_decode_step_device_kernels(
+    Drama3ExecContext&           ctx,
+    uint32_t                     slot_idx,
+    cuda::DevicePtr              h_normed_f32,
+    cuda::DevicePtr              d_seq_len_slot,
+    const cuda::RasSampleParams& rpar,
+    cuda::DevicePtr              d_sample_params_or_null,
+    cuda::StreamHandle           stream,
+    std::string*                 err_out
+) {
+    const Drama3Config&  cfg   = ctx.cfg;
+    const Drama3Weights& w     = ctx.weights;
+    Drama3Workspace&     ws    = ctx.ws;
+    const uint32_t       n_sh  = cfg.mtp.shared_enrichment_layers;
+    const auto&          mtp_layers = w.mtp_layers();
+    if (mtp_layers.empty()) return ORBIQ_OK;
+
+    const cuda::DevicePtr bt_slot = ctx.kv_pool.device_block_table_slot(slot_idx);
+    cuda::DevicePtr cur_h = h_normed_f32;
+    cuda::DevicePtr nxt_h = ws.d_mtp_h_a;
+    const bool p_ev = (ctx.prof != nullptr && ctx.prof->no_sync_events);
+    if (p_ev) {
+        const size_t need_evs = mtp_layers.size() * 8u + 1u;
+        if (ctx.prof->mtp_evs.size() != need_evs) {
+            ctx.prof->mtp_evs.resize(need_evs);
+            for (size_t ei = 0u; ei < need_evs; ++ei) {
+                const orbiq_status_t est = ctx.prof->mtp_evs[ei].create(ctx.driver, cuda::kCuEventDefault);
+                if (est != ORBIQ_OK) return est;
+            }
+        }
+    }
+
+    for (uint32_t idx = 0u; idx < mtp_layers.size(); ++idx) {
+        const Drama3MtpLayer& ml     = mtp_layers[idx];
+        const bool            is_res = !ml.is_shared;
+        const uint32_t        r_idx  = is_res ? (idx - n_sh) : 0u;
+        const cuda::DevicePtr emb_ptr = ml.emb_on_host ? ml.d_emb_uva_f16 : ml.d_emb_f16;
+        if (!emb_ptr) {
+            set_err(err_out, "Drama3Mtp: missing device/UVA embedding for zero-sync decode");
+            return ORBIQ_ERR_INVALID_ARG;
+        }
+        const cuda::DevicePtr code_dev_ptr = ml.emb_on_host
+            ? ws.d_mtp_codes
+            : (ws.d_mtp_codes + static_cast<size_t>(r_idx) * sizeof(int32_t));
+        const int32_t         emb_vocab = static_cast<int32_t>(ml.emb_vocab_rows);
+        const cuda::DevicePtr out_c_dev = ws.d_mtp_codes + static_cast<size_t>(r_idx + 1u) * sizeof(int32_t);
+
+        const orbiq_status_t kst = run_mtp_layer_decode_core(
+            ctx, ml, idx, r_idx, is_res, 1u, cur_h, nxt_h,
+            code_dev_ptr, true, emb_ptr, emb_vocab,
+            bt_slot, d_seq_len_slot, 0ULL,
+            true, rpar, d_sample_params_or_null, false, 0ULL,
+            out_c_dev, stream, err_out);
+        if (kst != ORBIQ_OK) return kst;
+
+        cur_h = nxt_h;
+        nxt_h = (cur_h == ws.d_mtp_h_a) ? ws.d_mtp_h_b : ws.d_mtp_h_a;
+    }
+    if (p_ev) {
+        const size_t n_m = mtp_layers.size();
+        if (ctx.prof->mtp_evs[n_m * 8u].record(stream) != ORBIQ_OK ||
+            ctx.driver.stream_synchronize(stream) != ORBIQ_OK) {
+            return ORBIQ_ERR_CUDA;
+        }
+        const auto& evs = ctx.prof->mtp_evs;
+        auto elap = [&](size_t a, size_t b) -> double {
+            float ms = 0.0f;
+            (void)cuda::CudaEvent::elapsed_ms(ctx.driver, evs[a], evs[b], &ms);
+            return static_cast<double>(ms);
+        };
+        for (size_t i = 0u; i < n_m; ++i) {
+            const size_t b = i * 8u;
+            ctx.prof->mtp_eh_ms   += elap(b + 0u, b + 1u);
+            ctx.prof->mtp_qkv_ms  += elap(b + 1u, b + 2u);
+            ctx.prof->mtp_gqa_ms  += elap(b + 2u, b + 3u);
+            ctx.prof->mtp_wo_ms   += elap(b + 3u, b + 4u);
+            ctx.prof->mtp_ffn_ms  += elap(b + 4u, b + 5u);
+            ctx.prof->mtp_head_ms += elap(b + 5u, b + 6u);
+            ctx.prof->mtp_ras_ms  += elap(b + 6u, b + 7u);
+        }
+        ctx.prof->mtp_eager_span_ms += elap(0u, n_m * 8u);
+        ++ctx.prof->mtp_sub_frames;
     }
     return ORBIQ_OK;
 }

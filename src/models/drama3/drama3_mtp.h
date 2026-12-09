@@ -47,6 +47,20 @@ orbiq_status_t run_mtp_decode_step(
     runtime::CudaGraphCache* graph_cache = nullptr
 );
 
+// Zero-sync device-only 13-layer Codebook-MTP kernel pipeline for Single CUDA Graph capture:
+// reads `ws.d_mtp_codes[0]` (`c0`), `ws.d_mtp_unseen`, `d_seq_len_slot`, `d_sample_params_or_null`,
+// and GPU/UVA embeddings (`ml.d_emb_f16` or `ml.d_emb_uva_f16`), writing `ws.d_mtp_codes[1..n_res]`.
+orbiq_status_t run_mtp_decode_step_device_kernels(
+    Drama3ExecContext&           ctx,
+    uint32_t                     slot_idx,
+    cuda::DevicePtr              h_normed_f32,
+    cuda::DevicePtr              d_seq_len_slot,
+    const cuda::RasSampleParams& rpar,
+    cuda::DevicePtr              d_sample_params_or_null,
+    cuda::StreamHandle           stream,
+    std::string*                 err_out = nullptr
+);
+
 // Batched 13-layer Codebook-MTP decode step (`B = batch_bucket` in `{1, 2, 4, 8}`).
 // All host/device batch arrays are indexed by batch lane `b in [0, batch_bucket)`.
 // Lanes with `slot_ids_host[b] < 0` are dummy padded lanes (KV/RNG untouched, `c_res = 0`).

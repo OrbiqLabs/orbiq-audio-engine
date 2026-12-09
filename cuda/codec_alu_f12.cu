@@ -1822,10 +1822,40 @@ __device__ __forceinline__ void moe_dn_alu_b1_impl(
     const float* ha_sc   = h_sc  + (size_t)slot * n_b_stride;
     const i32*   ha_sum  = h_sum ? (h_sum + (size_t)slot * n_b_stride) : nullptr;
 
-    const u32 b_start = (wid * n_b256) >> 1u;
-    const u32 b_end   = ((wid + 1u) * n_b256) >> 1u;
+    const u32 b_start = (n_b256 == 1u) ? wid : ((wid * n_b256) >> 1u);
+    const u32 b_end   = (n_b256 == 1u) ? (wid + 1u) : (((wid + 1u) * n_b256) >> 1u);
 
     float y_acc = 0.0f;
+    if (n_b256 == 1u) {
+        const i32* hb = ha_i8;
+        const i32 b_sum = (ha_sum != nullptr)
+            ? __ldg(ha_sum)
+            : compute_block_sum_warp(__ldg(hb + lane), __ldg(hb + 32u + lane));
+        const size_t tile_idx = (size_t)mt * n_b256;
+        const u32 q_beg = wid << 1u;
+        const u32 q_end = q_beg + 2u;
+        u32 hi = (active && wid == 1u)
+            ? (ld_cs_u32(reinterpret_cast<const u32*>(dw + tile_idx * 128u + 32u + lane) + 3u) & 0xFFFu)
+            : 0u;
+        i32 vi = (wid == 0u) ? -(b_sum * bias_v) : 0;
+        uint4 dp = active ? ld_cs_u4(dw + tile_idx * 128u + q_beg * 32u + lane) : make_uint4(0u, 0u, 0u, 0u);
+        #pragma unroll
+        for (u32 q = 0u; q < 2u; ++q) {
+            const uint4 dp_nxt = (active && q == 0u)
+                ? ld_cs_u4(dw + tile_idx * 128u + (q_beg + 1u) * 32u + lane)
+                : make_uint4(0u, 0u, 0u, 0u);
+            const int4* xq4 = reinterpret_cast<const int4*>(hb + ((q_beg + q) << 4u));
+            const int4 x0 = __ldg(xq4 + 0), x1 = __ldg(xq4 + 1), x2 = __ldg(xq4 + 2), x3 = __ldg(xq4 + 3);
+            vi = alu_word_w4_t<FAST_F12>(dp.x, hi,   x0.x, x0.y, x0.z, x0.w, vi, tr_mask, fold_sh, use_f12, is_ih4);
+            vi = alu_word_w4_t<FAST_F12>(dp.y, dp.x, x1.x, x1.y, x1.z, x1.w, vi, tr_mask, fold_sh, use_f12, is_ih4);
+            vi = alu_word_w4_t<FAST_F12>(dp.z, dp.y, x2.x, x2.y, x2.z, x2.w, vi, tr_mask, fold_sh, use_f12, is_ih4);
+            vi = alu_word_w4_t<FAST_F12>(dp.w, dp.z, x3.x, x3.y, x3.z, x3.w, vi, tr_mask, fold_sh, use_f12, is_ih4);
+            hi = dp.w;
+            dp = dp_nxt;
+        }
+        (void)q_end;
+        if (active) y_acc = ((float)vi * __ldg(ha_sc)) * w_exp;
+    } else {
     u32 hi = (active && b_start < b_end && b_start > 0u)
         ? (ld_cs_u32(reinterpret_cast<const u32*>(dw + ((size_t)mt * n_b256 + b_start - 1u) * 128u + 96u + lane) + 3u) & 0xFFFu)
         : 0u;
@@ -1851,6 +1881,7 @@ __device__ __forceinline__ void moe_dn_alu_b1_impl(
             dp = dp_nxt;
         }
         if (active) y_acc += ((float)vi * __ldg(ha_sc + b)) * w_exp;
+    }
     }
     s_red[wid][lane] = y_acc;
     __syncthreads();

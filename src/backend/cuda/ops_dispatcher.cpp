@@ -49,9 +49,17 @@ CudaOpsDispatcher::CudaOpsDispatcher(CudaOpsDispatcher&& other) noexcept
       fn_partial_rope_(other.fn_partial_rope_),
       fn_router_topk_(other.fn_router_topk_),
       fn_sample_ras_(other.fn_sample_ras_),
+      fn_mtp_prep_prev_(other.fn_mtp_prep_prev_),
+      fn_sem_tok_to_c0_(other.fn_sem_tok_to_c0_),
+      fn_build_bb_input_(other.fn_build_bb_input_),
+      fn_patch_exp_table_(other.fn_patch_exp_table_),
+      fn_pack_sg_header_(other.fn_pack_sg_header_),
+      fn_shared_gate_scalar_(other.fn_shared_gate_scalar_),
+      fn_moe_reduce_shared_res_(other.fn_moe_reduce_shared_res_),
       fn_gdn_conv_step_(other.fn_gdn_conv_step_),
       fn_gdn_conv_prefill_(other.fn_gdn_conv_prefill_),
       fn_gdn_step_fused_(other.fn_gdn_step_fused_),
+      fn_gdn_step_colsplit_(other.fn_gdn_step_colsplit_),
       fn_gdn_prep_prefill_(other.fn_gdn_prep_prefill_),
       fn_gdn_chunk64_wy_(other.fn_gdn_chunk64_wy_),
       fn_gdn_chunk64_wy_prep_(other.fn_gdn_chunk64_wy_prep_),
@@ -100,9 +108,18 @@ CudaOpsDispatcher& CudaOpsDispatcher::operator=(CudaOpsDispatcher&& other) noexc
         fn_partial_rope_     = other.fn_partial_rope_;
         fn_router_topk_      = other.fn_router_topk_;
         fn_sample_ras_       = other.fn_sample_ras_;
+        fn_sample_noras_     = other.fn_sample_noras_;
+        fn_mtp_prep_prev_    = other.fn_mtp_prep_prev_;
+        fn_sem_tok_to_c0_    = other.fn_sem_tok_to_c0_;
+        fn_build_bb_input_   = other.fn_build_bb_input_;
+        fn_patch_exp_table_  = other.fn_patch_exp_table_;
+        fn_pack_sg_header_        = other.fn_pack_sg_header_;
+        fn_shared_gate_scalar_    = other.fn_shared_gate_scalar_;
+        fn_moe_reduce_shared_res_ = other.fn_moe_reduce_shared_res_;
         fn_gdn_conv_step_       = other.fn_gdn_conv_step_;
         fn_gdn_conv_prefill_    = other.fn_gdn_conv_prefill_;
         fn_gdn_step_fused_      = other.fn_gdn_step_fused_;
+        fn_gdn_step_colsplit_   = other.fn_gdn_step_colsplit_;
         fn_gdn_prep_prefill_    = other.fn_gdn_prep_prefill_;
         fn_gdn_chunk64_wy_      = other.fn_gdn_chunk64_wy_;
         fn_gdn_chunk64_wy_prep_ = other.fn_gdn_chunk64_wy_prep_;
@@ -154,9 +171,18 @@ void CudaOpsDispatcher::reset() noexcept {
     fn_partial_rope_     = nullptr;
     fn_router_topk_      = nullptr;
     fn_sample_ras_       = nullptr;
+    fn_sample_noras_     = nullptr;
+    fn_mtp_prep_prev_    = nullptr;
+    fn_sem_tok_to_c0_    = nullptr;
+    fn_build_bb_input_   = nullptr;
+    fn_patch_exp_table_  = nullptr;
+    fn_pack_sg_header_        = nullptr;
+    fn_shared_gate_scalar_    = nullptr;
+    fn_moe_reduce_shared_res_ = nullptr;
     fn_gdn_conv_step_       = nullptr;
     fn_gdn_conv_prefill_    = nullptr;
     fn_gdn_step_fused_      = nullptr;
+    fn_gdn_step_colsplit_   = nullptr;
     fn_gdn_prep_prefill_    = nullptr;
     fn_gdn_chunk64_wy_      = nullptr;
     fn_gdn_chunk64_wy_prep_ = nullptr;
@@ -218,9 +244,18 @@ orbiq_status_t CudaOpsDispatcher::init(
         !bind("orbiq_partial_rope_f32",                  fn_partial_rope_) ||
         !bind("orbiq_router_softmax_topk_f32",           fn_router_topk_) ||
         !bind("orbiq_sample_semantic_ras_gpu",           fn_sample_ras_) ||
+        !bind("orbiq_sample_topk_noras_gpu",             fn_sample_noras_) ||
+        !bind("orbiq_mtp_prep_from_prev_f32",            fn_mtp_prep_prev_) ||
+        !bind("orbiq_sem_tok_to_c0",                     fn_sem_tok_to_c0_) ||
+        !bind("orbiq_build_bb_input_and_advance_f32",    fn_build_bb_input_) ||
+        !bind("orbiq_patch_expert_table_slots",          fn_patch_exp_table_) ||
+        !bind("orbiq_pack_sg_header",                    fn_pack_sg_header_) ||
+        !bind("orbiq_shared_gate_scalar_f32",            fn_shared_gate_scalar_) ||
+        !bind("orbiq_moe_reduce_shared_res_f32",         fn_moe_reduce_shared_res_) ||
         !bind("orbiq_gdn_conv1d_step_f32",               fn_gdn_conv_step_) ||
         !bind("orbiq_gdn_conv1d_prefill_f32",            fn_gdn_conv_prefill_) ||
         !bind("orbiq_gdn_step_fused_f32",                fn_gdn_step_fused_) ||
+        !bind("orbiq_gdn_step_colsplit_f32",             fn_gdn_step_colsplit_) ||
         !bind("orbiq_gdn_prep_ab_qkv_prefill_f32",       fn_gdn_prep_prefill_) ||
         !bind("orbiq_gdn_chunk64_wy_f32",                fn_gdn_chunk64_wy_) ||
         !bind("orbiq_gdn_chunk64_wy_prep_f32",           fn_gdn_chunk64_wy_prep_) ||
@@ -382,6 +417,31 @@ orbiq_status_t CudaOpsDispatcher::shared_gate_add(
     return driver_->launch_kernel(fn_shared_gate_add_, rows, 1u, 1u, 128u, 1u, 1u, 0u, stream, args);
 }
 
+orbiq_status_t CudaOpsDispatcher::shared_gate_scalar(
+    DevicePtr gate_w, DevicePtr x_norm_f32, DevicePtr out_g_f32,
+    uint32_t dim, StreamHandle stream, bool w_is_f32
+) const {
+    if (!ready_ || !gate_w || !x_norm_f32 || !out_g_f32) return ORBIQ_ERR_INVALID_ARG;
+    if (dim == 0u) return ORBIQ_OK;
+    int32_t f32 = w_is_f32 ? 1 : 0;
+    void* args[5] = { &gate_w, &f32, &x_norm_f32, &out_g_f32, &dim };
+    return driver_->launch_kernel(fn_shared_gate_scalar_, 1u, 1u, 1u, 128u, 1u, 1u, 0u, stream, args);
+}
+
+orbiq_status_t CudaOpsDispatcher::moe_reduce_shared_residual(
+    DevicePtr d_h, DevicePtr y_slots, DevicePtr d_shared_tmp_or_null, DevicePtr d_shared_g_or_null,
+    uint32_t top_k, uint32_t out_dim, StreamHandle stream
+) const {
+    if (!ready_ || !d_h || !y_slots || (out_dim & 3u) != 0u) return ORBIQ_ERR_INVALID_ARG;
+    if (out_dim == 0u) return ORBIQ_OK;
+    const uint32_t n4 = out_dim >> 2u;
+    const uint32_t gx = (n4 + 127u) >> 7u;
+    void* args[6] = {
+        &d_h, &y_slots, &d_shared_tmp_or_null, &d_shared_g_or_null, &top_k, &out_dim
+    };
+    return driver_->launch_kernel(fn_moe_reduce_shared_res_, gx, 1u, 1u, 128u, 1u, 1u, 0u, stream, args);
+}
+
 orbiq_status_t CudaOpsDispatcher::mtp_unfolded_eh_cat(
     DevicePtr h_f32, DevicePtr code_ptr_or_null, int32_t direct_code, bool is_sem,
     DevicePtr emb_table_f16, int32_t vocab_size, DevicePtr unseen_f32_or_null,
@@ -428,15 +488,17 @@ orbiq_status_t CudaOpsDispatcher::partial_rope(
 orbiq_status_t CudaOpsDispatcher::router_softmax_topk(
     DevicePtr logits, DevicePtr d_topk_ids, DevicePtr d_topk_w,
     uint32_t batch, uint32_t num_experts, uint32_t top_k,
-    bool norm_topk_prob, StreamHandle stream, DevicePtr slot_ids_or_null
+    bool norm_topk_prob, StreamHandle stream, DevicePtr slot_ids_or_null,
+    DevicePtr d_opt_log_ids_or_null
 ) const {
     if (!ready_ || !logits || !d_topk_ids || !d_topk_w || num_experts == 0u || top_k == 0u) {
         return ORBIQ_ERR_INVALID_ARG;
     }
     if (batch == 0u) return ORBIQ_OK;
     int32_t norm = norm_topk_prob ? 1 : 0;
-    void* args[8] = {
-        &logits, &d_topk_ids, &d_topk_w, &batch, &num_experts, &top_k, &norm, &slot_ids_or_null
+    void* args[9] = {
+        &logits, &d_topk_ids, &d_topk_w, &batch, &num_experts, &top_k, &norm,
+        &slot_ids_or_null, &d_opt_log_ids_or_null
     };
     return driver_->launch_kernel(fn_router_topk_, batch, 1u, 1u, 32u, 1u, 1u, 0u, stream, args);
 }
@@ -473,6 +535,15 @@ orbiq_status_t CudaOpsDispatcher::sample_semantic_ras_gpu(
     int32_t upd_ring  = params.update_ring ? 1 : 0;
     int32_t per_batch = params_per_batch ? 1 : 0;
 
+    if (d_history_ring == 0ULL && ring_cap == 0u && vocab_slice <= 2048u) {
+        void* args_nr[12] = {
+            &logits, &batch, &vs, &temp, &top_k, &top_p, &eps_cut,
+            &d_rng_state, &d_out_token, &d_sample_params_or_null,
+            &per_batch, &slot_ids_or_null
+        };
+        return driver_->launch_kernel(fn_sample_noras_, batch, 1u, 1u, 256u, 1u, 1u, 0u, stream, args_nr);
+    }
+
     void* args[25] = {
         &logits, &d_history_ring, &d_hist_len_io, &hist_len_scalar, &ring_cap,
         &batch, &vs, &temp, &top_k, &top_p, &eps_cut,
@@ -484,6 +555,71 @@ orbiq_status_t CudaOpsDispatcher::sample_semantic_ras_gpu(
     return driver_->launch_kernel(fn_sample_ras_, batch, 1u, 1u, 256u, 1u, 1u, 0u, stream, args);
 }
 
+orbiq_status_t CudaOpsDispatcher::mtp_prep_from_prev(
+    DevicePtr d_prev_sem_token, DevicePtr d_prev_codes, DevicePtr cb_emb_uva_f16,
+    uint32_t cb_start, uint32_t first_unseen, uint32_t end_unseen,
+    uint32_t cb_stride, uint32_t cb_row_count, DevicePtr out_unseen_f32,
+    uint32_t dim, StreamHandle stream
+) const {
+    if (!ready_ || !out_unseen_f32 || dim == 0u) return ORBIQ_ERR_INVALID_ARG;
+    void* args[10] = {
+        &d_prev_sem_token, &d_prev_codes, &cb_emb_uva_f16,
+        &cb_start, &first_unseen, &end_unseen, &cb_stride, &cb_row_count,
+        &out_unseen_f32, &dim
+    };
+    const bool vec8 = ((dim & 7u) == 0u) && ((out_unseen_f32 & 15ULL) == 0ULL) &&
+                      ((cb_emb_uva_f16 & 15ULL) == 0ULL);
+    const uint32_t gx = vec8 ? (((dim >> 3u) + 127u) / 128u) : ((dim + 127u) / 128u);
+    return driver_->launch_kernel(fn_mtp_prep_prev_, gx, 1u, 1u, 128u, 1u, 1u, 0u, stream, args);
+}
+
+orbiq_status_t CudaOpsDispatcher::sem_tok_to_c0(
+    DevicePtr d_sem_token, DevicePtr d_out_code0, int32_t max_code, StreamHandle stream
+) const {
+    if (!ready_ || !d_sem_token || !d_out_code0) return ORBIQ_ERR_INVALID_ARG;
+    void* args[3] = { &d_sem_token, &d_out_code0, &max_code };
+    return driver_->launch_kernel(fn_sem_tok_to_c0_, 1u, 1u, 1u, 32u, 1u, 1u, 0u, stream, args);
+}
+
+orbiq_status_t CudaOpsDispatcher::build_bb_input_and_advance(
+    DevicePtr d_sem_token, DevicePtr d_mtp_codes, DevicePtr sem_emb_f16,
+    uint32_t sem_emb_rows, uint32_t eos_row, DevicePtr cb_emb_uva_f16,
+    uint32_t cb_start, uint32_t vq_bb, uint32_t cb_stride, uint32_t cb_row_count,
+    float inv_bb_scale, DevicePtr out_bb_h_f32, DevicePtr d_seq_len_io,
+    uint32_t dim, StreamHandle stream
+) const {
+    if (!ready_ || !d_sem_token || !sem_emb_f16 || !out_bb_h_f32 || dim == 0u) {
+        return ORBIQ_ERR_INVALID_ARG;
+    }
+    void* args[14] = {
+        &d_sem_token, &d_mtp_codes, &sem_emb_f16, &sem_emb_rows, &eos_row,
+        &cb_emb_uva_f16, &cb_start, &vq_bb, &cb_stride, &cb_row_count,
+        &inv_bb_scale, &out_bb_h_f32, &d_seq_len_io, &dim
+    };
+    const bool vec8 = ((dim & 7u) == 0u) && ((out_bb_h_f32 & 15ULL) == 0ULL) &&
+                      ((sem_emb_f16 & 15ULL) == 0ULL) && ((cb_emb_uva_f16 & 15ULL) == 0ULL);
+    const uint32_t gx = vec8 ? (((dim >> 3u) + 127u) / 128u) : ((dim + 127u) / 128u);
+    return driver_->launch_kernel(fn_build_bb_input_, gx, 1u, 1u, 128u, 1u, 1u, 0u, stream, args);
+}
+
+orbiq_status_t CudaOpsDispatcher::patch_expert_table_slots(
+    DevicePtr d_table_u32, DevicePtr d_patches_u32, uint32_t count, StreamHandle stream
+) const {
+    if (!ready_ || !d_table_u32 || !d_patches_u32) return ORBIQ_ERR_INVALID_ARG;
+    if (count == 0u) return ORBIQ_OK;
+    void* args[3] = { &d_table_u32, &d_patches_u32, &count };
+    return driver_->launch_kernel(fn_patch_exp_table_, count, 1u, 1u, 64u, 1u, 1u, 0u, stream, args);
+}
+
+orbiq_status_t CudaOpsDispatcher::pack_sg_header(
+    DevicePtr d_sem_token, DevicePtr d_mtp_codes, DevicePtr d_sg_hdr_out,
+    uint32_t n_res, StreamHandle stream
+) const {
+    if (!ready_ || !d_sg_hdr_out) return ORBIQ_ERR_INVALID_ARG;
+    void* args[4] = { &d_sem_token, &d_mtp_codes, &d_sg_hdr_out, &n_res };
+    return driver_->launch_kernel(fn_pack_sg_header_, 1u, 1u, 1u, 32u, 1u, 1u, 0u, stream, args);
+}
+
 // =============================================================================
 // 4. Gated DeltaNet (Recurrent Decode Step + Chunk-64 WY Prefill)
 // =============================================================================
@@ -493,7 +629,7 @@ orbiq_status_t CudaOpsDispatcher::deltanet_step(
     DevicePtr conv_w, DevicePtr conv_state, DevicePtr a_log, DevicePtr dt_bias,
     DevicePtr norm_w, DevicePtr ssm_state, DevicePtr out,
     uint32_t batch, StreamHandle stream, const DeltaNetConfig& cfg,
-    DevicePtr slot_ids_or_null
+    DevicePtr slot_ids_or_null, bool skip_gnorm
 ) {
     if (!ready_ || !qkv || !z || !a || !b || !conv_w || !conv_state ||
         !a_log || !dt_bias || !ssm_state || !out) {
@@ -528,6 +664,21 @@ orbiq_status_t CudaOpsDispatcher::deltanet_step(
     uint32_t nv     = cfg.n_v;
     uint32_t dh     = cfg.head_dim;
     float    eps    = cfg.eps;
+    if (dh == 128u && batch <= 4u && fn_gdn_step_colsplit_ != nullptr && fn_gdn_gnorm_batch_ != nullptr) {
+        void* a_col[13] = {
+            &conv_out, &a, &b, &a_log, &dt_bias, &aux32,
+            &ssm_state, &slot_ids_or_null, &out,
+            &batch, &nk, &nv, &dh
+        };
+        st = driver_->launch_kernel(fn_gdn_step_colsplit_, nv * 8u, batch, 1u,
+                                    64u, 1u, 1u, 0u, stream, a_col);
+        if (st != ORBIQ_OK || skip_gnorm) return st;
+        void* a_gn[9] = {
+            &out, &z, &norm_w, &nw32, &out, &batch, &nv, &dh, &eps
+        };
+        return driver_->launch_kernel(fn_gdn_gnorm_batch_, nv, batch, 1u,
+                                      32u, 1u, 1u, 0u, stream, a_gn);
+    }
     void* a_step[17] = {
         &conv_out, &z, &a, &b, &a_log, &dt_bias, &aux32,
         &norm_w, &nw32, &ssm_state, &slot_ids_or_null, &out,

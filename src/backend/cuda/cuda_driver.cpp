@@ -71,9 +71,11 @@ using PFN_cuStreamDestroy              = CUresult(ORBIQ_CUDAAPI*)(CUstream);
 using PFN_cuStreamSynchronize          = CUresult(ORBIQ_CUDAAPI*)(CUstream);
 using PFN_cuStreamWaitEvent            = CUresult(ORBIQ_CUDAAPI*)(CUstream, CUevent, uint32_t);
 using PFN_cuStreamQuery                = CUresult(ORBIQ_CUDAAPI*)(CUstream);
+using PFN_cuStreamIsCapturing          = CUresult(ORBIQ_CUDAAPI*)(CUstream, int32_t*);
 using PFN_cuEventCreate                = CUresult(ORBIQ_CUDAAPI*)(CUevent*, uint32_t);
 using PFN_cuEventDestroy               = CUresult(ORBIQ_CUDAAPI*)(CUevent);
 using PFN_cuEventRecord                = CUresult(ORBIQ_CUDAAPI*)(CUevent, CUstream);
+using PFN_cuEventRecordWithFlags       = CUresult(ORBIQ_CUDAAPI*)(CUevent, CUstream, uint32_t);
 using PFN_cuEventSynchronize           = CUresult(ORBIQ_CUDAAPI*)(CUevent);
 using PFN_cuEventElapsedTime           = CUresult(ORBIQ_CUDAAPI*)(float*, CUevent, CUevent);
 using PFN_cuEventQuery                 = CUresult(ORBIQ_CUDAAPI*)(CUevent);
@@ -189,9 +191,11 @@ struct CudaDriver::Impl {
     PFN_cuStreamSynchronize         cuStreamSynchronize = nullptr;
     PFN_cuStreamWaitEvent           cuStreamWaitEvent = nullptr;
     PFN_cuStreamQuery               cuStreamQuery = nullptr;
+    PFN_cuStreamIsCapturing         cuStreamIsCapturing = nullptr;
     PFN_cuEventCreate               cuEventCreate = nullptr;
     PFN_cuEventDestroy              cuEventDestroy = nullptr;
     PFN_cuEventRecord               cuEventRecord = nullptr;
+    PFN_cuEventRecordWithFlags      cuEventRecordWithFlags = nullptr;
     PFN_cuEventSynchronize          cuEventSynchronize = nullptr;
     PFN_cuEventElapsedTime          cuEventElapsedTime = nullptr;
     PFN_cuEventQuery                cuEventQuery = nullptr;
@@ -389,9 +393,11 @@ orbiq_status_t CudaDriver::open(int32_t device_id, std::string* err_out) {
     if (!load_sym_opt(lib, "cuStreamSynchronize", impl->cuStreamSynchronize)) return fail_sym("cuStreamSynchronize");
     if (!load_sym_opt(lib, "cuStreamWaitEvent", impl->cuStreamWaitEvent)) return fail_sym("cuStreamWaitEvent");
     if (!load_sym_opt(lib, "cuStreamQuery", impl->cuStreamQuery)) return fail_sym("cuStreamQuery");
+    load_sym_pair(lib, "cuStreamIsCapturing_v2", "cuStreamIsCapturing", impl->cuStreamIsCapturing);
     if (!load_sym_opt(lib, "cuEventCreate", impl->cuEventCreate)) return fail_sym("cuEventCreate");
     if (!load_sym_pair(lib, "cuEventDestroy_v2", "cuEventDestroy", impl->cuEventDestroy)) return fail_sym("cuEventDestroy");
     if (!load_sym_opt(lib, "cuEventRecord", impl->cuEventRecord)) return fail_sym("cuEventRecord");
+    load_sym_opt(lib, "cuEventRecordWithFlags", impl->cuEventRecordWithFlags);
     if (!load_sym_opt(lib, "cuEventSynchronize", impl->cuEventSynchronize)) return fail_sym("cuEventSynchronize");
     if (!load_sym_opt(lib, "cuEventElapsedTime", impl->cuEventElapsedTime)) return fail_sym("cuEventElapsedTime");
     if (!load_sym_opt(lib, "cuEventQuery", impl->cuEventQuery)) return fail_sym("cuEventQuery");
@@ -701,6 +707,23 @@ orbiq_status_t CudaDriver::event_record(EventHandle event, StreamHandle stream) 
     return record_err(impl_->cuEventRecord(event, stream), "cuEventRecord");
 }
 
+orbiq_status_t CudaDriver::stream_is_capturing(StreamHandle stream, bool* out_capturing) const {
+    if (!is_open() || !out_capturing) return ORBIQ_ERR_INVALID_ARG;
+    *out_capturing = false;
+    if (!impl_->cuStreamIsCapturing) return ORBIQ_OK;
+    int32_t status = 0;
+    const CUresult rc = impl_->cuStreamIsCapturing(stream, &status);
+    if (rc != kCudaSuccess) return record_err(rc, "cuStreamIsCapturing");
+    *out_capturing = (status == 1);
+    return ORBIQ_OK;
+}
+
+orbiq_status_t CudaDriver::event_record_external(EventHandle event, StreamHandle stream) const {
+    if (!is_open() || !event) return ORBIQ_ERR_INVALID_ARG;
+    if (!impl_->cuEventRecordWithFlags) return ORBIQ_ERR_UNSUPPORTED;
+    return record_err(impl_->cuEventRecordWithFlags(event, stream, kCuEventRecordExternal), "cuEventRecordWithFlags");
+}
+
 orbiq_status_t CudaDriver::event_synchronize(EventHandle event) const {
     if (!is_open() || !event) return ORBIQ_ERR_INVALID_ARG;
     return record_err(impl_->cuEventSynchronize(event), "cuEventSynchronize");
@@ -989,9 +1012,10 @@ orbiq_status_t CudaStream::wait_event(EventHandle ev) const {
 CudaEvent::~CudaEvent() { destroy(); }
 
 CudaEvent::CudaEvent(CudaEvent&& other) noexcept
-    : driver_(other.driver_), handle_(other.handle_) {
+    : driver_(other.driver_), handle_(other.handle_), external_in_capture_(other.external_in_capture_) {
     other.driver_ = nullptr;
     other.handle_ = nullptr;
+    other.external_in_capture_ = false;
 }
 
 CudaEvent& CudaEvent::operator=(CudaEvent&& other) noexcept {
@@ -999,8 +1023,10 @@ CudaEvent& CudaEvent::operator=(CudaEvent&& other) noexcept {
         destroy();
         driver_       = other.driver_;
         handle_       = other.handle_;
+        external_in_capture_ = other.external_in_capture_;
         other.driver_ = nullptr;
         other.handle_ = nullptr;
+        other.external_in_capture_ = false;
     }
     return *this;
 }
@@ -1025,7 +1051,18 @@ void CudaEvent::destroy() noexcept {
 
 orbiq_status_t CudaEvent::record(StreamHandle stream) const {
     if (!driver_ || !handle_) return ORBIQ_ERR_INVALID_ARG;
+    if (external_in_capture_) {
+        bool cap = false;
+        if (driver_->stream_is_capturing(stream, &cap) == ORBIQ_OK && cap) {
+            return driver_->event_record_external(handle_, stream);
+        }
+    }
     return driver_->event_record(handle_, stream);
+}
+
+orbiq_status_t CudaEvent::record_external(StreamHandle stream) const {
+    if (!driver_ || !handle_) return ORBIQ_ERR_INVALID_ARG;
+    return driver_->event_record_external(handle_, stream);
 }
 
 orbiq_status_t CudaEvent::synchronize() const {
