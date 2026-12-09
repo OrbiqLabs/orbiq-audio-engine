@@ -823,6 +823,7 @@ orbiq_status_t AsyncExpertDma::promote_expert_lfu_staged_async(
         desc.layer_idx, desc.expert_idx, desc.n_active, desc.down_padded_k,
         candidate_freq, &dst_slot, &dst_slot_idx, &evicted_slot_idx, &acquired, err_out);
     if (st != ORBIQ_OK || !acquired) return st;
+    if (out_evicted_slot_idx) *out_evicted_slot_idx = evicted_slot_idx;
 
     const bool uses_fast_uva_1shot =
         (desc.is_tiled && desc.uva_slot_host_ptr != nullptr &&

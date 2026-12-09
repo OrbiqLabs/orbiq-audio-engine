@@ -119,23 +119,6 @@ __device__ __forceinline__ u32 ld_ca_u32(const u32* p) {
     return d;
 }
 
-__device__ __forceinline__ void st_release_sys_u32(u32* p, u32 v) {
-    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
-}
-
-__device__ __forceinline__ u32 ld_acquire_sys_u32(const u32* p) {
-    u32 d;
-    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(d) : "l"(p) : "memory");
-    return d;
-}
-
-__device__ __forceinline__ float4 ld_cv_f4(const float4* p) {
-    float4 d;
-    asm volatile("ld.global.cv.v4.f32 {%0, %1, %2, %3}, [%4];"
-                 : "=f"(d.x), "=f"(d.y), "=f"(d.z), "=f"(d.w) : "l"(p) : "memory");
-    return d;
-}
-
 __device__ __forceinline__ void h2_to_f2(u32 h2, float& f0, float& f1) {
     const u16 lo = (u16)(h2 & 0xFFFFu);
     const u16 hi = (u16)(h2 >> 16u);

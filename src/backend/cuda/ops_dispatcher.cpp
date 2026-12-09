@@ -49,6 +49,7 @@ CudaOpsDispatcher::CudaOpsDispatcher(CudaOpsDispatcher&& other) noexcept
       fn_partial_rope_(other.fn_partial_rope_),
       fn_router_topk_(other.fn_router_topk_),
       fn_sample_ras_(other.fn_sample_ras_),
+      fn_sample_noras_(other.fn_sample_noras_),
       fn_mtp_prep_prev_(other.fn_mtp_prep_prev_),
       fn_sem_tok_to_c0_(other.fn_sem_tok_to_c0_),
       fn_build_bb_input_(other.fn_build_bb_input_),

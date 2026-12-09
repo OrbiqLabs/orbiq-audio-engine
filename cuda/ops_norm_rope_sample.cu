@@ -1650,7 +1650,7 @@ void orbiq_sample_topk_noras_gpu(
                         }
                     }
 
-                    if (eff_k <= 64 && vocab_slice > 64) {
+                    if (eff_k <= 64 && (vocab_slice <= 64 || vocab_slice > 256)) {
                         ops_bitonic_sort_64(s_v, s_i);
                     } else {
                         ops_bitonic_sort_256(s_v, s_i);

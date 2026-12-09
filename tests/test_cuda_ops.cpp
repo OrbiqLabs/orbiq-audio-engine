@@ -247,7 +247,7 @@ int32_t sample_ras_cpu_ref(
 
 ORBIQ_TEST(CudaOps, ZeroLocalSpillAudit) {
     auto& e = env();
-    static constexpr const char* kTask5Kernels[25] = {
+    static constexpr const char* kTask5Kernels[31] = {
         "orbiq_zero_centered_rmsnorm_f32",
         "orbiq_axpy_f32",
         "orbiq_axpy_rmsnorm_f32",
@@ -257,6 +257,12 @@ ORBIQ_TEST(CudaOps, ZeroLocalSpillAudit) {
         "orbiq_partial_rope_f32",
         "orbiq_router_softmax_topk_f32",
         "orbiq_sample_semantic_ras_gpu",
+        "orbiq_sample_topk_noras_gpu",
+        "orbiq_mtp_prep_from_prev_f32",
+        "orbiq_sem_tok_to_c0",
+        "orbiq_build_bb_input_and_advance_f32",
+        "orbiq_patch_expert_table_slots",
+        "orbiq_pack_sg_header",
         "orbiq_gdn_conv1d_step_f32",
         "orbiq_gdn_conv1d_prefill_f32",
         "orbiq_gdn_step_fused_f32",
@@ -1004,6 +1010,46 @@ ORBIQ_TEST(CudaOps, GpuSamplerMathematicalEdgeCases) {
         EXPECT_EQ(realloc_hits, 0);
         REQUIRE_EQ(local_ops.reserve_workspace(128u, &err), ORBIQ_OK);
         EXPECT_EQ(realloc_hits, 1);
+    }
+
+    // 9. `64 < vocab_slice <= 256` with `eff_k <= 64` (`vocab_slice = 128, top_k = 30`, argmax at index 100 >= 64)
+    //    must NOT drop indices >= 64 in `orbiq_sample_topk_noras_gpu`, AND move-ctor must preserve `fn_sample_noras_`.
+    {
+        CudaOpsDispatcher moved_ops(std::move(e.ops));
+        const uint32_t V = 128u;
+        std::vector<float> hlog(V, -10.0f);
+        hlog[100] = 12.0f;
+        hlog[110] = 11.9f;
+        DeviceBuffer d_log, d_rng, d_out;
+        REQUIRE_EQ(d_log.allocate(e.drv, V * 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_rng.allocate(e.drv, 8u), ORBIQ_OK);
+        REQUIRE_EQ(d_out.allocate(e.drv, 4u), ORBIQ_OK);
+        REQUIRE_EQ(d_log.copy_from_host(hlog.data(), d_log.size()), ORBIQ_OK);
+
+        RasSampleParams p{};
+        p.temperature = 0.7f;
+        p.top_k = 30;
+        p.top_p = 0.8f;
+        p.eps_cut = 0.0f;
+        p.repetition_penalty = 1.0f;
+        p.ras_window = 0u;
+
+        int hit100 = 0, hit110 = 0;
+        for (uint64_t s = 1; s <= 64; ++s) {
+            uint64_t rng = s * 0x9E3779B97F4A7C15ULL;
+            REQUIRE_EQ(d_rng.copy_from_host(&rng, 8u), ORBIQ_OK);
+            REQUIRE_EQ(moved_ops.sample_semantic_ras_gpu(
+                d_log.ptr(), 0ULL, 0ULL, 0, 0u, p, d_rng.ptr(), d_out.ptr(), 1u, V, nullptr), ORBIQ_OK);
+            REQUIRE_EQ(e.drv.ctx_synchronize(), ORBIQ_OK);
+            int32_t tok = -1;
+            REQUIRE_EQ(d_out.copy_to_host(&tok, 4u), ORBIQ_OK);
+            REQUIRE_TRUE(tok == 100 || tok == 110);
+            if (tok == 100) ++hit100;
+            else ++hit110;
+        }
+        EXPECT_GT(hit100, 15);
+        EXPECT_GT(hit110, 10);
+        e.ops = std::move(moved_ops);
     }
 }
 

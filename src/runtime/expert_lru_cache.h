@@ -279,6 +279,7 @@ private:
     uint32_t pick_victim_slot() const noexcept;
     uint32_t pick_lfu_victim_slot(uint32_t candidate_freq) const noexcept;
     void     evict_slot_internal(uint32_t slot_idx, cuda::StreamHandle stream);
+    void     push_staged_patch(uint32_t flat_idx, const cuda::DeviceExpertSlot& slot);
     cuda::DeviceExpertSlot make_slot_ptrs(uint32_t slot_idx, uint32_t n_active,
                                           uint32_t down_padded_k) const noexcept;
 

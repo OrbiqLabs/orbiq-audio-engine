@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 
 namespace orbiq::audio {
@@ -1210,7 +1208,7 @@ orbiq_status_t DacDecoder::decode_chunk_async(
         if (rst != ORBIQ_OK) return rst;
     }
 
-    if (dac_stream == nullptr) (void)ev_start_.record(dac_stream);
+    if (dac_stream == nullptr) (void)ev_start_.record(nullptr);
     uint32_t f_off = 0u;
     while (f_off < n_frames) {
         const uint32_t sf = std::min<uint32_t>(slice_cap_, n_frames - f_off);
@@ -1223,7 +1221,7 @@ orbiq_status_t DacDecoder::decode_chunk_async(
         f_off += sf;
     }
     if (dac_stream == nullptr) {
-        (void)ev_stop_.record(dac_stream);
+        (void)ev_stop_.record(nullptr);
         (void)ev_stop_.synchronize();
         (void)cuda::CudaEvent::elapsed_ms(*driver_, ev_start_, ev_stop_, &last_kernel_ms_);
     }

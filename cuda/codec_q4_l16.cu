@@ -1495,15 +1495,12 @@ void gemv_dense_i8_b256_kpar(
     const u16*   s_row = w_sc_fp16 + (size_t)row * n_b256;
 
     float acc = 0.0f;
-    u32 b = hwid;
-    bool ok = (b < n_b256);
-    uint4 wv = ok ? ld_cs_u4(w_row + ((b << 4u) + h_lane)) : make_uint4(0u, 0u, 0u, 0u);
     #pragma unroll 1
-    while (ok) {
-        const u32 b_nxt = b + 8u;
-        const bool ok_nxt = (b_nxt < n_b256);
-        const uint4 wv_nxt = ok_nxt ? ld_cs_u4(w_row + ((b_nxt << 4u) + h_lane)) : make_uint4(0u, 0u, 0u, 0u);
-        const uint4 xv = __ldg(x_i8 + ((b << 4u) + h_lane));
+    for (u32 b0 = 0u; b0 < n_b256; b0 += 8u) {
+        const u32 b = b0 + hwid;
+        const bool ok = (b < n_b256);
+        const uint4 wv = ok ? ld_cs_u4(w_row + ((b << 4u) + h_lane)) : make_uint4(0u, 0u, 0u, 0u);
+        const uint4 xv = ok ? __ldg(x_i8 + ((b << 4u) + h_lane)) : make_uint4(0u, 0u, 0u, 0u);
         i32 dot = dp4a_s8s8((i32)wv.x, (i32)xv.x, 0);
         dot = dp4a_s8s8((i32)wv.y, (i32)xv.y, dot);
         dot = dp4a_s8s8((i32)wv.z, (i32)xv.z, dot);
@@ -1512,12 +1509,9 @@ void gemv_dense_i8_b256_kpar(
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 4);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 2);
         dot += __shfl_xor_sync(0xFFFFFFFFu, dot, 1);
-        if (h_lane == 0u) {
+        if (h_lane == 0u && ok) {
             acc = fmaf((float)dot, fp16_to_f32(__ldg(s_row + b)) * __ldg(x_sc_f32 + b), acc);
         }
-        b = b_nxt;
-        ok = ok_nxt;
-        wv = wv_nxt;
     }
     __shared__ float s_red[8];
     if (h_lane == 0u) s_red[hwid] = acc;
@@ -1908,8 +1902,8 @@ void unpack_q4_l16_to_u6_b256_t32(
     u32 k_pad
 ) {
     __shared__ float s_icdf[2048];
-    __shared__ u32   s_lo[4][32];
-    __shared__ u32   s_hi[4][16];
+    __shared__ alignas(16) u32 s_lo[4][32];
+    __shared__ alignas(16) u32 s_hi[4][16];
     load_icdf_f32_128(icdf_h16, s_icdf, threadIdx.x);
     __syncthreads();
 
@@ -2678,11 +2672,11 @@ __device__ __forceinline__ void u6_t32_warp_dot_emit(
             const u32 base_w = wid << 2u;
             const i32 bdot = (s_dot[base_w + 0u][lane] + s_dot[base_w + 1u][lane])
                            + (s_dot[base_w + 2u][lane] + s_dot[base_w + 3u][lane]);
-            const u32 sp = ld_cs_u32(w_sc_u32 + ((size_t)mt * 2u + b) * 32u + lane);
+            const u32 sp = ld_cs_u32(w_sc_u32 + ((size_t)mt * 2u + wid) * 32u + lane);
             const float rg = fp16_to_f32((u16)(sp & 0xFFFFu)) * (1.0f / 63.0f);
             const float mn = fp16_to_f32((u16)(sp >> 16u));
-            const float bv = fmaf((float)bdot, rg, (float)__ldg(x_sum_i32 + b) * mn);
-            s_red[wid][lane] = bv * __ldg(x_sc_f32 + b);
+            const float bv = fmaf((float)bdot, rg, (float)__ldg(x_sum_i32 + wid) * mn);
+            s_red[wid][lane] = bv * __ldg(x_sc_f32 + wid);
         }
         __syncthreads();
         if (wid == 0u && active) {

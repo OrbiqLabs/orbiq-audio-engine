@@ -456,6 +456,9 @@ orbiq_status_t Drama3Runner::process_step_topk_internal(
                 *desc, expert_cache_, m.freq, stream, &evicted_slot, &promoted, err_out);
             if (st != ORBIQ_OK) {
                 if (stream) (void)driver_.stream_synchronize(stream);
+                if (evicted_slot != runtime::ExpertLruCache::kInvalidSlot) {
+                    expert_cache_.retire_slot(evicted_slot);
+                }
                 return st;
             }
             if (promoted && evicted_slot != runtime::ExpertLruCache::kInvalidSlot && out_evicted_slots) {

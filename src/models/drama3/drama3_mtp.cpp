@@ -645,9 +645,8 @@ orbiq_status_t run_mtp_decode_step_device_kernels(
             set_err(err_out, "Drama3Mtp: missing device/UVA embedding for zero-sync decode");
             return ORBIQ_ERR_INVALID_ARG;
         }
-        const cuda::DevicePtr code_dev_ptr = ml.emb_on_host
-            ? ws.d_mtp_codes
-            : (ws.d_mtp_codes + static_cast<size_t>(r_idx) * sizeof(int32_t));
+        const cuda::DevicePtr code_dev_ptr =
+            ws.d_mtp_codes + static_cast<size_t>(r_idx) * sizeof(int32_t);
         const int32_t         emb_vocab = static_cast<int32_t>(ml.emb_vocab_rows);
         const cuda::DevicePtr out_c_dev = ws.d_mtp_codes + static_cast<size_t>(r_idx + 1u) * sizeof(int32_t);
 

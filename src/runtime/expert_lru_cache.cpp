@@ -696,7 +696,7 @@ orbiq_status_t ExpertLruCache::acquire_slot_staged_lfu(
             h_table_[vfi] = (has_uva_fallback_ && vfi < uva_fallback_.size())
                 ? uva_fallback_[vfi]
                 : cuda::DeviceExpertSlot{};
-            staged_patches_.push_back(StagedPatch{static_cast<uint32_t>(vfi), 0u, h_table_[vfi]});
+            push_staged_patch(static_cast<uint32_t>(vfi), h_table_[vfi]);
         }
         vm.occupied    = false;
         vm.quarantined = true;
@@ -720,13 +720,23 @@ orbiq_status_t ExpertLruCache::acquire_slot_staged_lfu(
 
     const cuda::DeviceExpertSlot dev_slot = make_slot_ptrs(dst_sidx, n_active, down_padded_k);
     h_table_[fi] = dev_slot;
-    staged_patches_.push_back(StagedPatch{static_cast<uint32_t>(fi), 0u, dev_slot});
+    push_staged_patch(static_cast<uint32_t>(fi), dev_slot);
 
     *out_dst_slot = dev_slot;
     if (out_dst_slot_idx) *out_dst_slot_idx = dst_sidx;
     if (out_evicted_slot_idx) *out_evicted_slot_idx = evicted_sidx;
     if (out_acquired) *out_acquired = true;
     return ORBIQ_OK;
+}
+
+void ExpertLruCache::push_staged_patch(uint32_t flat_idx, const cuda::DeviceExpertSlot& slot) {
+    for (StagedPatch& p : staged_patches_) {
+        if (p.flat_idx == flat_idx) {
+            p.slot = slot;
+            return;
+        }
+    }
+    staged_patches_.push_back(StagedPatch{flat_idx, 0u, slot});
 }
 
 void ExpertLruCache::rollback_staged_slot(uint32_t layer_idx, uint32_t expert_idx, uint32_t dst_slot_idx) noexcept {
@@ -745,7 +755,7 @@ void ExpertLruCache::rollback_staged_slot(uint32_t layer_idx, uint32_t expert_id
             : cuda::DeviceExpertSlot{};
         if (resident_count_ > 0u) --resident_count_;
         free_list_.push_back(dst_slot_idx);
-        staged_patches_.push_back(StagedPatch{static_cast<uint32_t>(fi), 0u, h_table_[fi]});
+        push_staged_patch(static_cast<uint32_t>(fi), h_table_[fi]);
     }
 }
 

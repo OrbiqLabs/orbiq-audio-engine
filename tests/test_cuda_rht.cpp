@@ -247,6 +247,12 @@ ORBIQ_TEST(CudaRht, ZeroLocalSpillAuditAndZeroDimLaunchRejection) {
     const auto* mtpf_attr = e.reg.get_attributes("mtp_eh_cat_rht256_quant_i8_k2048");
     REQUIRE_TRUE(mtpf_attr != nullptr);
     EXPECT_EQ(mtpf_attr->local_bytes, 0);
+    const auto* rhtf_attr = e.reg.get_attributes("rht_full_rmsnorm_quant_i8_k2048");
+    REQUIRE_TRUE(rhtf_attr != nullptr);
+    EXPECT_EQ(rhtf_attr->local_bytes, 0);
+    const auto* gdnf_attr = e.reg.get_attributes("orbiq_gdn_gnorm_rht_quant_i8_k4096");
+    REQUIRE_TRUE(gdnf_attr != nullptr);
+    EXPECT_EQ(gdnf_attr->local_bytes, 0);
     const auto* gdn256_attr = e.reg.get_attributes("orbiq_gdn_gnorm_rht256_quant_i8_k4096");
     REQUIRE_TRUE(gdn256_attr != nullptr);
     EXPECT_EQ(gdn256_attr->local_bytes, 0);
