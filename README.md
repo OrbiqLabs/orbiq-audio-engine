@@ -14,7 +14,7 @@
 
 # Orbiq Engine
 
-A C++20/CUDA runtime for `.omoe` quantized Sparse-MoE models. It runs [Fish Audio Drama-3](https://huggingface.co/fishaudio/drama-3), a 35.9B-parameter, 256-expert speech model with zero-shot voice cloning, at 2.2× real-time on a 6 GB RTX 2060.
+A C++20/CUDA runtime for `.omoe` quantized Sparse-MoE models. It runs [Fish Audio Drama-3](https://huggingface.co/fishaudio/drama-3), a 35.9B-parameter, 256-expert speech model with zero-shot voice cloning, at up to 3.4× real-time (`73 tok/s`) on a 6 GB RTX 2060.
 
 No PyTorch, and no CUDA Toolkit on the target machine. An NVIDIA display driver is enough.
 
@@ -22,10 +22,10 @@ Listen to samples in five languages (reference voice next to output) on the mode
 
 ## Highlights
 
-- **Full model on 6 GB.** Dense layers, MTP heads and the DAC decoder stay in VRAM. Hot experts are cached on the GPU, cold ones stream from pinned host memory. Peak usage stays under 4,900 MiB.
-- **2-bit with all experts kept.** The `OQ2_M` recipe (`Q2_IHT_F12` for experts, `Q4_KWT_L16` for dense) keeps all 256 experts per layer and needs no calibration data. One file, 9.68 GiB.
-- **Streaming audio.** 44.1 kHz PCM is decoded on its own CUDA stream while tokens are generated. Repeated voice references are prefix-cached, so warm clones start in about a second.
-- **Self-contained kernels.** 86 CUDA kernels are compiled ahead of time to PTX for `sm_75` through `sm_90`, with no register spill.
+- **Full model on 6 GB.** Load-time `U4_b64` zero-LUT DP4A dense slabs, INT8 MTP heads, FP16 DeltaNet state, and INT8 DAC weights fit cleanly in VRAM, leaving `~3,300` GPU Decayed-LFU expert slots (`~90–91.5%` warm hit rate) while cold experts stream over PCIe. Peak usage stays at `4,753 MiB` (`<= 4,900 MiB`).
+- **2-bit with all experts kept.** The `OQ2_M` recipe (`Q2_IHT_F12` for experts, `Q4_KWT_L16` for dense) keeps all 256 experts per layer and needs no calibration data. One file, 9.68 GiB — zero disk format changes.
+- **Zero-sync streaming & continuous batching.** Single CUDA Graph decode (`0.00 ms` host/WDDM stall), continuous batching (`B > 1` with `{1,2,4,8}` graph buckets), 4-voice LRU `RefPrefixCache`, VI/EN smart long-form chunking with rolling context + anti-loop guards, and async 44.1 kHz PCM decoding.
+- **Self-contained kernels.** 180 CUDA kernels across `compute_75` through `compute_90` are compiled ahead of time to PTX with `loc = 0 B` (zero register spill) and `fast_math = false`.
 - **Four ways in.** Python SDK, `orbiq-cli`, an OpenAI-compatible HTTP server, and a C11 shared library.
 
 ## Performance
@@ -34,7 +34,7 @@ Listen to samples in five languages (reference voice next to output) on the mode
 
 | GPU | Tier | Decode | Real-time | TTFA (TTS / voice clone) | Peak VRAM |
 |---|---|---:|---:|---:|---:|
-| RTX 2060 6 GB (`sm_75`) | H | 47.2 tok/s | **2.19×** | 921 ms / 1,336 ms | 4,827 MiB |
+| RTX 2060 6 GB (`sm_75`) | H | 73.2 tok/s | **3.40×** | 712 ms / 657 ms | 4,753 MiB |
 | NVIDIA L4 24 GB (`sm_89`) | S | 60.7 tok/s | **2.82×** | 651 ms / 730 ms | 12,308 MiB |
 
 Cold runs, full-sentence runs, kernel micro-benchmarks and audio checks are in [`docs/BENCHMARKS.md`](./docs/BENCHMARKS.md).

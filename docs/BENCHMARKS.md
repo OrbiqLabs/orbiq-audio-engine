@@ -14,12 +14,12 @@ All metrics in this document are verbatim live hardware measurements collected o
 | Field | Measured Value |
 |---|---|
 | **GPU** | NVIDIA GeForce RTX 2060 6 GB (`sm_75`, Turing, `6,143.562 MiB` physical VRAM) |
-| **Display Driver** | NVIDIA `621.24` (Windows 10/11 WDDM, no CUDA Toolkit installed at runtime) |
-| **Baseline Idle Telemetry** | `748 MiB` desktop VRAM used, `5,198 MiB` free, SM `300 MHz`, Mem `405 MHz`, `47.0 °C`, `13.22 W` (`P8`) |
+| **Display Driver** | NVIDIA `621.47` (Windows 10/11 WDDM, no CUDA Toolkit installed at runtime) |
+| **Baseline Idle Telemetry** | `876 MiB` desktop VRAM used, `5,070 MiB` free, SM `300 MHz`, `50 °C` |
 | **Build Toolchain** | `zig build` (`-std=c++20 -O3 -Wall -Wextra -Werror`, `fast_math = false`) |
-| **AOT-PTX Spill Audit** | **`86 / 86`** embedded kernels (`8` `.cu` modules × `5` arches `sm_75..90`) verified `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0 B` |
+| **AOT-PTX Spill Audit** | **`40 / 40`** AOT PTX blobs (`8` `.cu` modules × `5` arches `compute_75..90`, `180` runtime kernels + `34` DAC kernels) verified `CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES == 0 B` |
 | **Target Model** | Fish Audio Drama-3-35B (`35.9B` params, `40` layers, `256` experts/layer, `top_k = 8`, `31,525` tensors, `9.678 GiB` `.omoe` v1):<br>`OrbiqProject/drama-3-OMOE` → `drama-3-OQ2_M.omoe` (`Q2_IHT_F12:L16_FSH5` lookup-free 0 B LUT + `Q4_KWT_L16`) |
-| **Execution Tier** | **`Tier H`** (6 GB WDDM budget `<= 4,900 MiB`, Hybrid GPU-LFU Expert Slab + Pre-Tiled PCIe UVA Zero-Copy + Dual CUDA Graphs + load-time `UINT6-asym-b256` dense projections) |
+| **Execution Tier** | **`Tier H`** (6 GB WDDM budget `<= 4,900 MiB`, `3,299`-slot GPU Decayed-LFU Expert Slab + Pre-Tiled PCIe UVA Zero-Copy + Zero-Sync Single CUDA Graph (`kRingDepth=3`) + load-time `U4_b64` / selective `U6_b256` DP4A dense + INT8 MTP heads + FP16 DeltaNet `ssm_state` + INT8 `DacDecoder`) |
 
 ---
 
@@ -36,19 +36,19 @@ Each benchmark cycles through **distinct weight pools exceeding the RTX 2060 3 M
 
 ---
 
-## 3. End-to-End 35.9B Drama-3 `OQ2_M` on 6 GB RTX 2060 (`Tier H`)
+## 3. End-to-End 35.9B Drama-3 `OQ2_M` on 6 GB RTX 2060 (`Tier H`, `v0.2.0`)
 
-Measured verbatim via `orbiq-bench --model drama-3-OMOE --quant OQ2_M --mode e2e --json` with seeded real-speech defaults (`--temperature 0.5 --top-k 30 --top-p 0.8 --rep-penalty 1.05 --seed 42`), full 40-layer hybrid DeltaNet/Attention/MoE backbone + 13-layer Codebook-MTP + overlapped causal 44.1 kHz Modded-DAC:
+Measured verbatim via `orbiq-bench --model drama-3-OMOE:OQ2_M --mode e2e` with seeded real-speech defaults (`--temperature 0.5 --top-k 30 --top-p 0.8 --rep-penalty 1.05 --seed 42`), full 40-layer hybrid DeltaNet/Attention/MoE backbone + 13-layer Codebook-MTP + overlapped causal 44.1 kHz Modded-DAC:
 
 | Workload | Cache State | Frames (`Audio s`) | `audio_rms` / Peak | Prefill (`ms`) | TTFA (`ms`) | Decode (`ms`) | Decode (`tok/s`) | `audio_rtf` (`>=1.0` = >RT) | Expert Cache Hit (%) | Peak VRAM (`MiB`) | SM Clock (`MHz`) | Temp (`°C`) |
 |---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| **EN TTS (64f)** | Cold (`warmup=0`) | `64` (`2.972 s`) | `0.12361` / `0.808` | `1,260.31` | `2,078.56` | `1,661.95` | **`38.509`** | **`1.788×`** | `31.21%` (`10,187 / 32,640`) | **`4,826.62`** | `1365 -> 1845` | `48 -> 56` |
-| **EN TTS (64f)** | Warm (`warmup=1`) | `64` (`2.972 s`) | `0.12361` / `0.808` | **`304.17`** | **`921.30`** | `1,356.02` | **`47.197`** | **`2.192×`** | `82.15%` (`26,815 / 32,640`) | **`4,826.56`** | `1365 -> 1845` | `50 -> 58` |
-| **EN TTS (Full EOS)** | Warm (`warmup=1`) | `110` (`5.108 s`) | `0.10603` / `0.808` | `400.30` | `1,014.25` | `2,347.49` | **`46.858`** | **`2.176×`** | `79.79%` (`38,046 / 47,680`) | **`4,848.48`** | `1365 -> 1845` | `51 -> 58` |
-| **VI Voice-Clone (`367` tok)** | Cold (`warmup=0`) | `156` (`7.245 s`) | `0.10235` / `0.616` | `6,945.33` | `20,192.23` | `3,772.60` | **`41.351`** | **`1.920×`** | `47.58%` (`79,621 / 167,360`) | **`4,826.49`** | `1365 -> 1845` | `52 -> 59` |
-| **VI Voice-Clone (`367` tok)** | Warm (`warmup=1`, `RefPrefixCache`) | `156` (`7.245 s`) | `0.10235` / `0.616` | **`665.81`** | **`1,336.02`** | `3,531.20` | **`44.178`** | **`2.052×`** | `75.75%` (`47,993 / 63,360`) | **`4,843.72`** | `1365 -> 1845` | `52 -> 60` |
+| **EN TTS (`50` tok, 128f)** | Warm (`warmup=2`, med of 3) | `128` (`5.944 s`) | `0.0436` / `0.243` | **`283.97`** | **`711.69`** | `1,792.68` | **`71.40`** | **`3.316×`** | `88.7%` (`36,344 / 40,960`) | **`4,753.2`** | `1365 -> 1830` | `49 -> 63` |
+| **EN TTS (`50` tok, 128f)** | Steady Warm (`warmup=5`, med of 5) | `128` (`5.944 s`) | `0.0436` / `0.243` | `337.00` | `748.26` | `1,749.92` | **`73.15`** | **`3.397×`** | **`91.5%`** (`37,492 / 40,960`) | **`4,753.2`** | `1365 -> 1830` | `50 -> 68` |
+| **VI Voice-Clone (`369` tok, 102f)** | Warm (`warmup=2`, `RefPrefixCache`) | `102` (`4.737 s`) | `0.1006` / `0.609` | **`202.30`** | **`657.43`** | `1,578.11` | **`64.63`** | **`3.002×`** | `86.0%` (`28,073 / 32,640`) | **`4,753.2`** | `1365 -> 1830` | `55 -> 63` |
+| **VI Voice-Clone (`369` tok, 128f)** | Steady Warm (`warmup=5`, `RefPrefixCache`) | `128` (`5.944 s`) | `0.0962` / `0.638` | `309.66` | `746.70` | `1,858.05` | **`68.89`** | **`3.199×`** | **`90.2%`** (`36,948 / 40,960`) | **`4,753.2`** | `1365 -> 1815` | `58 -> 69` |
+| **VI Long-Form (`6` sentences / 2 para)** | Cold single-shot (`orbiq-cli`) | `794` (`37.88 s`) | `0.0911` / `0.645` | — | — | `13,253.2` | **`59.91`** | **`2.858×`** | — | **`4,753.2`** | — | — |
 
-> **Tier H Engineering Note:** `orbiq-bench` defaults to seeded real-speech sampling (`temperature=0.5, top_k=30, top_p=0.8, rep_penalty=1.05, seed=42`) and logs `audio_rms` directly — never greedy (`temperature=0.0`) silence loops. Combining Hybrid GPU-LFU hot-expert caching + pre-tiled PCIe UVA zero-copy misses + Dual CUDA Graphs (40L backbone + 13L MTP) + load-time `UINT6-asym-b256` dense slabs + 8-warp `uint4` Flash-Decode + SMEM-cached GPU RAS lifts RTX 2060 6 GB decode throughput from `16.58 tok/s` (`0.77×` RT) to **`47.20 tok/s` (`2.19×` RT)** on EN TTS and **`44.18 tok/s` (`2.05×` RT)** on Vietnamese zero-shot voice cloning while staying strictly below the `4,900 MiB` WDDM ceiling. Cold VI voice-clone TTFA (`20.19 s`) includes one-time transient `DacEncoder` encoding of the 10.7 s reference WAV plus cold prefill; subsequent utterances with the same voice hit `RefPrefixCache` for **`1.34 s` TTFA** (`10.4×` faster prefill) with identical `audio_rms = 0.10235`.
+> **v0.2.0 Tier H Engineering Note:** Combining load-time `U4_b64` zero-LUT DP4A dense slabs (keeping sensitive `self_attn.*` / `shared_expert.*` / `linear_attn.out_proj.*` in `U6_b256`, 6-prompt 40L `cos >= 0.998055`), load-time INT8 `head_res` MTP heads, FP16 DeltaNet `ssm_state` (`cos = 1.000000`), per-channel INT8 `DacDecoder` (`245.81 MiB` total, PyTorch FP32 golden `cos = 0.999251`), GPU-resident decode embeddings, Zero-Sync Single CUDA Graph (`kRingDepth=3` + WDDM doorbell, `0.00 ms` host stall), and `3,299`-slot O(1) Decayed-LFU expert caching lifts RTX 2060 6 GB decode throughput from `43.00 tok/s` (`v0.1.1`) to **`73.15 tok/s` (`3.40×` RT)** on EN TTS and **`68.89 tok/s` (`3.20×` RT)** on Vietnamese voice cloning (`+63–70%`) while staying strictly below the `4,900 MiB` WDDM ceiling (`4,753.2 MiB` on both `B=1` and `B=2`, `B=2 160/160` bit-exact continuous batching isolation).
 
 ---
 
